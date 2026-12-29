@@ -637,16 +637,43 @@ impl World {
             "None" | "FinBoucle" | "Boucle" => {}
             "ChangeMyComport" => {
                 let target_ptr = arg(0).ptr();
+                let next_rule_idx = target_ptr
+                    .and_then(|p| self.ai.behavior_ref(p))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index);
+                // Record a freed Teensie cage on its intact -> broken behavior transition
+                // (`rule[1] -> rule[2]` for wooden/metal/stone cages, `rule[7] -> rule[6]`
+                // for `SET_mTeensyGhost`) even when `"global".IntegerArray_46` already had
+                // its bit set (replays or legacy saves before per-stage cage tracking),
+                // where the CPA script skips `SetBooleanInArray` before breaking open.
+                if !self.actors[me].template {
+                    if let Some(model) = self.actors[me].model.as_deref() {
+                        if crate::campaign::is_cage_model(model) {
+                            let cur_rule_idx = self.actors[me]
+                                .mind
+                                .as_ref()
+                                .and_then(|m| m.rule)
+                                .and_then(|r| self.ai.behavior_ref(r))
+                                .filter(|b| !b.reflex)
+                                .map(|b| b.index);
+                            let just_broke = if model == "SET_mTeensyGhost" {
+                                cur_rule_idx == Some(7) && next_rule_idx == Some(6)
+                            } else {
+                                cur_rule_idx == Some(1) && next_rule_idx == Some(2)
+                            };
+                            if just_broke {
+                                let actor_name = self.actors[me].name.clone();
+                                self.game_flow.record_cage(&actor_name);
+                            }
+                        }
+                    }
+                }
                 if self.clock.seconds > 1.0 {
                     let is_secret_door = matches!(
                         self.actors[me].name.as_str(),
                         "FHF_NIK_SECRET" | "YAM_mSecretDoor_I1" | "FRG_Barque_Secrete"
                     );
-                    if is_secret_door
-                        && target_ptr
-                            .and_then(|p| self.ai.behavior_ref(p))
-                            .is_some_and(|b| !b.reflex && b.index >= 2)
-                    {
+                    if is_secret_door && next_rule_idx.is_some_and(|i| i >= 2) {
                         let stage = self.game_flow.current_level.clone();
                         if let Some(key) = crate::campaign::secret_key_for_trigger(&stage, &self.actors[me].name) {
                             self.game_flow.record_secret(key);

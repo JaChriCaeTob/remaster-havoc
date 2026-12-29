@@ -335,6 +335,11 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_stake_obj();
+    let _ = baked_stake_textures();
+}
+
 fn baked_stake_textures() -> &'static BakedStakeTextures {
     static CACHE: OnceLock<BakedStakeTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

@@ -590,6 +590,12 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_blunderbuss_obj();
+    let _ = parsed_bomb_flask_obj();
+    let _ = baked_weapons_textures();
+}
+
 fn baked_weapons_textures() -> &'static BakedWeaponsTextures {
     static CACHE: OnceLock<BakedWeaponsTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

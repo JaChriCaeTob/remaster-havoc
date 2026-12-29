@@ -46,7 +46,7 @@ pub struct Tessellator {
 }
 
 impl Tessellator {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("character tessellate"),
             source: wgpu::ShaderSource::Wgsl(include_str!("tessellate.wgsl").into()),
@@ -97,7 +97,7 @@ impl Tessellator {
             module: &shader,
             entry_point: Some("cs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+            cache,
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("character tessellate uniform"),

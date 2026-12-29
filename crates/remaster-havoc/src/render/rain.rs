@@ -275,7 +275,7 @@ pub struct RainSystem {
 }
 
 impl RainSystem {
-    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat, cache: Option<&wgpu::PipelineCache>) -> Self {
         let info_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rain info uniform"),
             size: std::mem::size_of::<RainInfoUniform>() as u64,
@@ -348,7 +348,7 @@ impl RainSystem {
             module: &shader,
             entry_point: Some("cs_step"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
 
         let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -429,7 +429,7 @@ impl RainSystem {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let render_pipeline = make_pipe("rain render", SAMPLES);

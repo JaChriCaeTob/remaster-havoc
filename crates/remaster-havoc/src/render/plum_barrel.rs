@@ -467,6 +467,11 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_barrel_obj();
+    let _ = baked_barrel_textures();
+}
+
 fn baked_barrel_textures() -> &'static BakedBarrelTextures {
     static CACHE: OnceLock<BakedBarrelTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

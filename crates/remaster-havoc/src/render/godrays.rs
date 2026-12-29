@@ -47,7 +47,7 @@ pub struct GodRayPass {
 }
 
 impl GodRayPass {
-    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat, cache: Option<&wgpu::PipelineCache>) -> Self {
         let src_wgsl = include_str!("godrays.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("godrays"),
@@ -157,7 +157,7 @@ impl GodRayPass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let make_comp_pipe = |label, module: &wgpu::ShaderModule, pl: &wgpu::PipelineLayout| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -194,7 +194,7 @@ impl GodRayPass {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let composite_pipeline = make_comp_pipe("godrays composite", &shader, &comp_pipe_layout);

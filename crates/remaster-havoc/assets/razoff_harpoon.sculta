@@ -1,0 +1,132 @@
+# Rayman 3: Remaster Havoc — Count Razoff's Barbed Mansion Hunting Harpoon (`razoff_harpoon`)
+# Lean watertight Sculta hard-surface silhouette (~1,150 tris, 1 draw call):
+#   orig bounds (`Swamp_50` `NIN_m_Harpoon obj[1]`):
+#     x[-0.125..+0.125], y[0.000..+3.520], z[-0.248..+0.300]
+#   Tip at y = 0.000 pointing along -Y; barbed broadhead y = 0.00..0.92;
+#   rope lashing collar y = 0.88..1.20; hand-carved gently S-curved walnut shaft y = 0.96..3.46;
+#   forged iron butt ferrule & tether ring at y = 3.38..3.52.
+#   ALL wood grain, hemp lashing coils, socket rivets, hammer marks & rust are BAKED
+#   into the shared 1024x1024 MaterialCraft PBR + OpenGL normal atlas (`boss_ordnance`)!
+
+smooth(38)
+
+# 1. Forged Bronze-Steel Barbed Hunting Broadhead (`harpoon_head`)
+#    Double-edged diamond-section spear blade with swept rear double barbs + tapered socket collar.
+_blade_side = fillet2d([
+    (0.000,  0.000, 0.000),
+    (0.540,  0.145, 0.016),
+    (0.875,  0.248, 0.014),
+    (0.905,  0.220, 0.014),
+    (0.760,  0.074, 0.018),
+    (0.880,  0.064, 0.014),
+    (0.880, -0.064, 0.014),
+    (0.760, -0.074, 0.018),
+    (0.905, -0.220, 0.014),
+    (0.875, -0.246, 0.014),
+    (0.540, -0.142, 0.016)
+], segs=2)
+
+# Intersect swept side silhouette with a razor-beveled 4-facet diamond cross-section along Y!
+_blade_slab = extrude2d(_blade_side, -0.118, 0.118, plane="yz")
+
+_blade_diamond = extrude2d(
+    fillet2d([(0.0, 0.262, 0.004), (0.114, 0.0, 0.012), (0.0, -0.262, 0.004), (-0.114, 0.0, 0.012)], segs=1),
+    -0.02, 0.96, plane="xz"
+)
+
+_blade_plan = fillet2d([
+    ( 0.000, 0.000, 0.000),
+    ( 0.114, 0.560, 0.024),
+    ( 0.112, 0.895, 0.020),
+    ( 0.072, 0.925, 0.014),
+    (-0.072, 0.925, 0.014),
+    (-0.112, 0.895, 0.020),
+    (-0.114, 0.560, 0.024)
+], segs=2)
+_blade_env = extrude2d(_blade_plan, -0.265, 0.265)
+
+_blade_core = _blade_slab | intersect(_blade_diamond) | intersect(_blade_env)
+
+# Raised central forged spine rib running from tip into the socket collar
+_spine = revolve([
+    (0.000, 0.03),
+    (0.014, 0.08),
+    (0.042, 0.34),
+    (0.068, 0.72),
+    (0.074, 0.92),
+    (0.066, 1.06),
+    (0.000, 1.06)
+], segs=10) | rot(-90, 0, 0)
+
+_socket_ring = revolve([
+    (0.000, 0.82),
+    (0.082, 0.84),
+    (0.086, 0.91),
+    (0.076, 0.94),
+    (0.072, 1.05),
+    (0.000, 1.05)
+], segs=14) | rot(-90, 0, 0)
+
+harpoon_head = union([_blade_core, _spine, _socket_ring])
+  | mat("mat_harpoon_bronze", color=(0.56, 0.44, 0.26), metallic=0.84, roughness=0.36)
+  | group("razoff_harpoon")
+
+# 2. Forged Iron Shoulder Tether Lug & Anchor Ring (`harpoon_eye`, matches orig +Z peak 0.300)
+_lug_post = extrude2d(
+    fillet2d([(-0.042, 0.0, 0.008), (0.042, 0.0, 0.008), (0.032, 0.13, 0.010), (-0.032, 0.13, 0.010)], segs=2),
+    -0.030, 0.030, plane="yz"
+) | move(0.0, 0.78, 0.115)
+
+_lug_ring = torus(0.048, 0.015, segs=12, rings=8)
+  | rot(0, 90, 0)
+  | move(0.0, 0.78, 0.240)
+
+harpoon_eye = union([_lug_post, _lug_ring])
+  | intent("seated")
+  | mat("mat_harpoon_iron", color=(0.24, 0.22, 0.21), metallic=0.86, roughness=0.42)
+  | group("razoff_harpoon")
+
+# 3. Contoured Hemp Rope Lashing Collar (`harpoon_lashing`, individual coils baked in normal map!)
+harpoon_lashing = revolve([
+    (0.000, 0.87),
+    (0.082, 0.90),
+    (0.092, 0.97),
+    (0.088, 1.05),
+    (0.090, 1.13),
+    (0.078, 1.20),
+    (0.000, 1.23)
+], segs=14)
+  | deform("noise", amount=0.004, scale=14.0, octaves=2, seed=29)
+  | rot(-90, 0, 0)
+  | intent("seated")
+  | mat("mat_harpoon_rope", color=(0.62, 0.54, 0.42), metallic=0.0, roughness=0.90)
+  | group("razoff_harpoon")
+
+# 4. Hand-Whittled Gently S-Curved Swamp-Walnut Shaft (`harpoon_shaft`)
+#    Follows exact slight hand-hewn organic bend of orig obj[1] along y = 0.98..3.46!
+harpoon_shaft = tube([
+    ( 0.000, 0.98,  0.000),
+    (-0.025, 1.48,  0.022),
+    (-0.068, 2.18,  0.042),
+    ( 0.012, 2.66, -0.056),
+    (-0.032, 3.08, -0.032),
+    (-0.056, 3.44, -0.014)
+], 0.046, segs=10)
+  | deform("noise", amount=0.0035, scale=4.5, octaves=2, seed=47)
+  | intent("seated")
+  | mat("mat_harpoon_wood", color=(0.38, 0.23, 0.13), metallic=0.0, roughness=0.76)
+  | group("razoff_harpoon")
+
+# 5. Forged Iron Rear Ferrule & Lanyard Loop (`harpoon_butt`)
+_butt_cap = cyl(0.054, 0.14, segs=10)
+  | rot(-90, 0, 0)
+  | move(-0.055, 3.40, -0.015)
+
+_butt_loop = torus(0.036, 0.012, segs=10, rings=8)
+  | rot(0, 90, 0)
+  | move(-0.056, 3.48, -0.014)
+
+harpoon_butt = union([_butt_cap, _butt_loop])
+  | intent("seated")
+  | mat("mat_harpoon_iron", color=(0.24, 0.22, 0.21), metallic=0.86, roughness=0.42)
+  | group("razoff_harpoon")

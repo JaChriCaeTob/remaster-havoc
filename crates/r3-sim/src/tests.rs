@@ -4307,8 +4307,24 @@ fn progression_breakdoors_do_not_trigger_secret() {
         ),
         (
             "moor_60",
+            0,
+            &[
+                "MAN_NIK_mGenSoundJingle_BreakableDebut",
+                "XAP_SpoBreakDoor_Debut",
+                "IDA_mGenSoundJingle_SnipePower01",
+                "XAP_GenBoutonPoussoir_02",
+            ][..],
+        ),
+        (
+            "knaar_10",
             1,
-            &["MAN_NIK_mGenSoundJingle_BreakableDebut", "XAP_SpoBreakDoor_Debut"][..],
+            &[
+                "OLP_SwitchDalle_DoorSnipe",
+                "OLP_SpoAutoDoorSnipe",
+                "GST_SwitchDalle_PorteFin",
+                "IDA_mGenSoundJingle_JingleBreakDoor01",
+                "OLP_RedPickupManager_SalleBonus",
+            ][..],
         ),
         (
             "knaar_70",
@@ -4356,7 +4372,334 @@ fn progression_breakdoors_do_not_trigger_secret() {
     ] {
         assert_eq!(crate::campaign::secret_key_for_trigger("wood_19", actor), Some("wood_19_trapdoor"));
     }
+    // Knaar_10's secret is the hidden SalleBonus Green Gem (`OLP_BigGreenPickup`), not its progression pressure plate.
+    assert_eq!(
+        crate::campaign::secret_key_for_trigger("knaar_10", "OLP_BigGreenPickup"),
+        Some("knaar_10_green_gem")
+    );
 }
+
+#[test]
+fn knaar_10_secret_is_green_gem_not_pressure_plate() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "knaar_10").unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+    let mut w = crate::World::new(&lvl, ai, &chars);
+
+    // Disable arrival cutscene snap so we can place Rayman directly at the plate and bonus room.
+    if let Some(arr) = w.find("GST_GArrival_Depuis_Kn00") {
+        w.actors[arr].active = false;
+    }
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+
+    let ray = w.main_actor.expect("Rayman");
+    let plate = w.find("OLP_SwitchDalle_DoorSnipe").expect("OLP_SwitchDalle_DoorSnipe");
+    let stone = w.find("OLP_PierreSnipe").expect("OLP_PierreSnipe");
+    let gem = w.find("OLP_BigGreenPickup").expect("OLP_BigGreenPickup");
+
+    // 1. Activating the progression pressure plate must NOT record a secret or emit a Secret popup.
+    let plate_pos = w.actors[plate].position();
+    w.actors[ray].set_position(plate_pos + Vec3::new(0.0, 2.5, 0.2));
+    w.actors[stone].set_position(plate_pos + Vec3::new(0.0, 0.0, 0.2));
+    let _ = w.game_flow.take_stat_updates();
+    let mut plate_active = false;
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+        let updates = w.game_flow.take_stat_updates();
+        assert!(
+            updates.iter().all(|u| u.kind != crate::game_flow::StatUpdateKind::Secret),
+            "knaar_10 progression pressure plate must not emit a Secret popup (got {updates:?})"
+        );
+        if (w.actors[plate].custom_bits & (1u64 << 32)) != 0 {
+            plate_active = true;
+            break;
+        }
+    }
+    assert!(plate_active, "OLP_SwitchDalle_DoorSnipe should activate when OLP_PierreSnipe is placed on it");
+    assert!(!w.is_secret_found_this_run("knaar_10_green_gem"));
+    assert_eq!(w.game_flow.save.stage_counts("knaar_10").secrets_found, 0);
+
+    // 2. Collecting the SalleBonus Green Gem (`OLP_BigGreenPickup`) records the secret and fires the popup.
+    let gem_pos = w.actors[gem].position();
+    w.actors[ray].set_position(gem_pos);
+    let _ = w.game_flow.take_stat_updates();
+    let mut got_secret_popup = false;
+    for _ in 0..30 {
+        w.step(1.0 / 60.0);
+        let updates = w.game_flow.take_stat_updates();
+        if updates.iter().any(|u| {
+            u.kind == crate::game_flow::StatUpdateKind::Secret
+                && u.stage_id == "knaar_10"
+                && u.stage_found == 1
+                && u.stage_total == 1
+        }) {
+            got_secret_popup = true;
+        }
+        if !w.actors[gem].active {
+            break;
+        }
+    }
+    assert!(!w.actors[gem].active, "OLP_BigGreenPickup should be collected");
+    assert!(w.is_secret_found_this_run("knaar_10_green_gem"));
+    assert_eq!(w.game_flow.save.stage_counts("knaar_10").secrets_found, 1);
+    assert!(got_secret_popup, "collecting OLP_BigGreenPickup must emit Secret (1/1) stat popup");
+}
+
+#[test]
+fn set_full_perso_orientation_mode3_levels_plum_stem_up() {
+    // Regression: `NIK_mPlum` calls `SetFullPersoOrientation(MainActor.GetPersoBanking(), self.GetPersoBanking(), 3)`
+    // when respawning on trees (`macro[27]`), landing on stakes, or floating in water.
+    // Mode 3 sets banking (+Z) = arg0 and horizon (+X) = arg1 projected perpendicular to +Z.
+    let tilted = Mat4::from_translation(Vec3::new(40.9, 29.7, -47.2)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    let leveled = crate::spatial::oriented_mode(&tilted, Vec3::Z, tilted.z_axis.truncate(), 3);
+    assert!(
+        (leveled.z_axis.truncate() - Vec3::Z).length() < 1e-5,
+        "mode 3 must set +Z banking straight up, got {:?}",
+        leveled.z_axis.truncate()
+    );
+    assert!(
+        (leveled.x_axis.truncate().cross(leveled.y_axis.truncate()) - leveled.z_axis.truncate()).length() < 1e-5,
+        "mode 3 must preserve right-handed orthonormal basis"
+    );
+
+    // Parallel fallback (already upright: arg1 == arg0 == Vec3::Z) must preserve yaw & keep +Z up.
+    let upright = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)) * Mat4::from_rotation_z(1.1);
+    let kept = crate::spatial::oriented_mode(&upright, Vec3::Z, Vec3::Z, 3);
+    assert!((kept.z_axis.truncate() - Vec3::Z).length() < 1e-5);
+    assert!(
+        (kept.x_axis.truncate() - upright.x_axis.truncate()).length() < 1e-5,
+        "parallel arg1 fallback must keep current yaw"
+    );
+
+    // Modes 4 & 5 (horizon primary) must also produce right-handed orthonormal bases.
+    for mode in [4, 5] {
+        let m = crate::spatial::oriented_mode(&tilted, Vec3::Y, Vec3::Z, mode);
+        assert!((m.x_axis.truncate() - Vec3::Y).length() < 1e-5, "mode {mode} must set +X = arg0");
+        assert!(
+            (m.x_axis.truncate().cross(m.y_axis.truncate()) - m.z_axis.truncate()).length() < 1e-5,
+            "mode {mode} must be right-handed"
+        );
+    }
+}
+
+#[test]
+fn movement_cheats_allowed_in_playable_fixed_cameras_but_blocked_in_cutscenes() {
+    let mut w = simple(vec![behavior(1, vec![vec![]])], &[]);
+    let ray = 0;
+    w.actors[ray].name = "Rayman".to_owned();
+    w.actors[ray].family = Some("Rayman".into());
+    w.main_actor = Some(ray);
+    let mut landmark_act = w.actors[ray].clone();
+    landmark_act.name = "Landmark".to_owned();
+    landmark_act.data = ptr(0x9000);
+    let landmark = w.actors.len();
+    w.actors.push(landmark_act);
+
+    // Fixed-angle playable camera targeting another actor (e.g. `moor_60` camera zone):
+    // `is_camera_scripted()` is true, yet Rayman is freely playable so movement cheats stay active!
+    w.camera.layers[1].target_actor = Some(landmark);
+    assert!(w.is_camera_scripted(), "fixed target_actor camera should be scripted");
+    assert!(
+        w.can_use_movement_cheats(ray),
+        "infinite helicopter / super speed / super jump must work in playable fixed-camera zones"
+    );
+
+    // Real cutscene (`cinemascope`) must still block movement cheats.
+    w.cinemascope = true;
+    assert!(!w.can_use_movement_cheats(ray), "cinemascope cutscene must disable movement cheats");
+    w.cinemascope = false;
+
+    // `NO_AI` lock must disable movement cheats.
+    w.actors[ray].custom_bits |= crate::world::custom_bits::NO_AI;
+    assert!(!w.can_use_movement_cheats(ray), "NO_AI must disable movement cheats");
+}
+
+#[test]
+fn moor_60_plum_auto_targets_invisible_plum_targets() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+    let Ok(level) = r3_data::level::Level::load(&dir, "moor_60") else { return };
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let mut w = World::new(&level, ai, &chars);
+    // Skip `moor_60`'s intro cutscene so it doesn't pull Rayman back to spawn.
+    for t in 0..800 {
+        w.step(1.0 / 60.0);
+        if t > 30 && !w.cinemascope && w.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    let ray = w.find("Rayman").expect("Rayman");
+    let t1 = w.find("XAP_PlumTarget01").expect("XAP_PlumTarget01");
+    let t1_pos = w.actors[t1].position();
+    // Simulate `XAP_PasDeVis_02` being screwed down with Vortex (clears `NO_AI` on `XAP_PlumTarget01`).
+    w.actors[t1].custom_bits &= !crate::world::custom_bits::NO_AI;
+    // Stand at the exact plum-carrying ledge position (`[23.7, 22.9, -55.0]`) facing `XAP_PlumTarget01`.
+    let ray_pos = Vec3::new(23.7, 22.9, -55.0);
+    let to_t1 = (t1_pos - ray_pos).normalize();
+    w.actors[ray].set_position(ray_pos);
+    w.actors[ray].face(to_t1);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    assert!(!w.actors[t1].visible(), "XAP_PlumTarget01 is an invisible spo=0x2 marker");
+    w.search.range = (0.0, 40.0);
+    // `NIK_mPlumTarget.rule[1]` sets bit 11 (`1024` = `1 << 10`, plum-homing target) in range.
+    let t1_bits = w.actors[t1].custom_bits;
+    assert_ne!(
+        t1_bits & (1u64 << 10),
+        0,
+        "XAP_PlumTarget01 must set bit 11 (1024) once XAP_PasDeVis_02 wakes it (bits={t1_bits:#x})"
+    );
+    let aim = crate::search::Aim {
+        mask: 1u64 << 10,
+        weights: [2.0, 1.0, 1.0],
+        direction: to_t1,
+        cone: (45f32.to_radians().cos(), 40f32.to_radians().cos()),
+    };
+    assert_eq!(
+        w.target(ray, &aim),
+        Some(t1),
+        "World::target must lock onto moor_60's invisible NIK_mPlumTarget (XAP_PlumTarget01, bits={t1_bits:#x})"
+    );
+}
+
+#[test]
+fn rocket_opened_teensie_cages_count_for_fresh_and_legacy_saves() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "knaar_10").unwrap();
+    let ai = Arc::new(Ai::read(&lvl).unwrap());
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+
+    // Case 1: Fresh save — Shock Rocket breaking `OLP_Cage_Gouffre` from afar counts immediately.
+    let mut w = World::new(&lvl, ai.clone(), &chars);
+    for a in &mut w.actors {
+        if a.name.contains("GArrival") || a.name.contains("MultiCine") {
+            a.active = false;
+        }
+    }
+    for _ in 0..15 {
+        w.step(1.0 / 60.0);
+    }
+    let ray = w.main_actor.unwrap();
+    let can = w.find("OLP_PowerSnipe").unwrap();
+    let cage = w.find("OLP_Cage_Gouffre").unwrap();
+    let can_pos = w.actors[can].position();
+    let cage_pos = w.actors[cage].position();
+    let cage_zde = w.actors[cage]
+        .zones
+        .as_ref()
+        .and_then(|z| z.on(r3_data::level::collision::ZoneKind::Zde).flat_map(|(_, s)| s.iter()).next().map(|s| s.centre()))
+        .unwrap_or(Vec3::ZERO);
+    let cage_world_zde = cage_pos + w.actors[cage].rotation() * cage_zde;
+
+    w.actors[ray].set_position(can_pos);
+    w.equip_suit(Some(3)); // Shock Rocket
+    for _ in 0..20 {
+        w.step(1.0 / 60.0);
+    }
+    let to_cage = (cage_world_zde - w.actors[ray].position()).normalize_or(Vec3::Y);
+    w.actors[ray].transform = crate::spatial::facing(&w.actors[ray].transform, to_cage, false);
+    for _ in 0..2 {
+        w.input.pad_buttons.insert(15);
+        for _ in 0..5 {
+            w.step(1.0 / 60.0);
+        }
+        w.input.pad_buttons.remove(&15);
+        for _ in 0..15 {
+            w.step(1.0 / 60.0);
+        }
+    }
+    let rid = (0..40)
+        .find_map(|_| {
+            w.step(1.0 / 60.0);
+            w.shock_rocket_actor().filter(|&r| w.describe(r).contains("rule[4]"))
+        })
+        .expect("Shock Rocket should enter flight rule[4]");
+    w.actors[rid].set_position(cage_world_zde - to_cage * 2.5);
+    w.actors[rid].transform = crate::spatial::facing(&w.actors[rid].transform, to_cage, false);
+    for _ in 0..40 {
+        w.step(1.0 / 60.0);
+        if w.is_cage_freed_this_run("OLP_Cage_Gouffre") {
+            break;
+        }
+    }
+    assert!(w.is_cage_freed_this_run("OLP_Cage_Gouffre"), "rocket-opened cage must record run_cages");
+    assert_eq!(w.save_state().stage_counts("knaar_10").cages_found, 1);
+    let popups = w.game_flow.take_stat_updates();
+    assert!(
+        popups.iter().any(|u| u.kind == crate::game_flow::StatUpdateKind::Cage && u.stage_found == 1),
+        "rocket-opened cage must emit Cage stat popup"
+    );
+
+    // Case 2: Legacy save where `"global save"` already has bits 29 & 30 set (`word[0] = -2`),
+    // while `stage_progress["knaar_10"].cages` was empty AND world 5 total is 11/12 (no world fallback).
+    let mut legacy = crate::SaveState::new_campaign();
+    legacy.cages[5] = 11;
+    legacy.arrays.insert("global save".to_owned(), vec![-2, 0]);
+    let mut w2 = World::new(&lvl, ai.clone(), &chars);
+    w2.load_save(legacy);
+    assert_eq!(
+        w2.save_state().stage_counts("knaar_10").cages_found,
+        2,
+        "load_save must backfill stage_progress.cages from pre-existing global save cage bits"
+    );
+
+    // Case 3: Breaking a cage when `"global".IntegerArray_46` bit is ALREADY 1 (so CPA skips
+    // `SetBooleanInArray`) must STILL record both `run_cages` and `stage_progress.cages`!
+    let mut w3 = World::new(&lvl, ai, &chars);
+    for a in &mut w3.actors {
+        if a.name.contains("GArrival") || a.name.contains("MultiCine") {
+            a.active = false;
+        }
+    }
+    for _ in 0..15 {
+        w3.step(1.0 / 60.0);
+    }
+    // Pre-set global bit 29 (`OLP_Cage_Gouffre`, Int_6=28) WITHOUT recording in `stage_progress`.
+    let g = w3.find_global().unwrap();
+    if let Some(crate::Value::Array(arr)) = w3.actors[g].mind.as_mut().unwrap().vars.get_mut(46) {
+        arr[0] = crate::Value::Int(-2);
+    }
+    // Deliver a long-range rocket hit collider directly onto `OLP_Cage_Gouffre` from afar (`too_far` > 70).
+    let cage3 = w3.find("OLP_Cage_Gouffre").unwrap();
+    w3.actors[cage3].custom_bits &= !crate::world::custom_bits::NO_AI;
+    w3.actors[cage3].collider = Some(crate::Collider {
+        hit: true,
+        priority: 250,
+        kind: 0,
+        reals: [32.0, 255.0, 0.0, 0.0],
+        vectors: [Vec3::ZERO; 4],
+        actors: [None; 4],
+    });
+    for _ in 0..15 {
+        w3.step(1.0 / 60.0);
+    }
+    assert!(
+        w3.describe(cage3).contains("rule[2]"),
+        "long-range hit cage must wake and transition to rule[2], got {}",
+        w3.describe(cage3)
+    );
+    assert!(
+        w3.is_cage_freed_this_run("OLP_Cage_Gouffre"),
+        "ChangeMyComport hook must record run_cages even when global bit was already set"
+    );
+    assert_eq!(
+        w3.save_state().stage_counts("knaar_10").cages_found,
+        1,
+        "ChangeMyComport hook must record stage_progress.cages even when global bit was already set"
+    );
+}
+
 
 
 

@@ -116,6 +116,7 @@ impl Water {
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
         lights_layout: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Water {
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let make_layout = |label, multisampled| {
@@ -237,7 +238,7 @@ impl Water {
                         targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache,
                 });
                 pipelines.insert((cull, samples), pipeline);
 
@@ -275,7 +276,7 @@ impl Water {
                         targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache,
                 });
                 mirror_pipelines.insert((cull, samples), mirror_pipeline);
             }
@@ -300,7 +301,7 @@ impl Water {
             mirror_pipelines,
             uniform,
             sampler,
-            ripples: Ripples::new(device),
+            ripples: Ripples::new(device, cache),
             reflection: None,
             refl_gen: 0,
             cached_bg: None,
@@ -530,7 +531,7 @@ pub fn security_monitor_camera(
 }
 
 impl Ripples {
-    fn new(device: &wgpu::Device) -> Ripples {
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Ripples {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ripples"), source: wgpu::ShaderSource::Wgsl(include_str!("ripples.wgsl").into()) });
         let compute = wgpu::ShaderStages::COMPUTE;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -563,7 +564,7 @@ impl Ripples {
             module: &shader,
             entry_point: Some("step"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         let texture = |label| {
             device

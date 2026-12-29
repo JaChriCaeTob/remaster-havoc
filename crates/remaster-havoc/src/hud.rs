@@ -796,6 +796,18 @@ pub fn draw_secret_finder_guides(
     let t = tx.min(ty);
     sx = center.x + dx * t;
     sy = center.y + dy * t;
+    // Keep off-screen Secret Finder edge arrows & pills clear of the bottom-right lifebar
+    // and superpower medallion so they never overlap Classic or Modern HUD elements.
+    let hud_scale = (screen.height() / 720.0).clamp(0.85, 2.0);
+    let br_keepout_x = screen.max.x - 360.0 * hud_scale;
+    let br_keepout_y = screen.max.y - 140.0 * hud_scale;
+    if sx > br_keepout_x && sy > br_keepout_y {
+        if (sx - br_keepout_x) < (sy - br_keepout_y) {
+            sx = br_keepout_x;
+        } else {
+            sy = br_keepout_y;
+        }
+    }
 
     let pulse = 1.0 + 0.10 * (time * 5.0).sin();
     let tip_len = 16.0 * pulse;

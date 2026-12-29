@@ -40,6 +40,7 @@ impl Crystal {
         format: wgpu::TextureFormat,
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Crystal {
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -125,7 +126,7 @@ impl Crystal {
                             })],
                         }),
                         multiview_mask: None,
-                        cache: None,
+                        cache,
                     });
                     pipelines.insert((cull, depth_write, samples), pipeline);
                 }

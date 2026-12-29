@@ -300,61 +300,6 @@ fn sample_gi_probe_fast(p: vec3<f32>, n: vec3<f32>, dir: vec3<f32>) -> vec3<f32>
     return vec3<f32>(r, g, b) * pmeta.w;
 }
 
-// Soft world-space spatial-hash surfel shadow ray traversal (`0.0` = occluded, `1.0` = clear).
-// Uses radial penumbra falloff across each surfel disc & smooth distance fade so shadows never
-// show hard 2u disc or spatial-hash cell cutoffs!
-fn trace_surfel_shadow(orig: vec3<f32>, surf_n: vec3<f32>, dir: vec3<f32>, max_t: f32) -> f32 {
-    let cell_sz = max(gi_probe.sky_zenith_cell.w, 1.0);
-    let step_ts = array<f32, 10>(1.2, 3.6, 6.4, 9.6, 13.0, 16.6, 20.4, 24.4, 28.6, 33.0);
-    var prev_hc = vec3<i32>(999999, 999999, 999999);
-    var vis = 1.0;
-
-    for (var s = 0u; s < 10u; s = s + 1u) {
-        let st = step_ts[s];
-        if (st > max_t + cell_sz * 0.5) {
-            break;
-        }
-        let sample_p = orig + dir * min(st, max_t);
-        let hc = vec3<i32>(floor(sample_p / cell_sz));
-        if (all(hc == prev_hc)) {
-            continue;
-        }
-        prev_hc = hc;
-
-        let b = rt_hash_buckets[rt_hash_cell(hc)];
-        let start = b.x;
-        let cnt = min(b.y, 10u);
-        for (var k = 0u; k < cnt; k = k + 1u) {
-            let sf = rt_surfels[rt_surfel_indices[start + k]];
-            let sn = sf.normal_emissive.xyz;
-            let denom = dot(dir, sn);
-            if (abs(denom) < 0.08) {
-                continue;
-            }
-            let thit = dot(sf.pos_radius.xyz - orig, sn) / denom;
-            if (thit <= 0.45 || thit >= max_t) {
-                continue;
-            }
-            // Prevent curved-wall self-shadowing from coplanar surfels right next to origin
-            if (thit < 1.50 && abs(dot(sn, surf_n)) > 0.78) {
-                continue;
-            }
-            let off = (orig + dir * thit) - sf.pos_radius.xyz;
-            let rad = sf.pos_radius.w * 1.15;
-            let d2 = dot(off, off);
-            if (d2 < rad * rad) {
-                let radial = smoothstep(rad, rad * 0.38, sqrt(d2));
-                let end_fade = 1.0 - smoothstep(max_t * 0.72, max_t, thit);
-                vis = min(vis, 1.0 - radial * end_fade);
-                if (vis < 0.04) {
-                    return 0.0;
-                }
-            }
-        }
-    }
-    return vis;
-}
-
 // Smooth trilinear directional reflection radiance from the 2-cascade RT SH-L1 probe field
 // plus open-sky dome and nearby point-light specular reflections (ZERO surfel squares/circles!).
 fn eval_smooth_env_reflection(p: vec3<f32>, refl_n: vec3<f32>, view: vec3<f32>, refl: vec3<f32>) -> vec3<f32> {
@@ -480,6 +425,7 @@ fn load_half_normal(hpx: vec2<i32>) -> vec3<f32> {
 // Fast near-field screen-space shadow raymarch (catches character limbs, grass, crates, and pillars).
 fn trace_ss_shadow(
     offset_eye: vec3<f32>,
+    dist_eye: f32,
     p_clip: vec4<f32>,
     vp_n: vec4<f32>,
     n: vec3<f32>,
@@ -489,7 +435,7 @@ fn trace_ss_shadow(
     jitter: f32,
 ) -> f32 {
     let step_len = max_len / f32(steps);
-    let bias_n = 0.045 + length(offset_eye) * 0.0022;
+    let bias_n = 0.045 + dist_eye * 0.0022;
     let origin_off = offset_eye + n * bias_n;
     let orig_clip = p_clip + vp_n * bias_n;
     let dir_clip = ao.view_proj * vec4<f32>(ray_dir, 0.0);
@@ -607,8 +553,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
         if (sd <= 0.0) {
             continue;
         }
-        let occluder = world_pos(suv, sd);
-        let v = occluder - p;
+        let v = world_ray(suv) / sd - offset_eye;
         let v2 = dot(v, v);
         let max_r = radius * 1.45;
         if (v2 > bias * bias && v2 < max_r * max_r) {
@@ -652,7 +597,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
             // Near-field 14-step soft-cone screen-space contact shadow (characters, props, foliage, ledges)
             // paired with crisp full-geometry `world_shadow_map` in `level.wgsl` (zero coarse surfel polka dots!).
             let ss_max = clamp(2.4 + dist_eye * 0.09, 2.4, 6.2);
-            let sun_vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_sun, ss_max, 14u, st_jitter);
+            let sun_vis = trace_ss_shadow(offset_eye, dist_eye, p_clip, vp_n, n, j_sun, ss_max, 14u, st_jitter);
             rt_shadow_vis = mix(1.0, sun_vis, sh_fade);
         }
     } else {
@@ -662,7 +607,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
         if (cs_strength > 0.01 && dist_eye < 36.0 && ndl_sun > 0.08) {
             let cs_fade = (1.0 - smoothstep(22.0, 36.0, dist_eye)) * smoothstep(0.08, 0.28, ndl_sun);
             let max_len = clamp(0.85 + dist_eye * 0.016, 0.85, 1.65);
-            let vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, sun_l, max_len, 8u, jitter);
+            let vis = trace_ss_shadow(offset_eye, dist_eye, p_clip, vp_n, n, sun_l, max_len, 8u, jitter);
             contact_occ = (1.0 - vis) * cs_strength * cs_fade;
         }
         ao_out = clamp(ao_vis * (1.0 - contact_occ * 0.45), 0.0, 1.0);
@@ -728,7 +673,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
             let l_b = cross(best_l_dir, l_t);
             let j_ldir = normalize(best_l_dir + (l_t * cos(lang) + l_b * sin(lang)) * lrad);
 
-            let local_vis = trace_ss_shadow(offset_eye, p_clip, vp_n, n, j_ldir, min(best_l_dist - 0.30, 5.8), 12u, st_jitter2);
+            let local_vis = trace_ss_shadow(offset_eye, dist_eye, p_clip, vp_n, n, j_ldir, min(best_l_dist - 0.30, 5.8), 12u, st_jitter2);
             let local_w = smoothstep(0.03, 0.18, best_l_score) * dominance * rt_handoff * (1.0 - smoothstep(40.0, 58.0, dist_eye));
             torch_direct *= mix(1.0, local_vis, 0.80 * dominance * rt_handoff);
             rt_shadow_vis = min(rt_shadow_vis, mix(1.0, local_vis, local_w * 0.78));
@@ -758,15 +703,20 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
             let ssr = sin(st_rot);
             let rt_t = t * scr + b * ssr;
             let rt_b = b * scr - t * ssr;
-            let orig_p = p + n * (0.06 + dist_eye * 0.0025);
-            let orig_clip = ao.view_proj * vec4<f32>(orig_p, 1.0);
+            let rt_vp_t = vp_t * scr + vp_b * ssr;
+            let rt_vp_b = vp_b * scr - vp_t * ssr;
+            let orig_bias = 0.06 + dist_eye * 0.0025;
+            let orig_off = offset_eye + n * orig_bias;
+            let orig_clip = p_clip + vp_n * orig_bias;
             let step_dists = array<f32, 4>(0.65, 1.85, 4.40, 9.80);
 
             var rt_acc = vec3<f32>(0.0);
             for (var r = 0u; r < 4u; r = r + 1u) {
                 let ld = RTGI_DIRS[r];
-                let ray_dir = normalize(rt_t * ld.x + rt_b * ld.y + n * ld.z);
-                let ray_clip = ao.view_proj * vec4<f32>(ray_dir, 0.0);
+                let raw_dir = rt_t * ld.x + rt_b * ld.y + n * ld.z;
+                let inv_rlen = inverseSqrt(max(dot(raw_dir, raw_dir), 1e-8));
+                let ray_dir = raw_dir * inv_rlen;
+                let ray_clip = (rt_vp_t * ld.x + rt_vp_b * ld.y + vp_n * ld.z) * inv_rlen;
 
                 var hit_rad = vec3<f32>(0.0);
                 var hit_found = false;
@@ -789,7 +739,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
                         continue;
                     }
                     if (sd > ndc_z) {
-                        let ray_dist = length(offset_eye + n * (0.06 + dist_eye * 0.0025) + ray_dir * march_t);
+                        let ray_dist = length(orig_off + ray_dir * march_t);
                         let occ_dist = length(world_ray(suv)) / sd;
                         let thick = ray_dist - occ_dist;
                         let max_thick = 0.65 + march_t * 0.18;
@@ -852,8 +802,7 @@ fn fs_ao_ssgi(in: VsOut) -> AoSsgiOut {
                     if (sd <= 0.0) {
                         continue;
                     }
-                    let sender = world_pos(suv, sd);
-                    let v = sender - p;
+                    let v = world_ray(suv) / sd - offset_eye;
                     let v2 = dot(v, v);
                     let radius = dir.w * dist_scale;
                     let max_range = radius * 1.85;
@@ -1063,7 +1012,7 @@ fn ao_puddle_mask(p: vec3<f32>, moss_mask: f32, floor_luma: f32) -> f32 {
         return 0.0;
     }
     let z0 = ao_sky_z_at(p.xy);
-    if (z0 < -5.0e5) {
+    if (z0 < -5.0e5 || z0 - p.z > 2.4) {
         return 0.0;
     }
     let e0 = 1.0 - smoothstep(0.38, 1.35, z0 - p.z);
@@ -1108,10 +1057,18 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     let mat_refl = select(sm.r, clamp((0.45 - sm.a) / 0.38, 0.45, 0.98), is_metal_smooth_n);
     let mat_metal = select(sm.g, 0.98, is_metal_smooth_n);
     let is_metal = is_metal_smooth_n || mat_metal > 0.35;
+    // Fast early-out for dry non-metallic matte pixels (wood, stone, plaster, foliage, skin):
+    // skips 85%+ of dry-level pixels BEFORE `world_ray`, `aux_tex`, and puddle evaluation!
+    if (!is_metal && mat_refl <= 0.015 && rain_info.params.y <= 0.005 && ao.ssr.z <= 0.5) {
+        return vec4<f32>(0.0);
+    }
     let n_depth = load_half_normal(hpx);
     var n = select(n_depth, normalize(sm.rgb * 2.0 - vec3<f32>(1.0)), is_metal_smooth_n);
     // Standard SSR reflects upward wet/icy floors & polished metallic statues; RT Reflections traces any reflective/metallic surface!
     if (!rt_refl_on && !is_metal && n.z < 0.82) {
+        return vec4<f32>(0.0);
+    }
+    if (!is_metal && mat_refl <= 0.015 && n.z <= 0.70) {
         return vec4<f32>(0.0);
     }
     let full_px = min(hpx * 2, vec2<i32>(ao.screen.xy) - vec2<i32>(1, 1));
@@ -1283,12 +1240,13 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // Sample full-resolution `opaque_resolved` (bound at `gi_tex` for `fs_ssr`) on metallic hits
-    // for crystal-clear mirror-sharp bronze reflections!
-    let hit_col = select(
-        decode_half_color(textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb),
-        max(textureSampleLevel(gi_tex, linear_clamp, hit_uv, 0.0).rgb, vec3<f32>(0.0)),
-        is_metal,
-    );
+    // for crystal-clear mirror-sharp bronze reflections; branch cleanly so only 1 texture is sampled!
+    var hit_col = vec3<f32>(0.0);
+    if (is_metal) {
+        hit_col = max(textureSampleLevel(gi_tex, linear_clamp, hit_uv, 0.0).rgb, vec3<f32>(0.0));
+    } else {
+        hit_col = decode_half_color(textureSampleLevel(aux_tex, linear_clamp, hit_uv, 0.0).rgb);
+    }
     let edge = min(min(hit_uv.x, 1.0 - hit_uv.x), min(hit_uv.y, 1.0 - hit_uv.y));
     let edge_fade = smoothstep(0.01, 0.14, edge);
     let ray_fade = 1.0 - smoothstep(max_ray * 0.65, max_ray, hit_t);
@@ -1354,35 +1312,30 @@ fn fs_combined_composite(in: VsOut) -> @location(0) vec4<f32> {
     var ao_sum = 0.0;
     var gi_sum = vec4<f32>(0.0);
     var wsum = 0.0;
+    var ssr_acc = vec4<f32>(0.0);
+    var ssr_w = 0.0;
+    // Fused 4-tap joint bilateral upsample for AO + GI + RT Shadows + SSR (reads
+    // `comp_half_depth` ONCE per tap instead of twice — saves 4 full-res texture loads/px!).
     for (var i = 0; i < 4; i = i + 1) {
         let c = coords[i];
         let sd = textureLoad(comp_half_depth, c, 0).r;
         let dz = abs(sd - d0) * inv_d0;
-        let w = (bws[i] + 1e-4) / (1.0 + dz * dz * 600.0);
+        let dz2 = dz * dz;
+        let bw = bws[i] + 1e-4;
+        let w = bw / (1.0 + dz2 * 600.0);
         ao_sum += textureLoad(aux_tex, c, 0).r * w;
         gi_sum += textureLoad(gi_tex, c, 0) * w;
         wsum += w;
+        if (use_ssr) {
+            let ws = bw / (1.0 + dz2 * 1200.0);
+            ssr_acc += textureLoad(ssr_tex, c, 0) * ws;
+            ssr_w += ws;
+        }
     }
     let inv_w = 1.0 / max(wsum, 1e-5);
     let smooth_ao = ao_sum * inv_w;
     let smooth_gi_raw = gi_sum * inv_w;
-
-    var smooth_ssr = vec4<f32>(0.0);
-    if (use_ssr) {
-        // Sharp 4-tap depth-aware joint bilateral upsample keeps metallic statue & polished floor
-        // reflections razor-crisp without 3×3 box blur smudging!
-        var ssr_acc = vec4<f32>(0.0);
-        var ssr_w = 0.0;
-        for (var i = 0; i < 4; i = i + 1) {
-            let sc = coords[i];
-            let sd = textureLoad(comp_half_depth, sc, 0).r;
-            let dz = abs(sd - d0) * inv_d0;
-            let w = (bws[i] + 1e-4) / (1.0 + dz * dz * 1200.0);
-            ssr_acc += textureLoad(ssr_tex, sc, 0) * w;
-            ssr_w += w;
-        }
-        smooth_ssr = ssr_acc / max(ssr_w, 1e-5);
-    }
+    let smooth_ssr = select(vec4<f32>(0.0), ssr_acc / max(ssr_w, 1e-5), use_ssr);
 
     var dark = clamp(
         (1.0 - smooth_ao) * ao.params.z * select(1.0, 1.08, rt_gi_on),

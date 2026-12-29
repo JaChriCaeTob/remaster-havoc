@@ -10,6 +10,7 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
+    pub adapter_info: wgpu::AdapterInfo,
 }
 
 pub enum Frame {
@@ -91,6 +92,17 @@ pub fn select_hdr_feature(adapter: &wgpu::Adapter) -> wgpu::Features {
     }
 }
 
+/// Selects optional performance features supported by `adapter`:
+/// compact `Rg11b10Ufloat` HDR render targets (when full 4× MSAA/blend/filter is
+/// advertised) and `PIPELINE_CACHE` (for persistent on-disk shader PSO caching).
+pub fn select_optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    let mut feats = select_hdr_feature(adapter);
+    if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        feats |= wgpu::Features::PIPELINE_CACHE;
+    }
+    feats
+}
+
 impl Gpu {
     pub fn new(window: Arc<Window>, vsync: bool) -> Result<Self, String> {
         let instance = create_instance();
@@ -98,7 +110,7 @@ impl Gpu {
         let adapter = request_adapter(&instance, Some(&surface))?;
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
-        let optional_features = select_hdr_feature(&adapter);
+        let optional_features = select_optional_features(&adapter);
         let (device, queue) = crate::render::dlss::request_device_with_ngx(
             &adapter,
             &wgpu::DeviceDescriptor {
@@ -144,7 +156,7 @@ impl Gpu {
         };
         surface.configure(&device, &config);
         log::info!("GPU: {adapter_name}, surface {format:?}");
-        Ok(Self { surface, device, queue, config })
+        Ok(Self { surface, device, queue, config, adapter_info: info })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

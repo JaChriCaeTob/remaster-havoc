@@ -1,0 +1,83 @@
+# Rayman 3: Remaster Havoc — Hoodlum Warship Riveted Cannonball (`hoodlum_cannonball`)
+# Lean watertight Sculta hard-surface silhouette (~1,300 tris, 1 draw call):
+#   orig bounds (`Sea_10` `NIK_mCanonBall obj[0]`, `charact/celoche02.gf`):
+#     [-2.412..+2.412] all axes (radius = 2.412 m giant naval bomb!)
+#   - Smooth hammered cast-iron sphere (`r = 2.33 m`, 24 segs x 14 rings)
+#   - Heavy chamfered riveted equatorial iron girth-band + twin meridian cross-straps
+#   - Stepped bolted cast-brass & iron naval fuse turret seated inside r <= 2.412 m
+#   - Twin forged steel lifting lugs + short curved braided powder-fuse stub with glowing tip
+#   ALL patchwork armor plates, forged iron staples, recessed bolted hatches, cast-iron
+#   pitting & sea-salt rust are BAKED 1:1 into the 1024x1024 MaterialCraft PBR atlas (`boss_ordnance`)!
+
+smooth(38)
+
+# 1. Forged Hammered Cast-Iron Naval Bomb Sphere (`cb_shell`)
+cb_shell = sphere(2.330, segs=24, rings=14)
+  | deform("noise", amount=0.022, scale=1.4, octaves=2, seed=31)
+  | mat("mat_cb_iron", color=(0.24, 0.22, 0.22), metallic=0.84, roughness=0.46)
+  | group("hoodlum_cannonball")
+
+# 2. Chamfered Forged Equatorial Girth-Band & Twin Meridian Reinforcing Straps (`cb_bands`)
+#    Closed hollow ring profile (ends back on start point) -> lean watertight shell with zero inner waste!
+_eq_band = revolve([
+    (2.26, -0.22),
+    (2.40, -0.17),
+    (2.41,  0.00),
+    (2.40,  0.17),
+    (2.26,  0.22),
+    (2.26, -0.22)
+], segs=24)
+
+_merid_a = _eq_band | rot(90, 0, 0) | scale(0.996, 1.0, 0.996)
+_merid_b = _eq_band | rot(0, 90, 0) | scale(0.996, 0.996, 1.0)
+
+cb_bands = union([_eq_band, _merid_a, _merid_b])
+  | intent("seated")
+  | mat("mat_cb_band", color=(0.30, 0.28, 0.27), metallic=0.88, roughness=0.38)
+  | group("hoodlum_cannonball")
+
+# 3. Stepped Bolted Cast-Brass Naval Fuse Turret (`cb_collar`) & Twin Forged Lifting Lugs (`cb_lug_l/r`)
+cb_collar = revolve([
+    (0.00, 1.98),
+    (0.68, 1.98),
+    (0.66, 2.18),
+    (0.56, 2.25),
+    (0.52, 2.38),
+    (0.42, 2.43),
+    (0.22, 2.43),
+    (0.18, 2.28),
+    (0.00, 2.28)
+], segs=14)
+  | intent("seated")
+  | mat("mat_cb_brass", color=(0.62, 0.46, 0.22), metallic=0.86, roughness=0.36)
+  | group("hoodlum_cannonball")
+
+def lift_lug(sgn) = (
+    union([
+        cyl(0.22, 0.30, segs=10) | rot(0, sgn * 68, 0) | move(sgn * 2.04, 0.0, 0.72),
+        torus(0.21, 0.068, segs=12, rings=8) | rot(90, 0, 0) | rot(0, sgn * 22, 0) | move(sgn * 2.14, 0.0, 0.88)
+    ])
+    | intent("seated")
+    | mat("mat_cb_brass", color=(0.62, 0.46, 0.22), metallic=0.86, roughness=0.36)
+    | group("hoodlum_cannonball")
+)
+
+cb_lug_l = lift_lug(-1.0)
+cb_lug_r = lift_lug( 1.0)
+
+# 4. Curved Braided Hemp Powder-Fuse Stub (`cb_fuse`) + Glowing Ember Tip (`cb_ember`)
+cb_fuse = tube([
+    (0.00, 0.00, 2.26),
+    (0.04, 0.02, 2.44),
+    (0.18, 0.05, 2.54),
+    (0.35, 0.08, 2.50)
+], 0.084, segs=8)
+  | intent("seated")
+  | mat("mat_cb_rope", color=(0.56, 0.46, 0.30), metallic=0.0, roughness=0.92)
+  | group("hoodlum_cannonball")
+
+cb_ember = sphere(0.105, segs=10, rings=8)
+  | move(0.37, 0.08, 2.49)
+  | intent("seated")
+  | mat("mat_cb_ember", color=(1.00, 0.56, 0.14), metallic=0.0, roughness=0.35)
+  | group("hoodlum_cannonball")

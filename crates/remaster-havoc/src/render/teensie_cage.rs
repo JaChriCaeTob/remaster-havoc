@@ -543,6 +543,11 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_cage_obj();
+    let _ = baked_cage_textures();
+}
+
 fn baked_cage_textures() -> &'static BakedCageTextures {
     static CACHE: OnceLock<BakedCageTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

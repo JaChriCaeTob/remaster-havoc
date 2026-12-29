@@ -1416,9 +1416,12 @@ impl LevelView {
                                         if let Some(disk_save) = crate::save::read_slot_state(slot) {
                                             world.game_flow.save.merge_persistent_progress(&disk_save);
                                         }
+                                        world.backfill_stage_cages_from_global_bits();
                                         if crate::save::write_slot_state_merged(slot, &mut world.game_flow.save) {
                                             self.saved_sync = Some((slot, world.game_flow.save.clone()));
                                         }
+                                    } else {
+                                        world.backfill_stage_cages_from_global_bits();
                                     }
                                     world.cheats = self.cheats;
                                     world.set_language(self.language.fix_name());
@@ -5203,7 +5206,10 @@ pub(crate) fn load(
     let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
     data.environment = Environment::new(&sectors);
     data.characters.set_lighting(Lighting::new(&sectors));
-    data.lights = LevelLights::new_with_flames(&sectors, &data.flames);
+    data.lights = LevelLights::new_with_flames_and_lamps(&sectors, &data.flames, &data.hanging_lamps);
+    // Pre-build packed GPU vertices, 2D water tris, and RT-GI surfels right here on the
+    // background loader thread so main-thread `LevelScene::upload` has near-zero CPU stall.
+    data.prepare_for_upload();
     let camera = start_camera(&level, &data);
     let sound = match (SoundBank::load_for_level(dir, name), AudioArchives::open(dir)) {
         (Ok(bank), Ok(archives)) => Some((bank, archives)),

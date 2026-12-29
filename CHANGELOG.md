@@ -2,6 +2,28 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.10.0] — 2026-12-29 — AAA World Prop & Boss Ordnance Overhaul, Persistent GPU Pipeline Cache, AppImageHub Packaging & Gameplay Fixes
+
+### Added
+- **Wave of 14 Remastered Hard-Surface & Organic World Props (`Updated Models` / `M`, Blender Cycles 2048→1024 Baked PBR + Raytraced AO)** — Every prop toggles cleanly back to its original 2003 mesh via `M` or `F1` and showcases in the expanded **Dev Playground**:
+  - **Organic Mushroom Giant Vortex Screws (`vortex_screw.rs`, 7 Campaign Levels):** Plump, gently rounded and organically uneven mushroom dome cap with wavy margin, 72 sculpted curved underside *Lamellen* (36 primary + 36 secondary gills, zero straight bars), and an undulating helical auger stem across dedicated **Livid Dead Petrified Stone-Mushroom** (`lan_pasdevis00.gf`) and **Clearleaf Forest Spotted Toadstool** (`wood_padvis.gf`) 1024×1024 biome atlases.
+  - **Boss & Combat Ordnance (`boss_ordnance.rs`, `razoff_ball.rs`):** Céloche's riveted brass-and-iron Homing Torpedo, Razoff's forged iron Dungeon Wrecking Ball, Razoff's barbed Harpoon, Razoff's spiked Naval Mine, and Hoodlum cast-iron Cannonballs.
+  - **Traversal, Relics & Signature Gear (`world_gear.rs`, `action_props.rs`):** 4-bone rigged LockJaw Grapple-Ring Drone with spinning blur rotor, chased 24K Golden Teensie Crown Key with sapphire & ruby settings, Rayman's Jet Funkyboard & Summit Snowboard, Mansion Gothic Floor Candelabra with sculpted dripping wax & ruby finial, and Hoodlum Flagpole Mast.
+  - **Industrial & Environmental Props (`industrial_props.rs`, `factory_oil_lamp.rs`):** Summit Mountain Alpine Storm Lantern, Factory Steam Grate with non-stretched UVs, carriage bolts & soot louvers, Factory Floor Switch with hammered copper skirt & weathered oak planks, and swinging/static chained Factory Oil Lamps with lamp-centered moving light sources.
+- **Persistent On-Disk GPU Shader Pipeline Cache & Background Asset Prewarming (`pipeline_cache.rs`, `render/mod.rs`)** — Serializes compiled Vulkan/DX12/Metal `wgpu::PipelineCache` binaries to disk and pre-parses embedded OBJ/PNG assets on a background thread at startup, dramatically reducing area-transition loading hitches across the campaign.
+- **AppImageHub-Compliant Linux AppImage & AppStream Metainfo (`packaging/package-appimage.sh`, `packaging/linux/io.github.jachricaetob.remaster_havoc.appdata.xml`)** — Bundles XKB/X11 fallback libraries (`usr/lib/fallback/`, loaded only when absent on the host), adds validated AppStream metainfo, adopts AppImageHub naming (`Remaster_Havoc-<version>-<arch>.AppImage`), and adds an explicit `<h1>Remaster Havoc</h1>` header for clean catalog ingestion.
+- **Permanent AAA Modeling Standard (`docs/MODELING_STANDARD.md`, `AGENTS.md`)** — Codifies our Blender Cycles 2048→1024 DirectX normal + raytraced AO + MaterialCraft PBR baking pipeline and dual studio/Vulkan visual verification gates.
+
+### Improved
+- **Engine & Rendering Optimization Pass** — Tightened hot-path GPU passes, shadow updates, and shader allocations for leaner frame times at identical visual fidelity.
+
+### Fixed
+- **Rocket-Opened Teensie Cages, `Knaar_10` Secret & `menu_20` Secret Door (`r3-sim`, `campaign.rs`)** — Teensie cages destroyed with a Shock Rocket now properly credit stage and campaign collection stats, `Knaar_10`'s mandatory pressure plate is no longer misflagged as a secret (the hidden Green Gem room is now marked instead), and Roméo Patti's ceiling secret door opens reliably when the target switch is struck.
+- **Classic 2003 HUD Alignment, Hanging Lamps & Gameplay Polish (`hud_classic.rs`, `flame.rs`, `r3-sim`)** — Fixed Classic 2003 HUD element alignment, removed misplaced god-ray cards on static hanging lamps, fixed Infinite Helicopter behavior during fixed-camera sequences, restored Plum auto-targeting, and ensured Plums always hang stem-up on trees.
+- **macOS CI Runner Fix (`.github/workflows/ci.yml`)** — Migrated CI from retired `macos-14` runners to `macos-15` so macOS checks pass reliably alongside Linux and Windows.
+
+---
+
 ## [1.9.1] — 2026-12-28 — Classic 2003 Rayman 3 HUD (`F2`), macOS Release Fix & Automated Release Checksums / VirusTotal
 
 ### Added

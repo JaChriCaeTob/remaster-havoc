@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use r3_data::cnt::CntArchive;
@@ -34,6 +34,7 @@ pub struct OriginalInfo {
     pub levels: u32,
 }
 
+#[derive(Clone)]
 pub struct ResolvedTexture {
     pub source: TextureSource,
     /// Mip levels, full size first. Replacements come as one level; the
@@ -42,6 +43,11 @@ pub struct ResolvedTexture {
     pub original: OriginalInfo,
 }
 
+/// Cap decoded `.gf` cross-level cache so shared `fix` / character / world
+/// textures load instantaneously across consecutive area transitions while
+/// keeping RAM footprint bounded (~35–50 MB max).
+const MAX_CACHED_TEXTURES: usize = 768;
+
 /// One consistent state of the replaceable assets.
 pub struct Assets {
     pub rework: Rework,
@@ -49,6 +55,8 @@ pub struct Assets {
     pub texts: TextDefs,
     /// Files in the rework folder with their modification times.
     files: HashMap<PathBuf, SystemTime>,
+    /// Cross-level decoded texture cache (invalidated whenever `AssetHub` refreshes).
+    decoded_cache: Mutex<HashMap<(String, usize), ResolvedTexture>>,
     /// Bumped when the fonts or the text entries change.
     pub fonts_version: u64,
     pub texts_version: u64,
@@ -69,7 +77,16 @@ impl Assets {
         let files = rework.scan();
         let fonts = FontSet::load(&rework.fonts_dir());
         let texts = TextDefs::load(&rework.text_file());
-        Self { rework, fonts, texts, files, fonts_version: 0, texts_version: 0, version: 0 }
+        Self {
+            rework,
+            fonts,
+            texts,
+            files,
+            decoded_cache: Mutex::new(HashMap::new()),
+            fonts_version: 0,
+            texts_version: 0,
+            version: 0,
+        }
     }
 
     /// Where a texture comes from now.
@@ -85,6 +102,13 @@ impl Assets {
 
     /// A texture as the engine uses it, or with `original` as the game ships it.
     pub fn texture(&self, archive_name: &str, archive: &CntArchive, index: usize, original: bool) -> Result<ResolvedTexture, String> {
+        if !original {
+            if let Ok(guard) = self.decoded_cache.lock() {
+                if let Some(hit) = guard.get(&(archive_name.to_owned(), index)) {
+                    return Ok(hit.clone());
+                }
+            }
+        }
         let entry = &archive.entries()[index];
         let raw = archive.read(entry).map_err(|e| e.to_string())?;
         let decoded = || gf::decode(&raw).map_err(|e| e.to_string());
@@ -94,22 +118,35 @@ impl Assets {
             height: tex.height(),
             levels: tex.mips.len() as u32,
         };
-        if !original {
+        let resolved = if !original {
             if let Some(image) = self.rework.load(archive_name, &entry.path) {
                 let image = image?;
                 let (format, width, height, levels) = gf::peek(&raw).map_err(|e| e.to_string())?;
                 let original = OriginalInfo { format, width, height, levels };
-                return Ok(ResolvedTexture { source: TextureSource::Reworked, mips: vec![image], original });
-            }
-            if let Some(def) = self.texts.get(&entry.path) {
+                ResolvedTexture { source: TextureSource::Reworked, mips: vec![image], original }
+            } else if let Some(def) = self.texts.get(&entry.path) {
                 let tex = decoded()?;
                 let image = crate::text::render(def, &self.fonts, &tex.mips[0]);
-                return Ok(ResolvedTexture { source: TextureSource::Text, mips: vec![image], original: info(&tex) });
+                ResolvedTexture { source: TextureSource::Text, mips: vec![image], original: info(&tex) }
+            } else {
+                let tex = decoded()?;
+                let original = info(&tex);
+                ResolvedTexture { source: TextureSource::Original, mips: tex.mips, original }
+            }
+        } else {
+            let tex = decoded()?;
+            let original = info(&tex);
+            ResolvedTexture { source: TextureSource::Original, mips: tex.mips, original }
+        };
+        if !original {
+            if let Ok(mut guard) = self.decoded_cache.lock() {
+                if guard.len() >= MAX_CACHED_TEXTURES {
+                    guard.clear();
+                }
+                guard.insert((archive_name.to_owned(), index), resolved.clone());
             }
         }
-        let tex = decoded()?;
-        let original = info(&tex);
-        Ok(ResolvedTexture { source: TextureSource::Original, mips: tex.mips, original })
+        Ok(resolved)
     }
 
     /// What changed since `older`.
@@ -163,6 +200,7 @@ impl AssetHub {
             fonts: if fonts_changed { FontSet::load(&fonts_dir) } else { old.fonts.clone() },
             texts: if texts_changed { TextDefs::load(&text_file) } else { old.texts.clone() },
             files,
+            decoded_cache: Mutex::new(HashMap::new()),
             fonts_version: old.fonts_version + fonts_changed as u64,
             texts_version: old.texts_version + texts_changed as u64,
             version: old.version + 1,

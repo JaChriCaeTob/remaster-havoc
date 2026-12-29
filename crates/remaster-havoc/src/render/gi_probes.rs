@@ -163,9 +163,19 @@ struct SurfelAccum {
     area: f32,
 }
 
-impl SceneGiSurfels {
-    /// Builds and uploads the level's static surfel cache + O(1) spatial hash grid once at level load.
-    pub fn upload(device: &wgpu::Device, data: &LevelSceneData) -> Self {
+/// CPU-prebuilt static world surfels & spatial hash table (computed on the
+/// background level-loader thread so `LevelScene::upload` on the main thread
+/// only performs 3 fast GPU buffer uploads).
+pub struct GiSurfelBuildData {
+    pub surfel_count: usize,
+    pub surfels: Vec<GpuGiSurfel>,
+    pub buckets: Vec<[u32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+impl GiSurfelBuildData {
+    /// Extracts clustered static surfels + O(1) spatial hash grid on CPU (safe on worker threads).
+    pub fn build(data: &LevelSceneData) -> Self {
         let mat_avg: Vec<(Vec3, f32)> = data
             .materials
             .iter()
@@ -342,6 +352,17 @@ impl SceneGiSurfels {
             indices.push(0);
         }
 
+        Self { surfel_count, surfels, buckets, indices }
+    }
+}
+
+impl SceneGiSurfels {
+    /// Uploads pre-built CPU surfels + spatial hash grid to GPU storage buffers.
+    pub fn upload_prebuilt(device: &wgpu::Device, prebuilt: GiSurfelBuildData) -> Self {
+        let surfel_count = prebuilt.surfel_count;
+        let surfels = prebuilt.surfels;
+        let buckets = prebuilt.buckets;
+        let indices = prebuilt.indices;
         let surfel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("gi surfels"),
             contents: bytemuck::cast_slice(&surfels),
@@ -375,6 +396,11 @@ impl SceneGiSurfels {
             bucket_buf,
             index_buf,
         }
+    }
+
+    /// Builds and uploads the level's static surfel cache + O(1) spatial hash grid once at level load.
+    pub fn upload(device: &wgpu::Device, data: &LevelSceneData) -> Self {
+        Self::upload_prebuilt(device, GiSurfelBuildData::build(data))
     }
 }
 
@@ -418,7 +444,7 @@ pub struct GiProbePass {
 }
 
 impl GiProbePass {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gi probes compute"),
             source: wgpu::ShaderSource::Wgsl(include_str!("gi_probes.wgsl").into()),
@@ -547,7 +573,7 @@ impl GiProbePass {
             module: &shader,
             entry_point: Some("cs_update_probes"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
 
         let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {

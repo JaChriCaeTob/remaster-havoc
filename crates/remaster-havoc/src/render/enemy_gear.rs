@@ -250,6 +250,12 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_enemy_gear_obj();
+    let _ = baked_enemy_gear_textures();
+    let _ = baked_gear_sculta_textures();
+}
+
 fn baked_enemy_gear_textures() -> &'static BakedAtlasTextures {
     static CACHE: OnceLock<BakedAtlasTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

@@ -1879,6 +1879,33 @@ impl World {
                 return true;
             }
         }
+        // Long-range Shock Rocket hits on Teensie cages (`ODA_mTeenWoodCage`,
+        // `SET_mTeensy`, `ODA_mTeenMOutCage`, `ODA_mTeenMInCage`, `SET_mTeensyGhost`,
+        // e.g. `knaar_10`, `wood_50`, `knaar_30`, `fact_40`, `tower_10`): always wake
+        // a struck cage to consume its hit collider and finish breaking open even if
+        // Rayman fired from an adjacent sector or beyond `too_far`.
+        if actor.active
+            && !actor.template
+            && actor.model.as_deref().is_some_and(crate::campaign::is_cage_model)
+        {
+            let has_hit = actor.collider.is_some_and(|c| c.hit);
+            let breaking = actor
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .is_some_and(|b| {
+                    !b.reflex
+                        && if actor.model.as_deref() == Some("SET_mTeensyGhost") {
+                            b.index == 6
+                        } else {
+                            b.index == 2
+                        }
+                });
+            if has_hit || breaking {
+                return true;
+            }
+        }
         if !self.in_active_sector(a) {
             return false;
         }
@@ -1926,7 +1953,15 @@ impl World {
                     let d = (self.actors[a].position() - self.camera.position).abs();
                     d.x + d.y + d.z < self.actors[a].too_far.max(90.0)
                 };
-            if !near_cine_cam {
+            let breaking_cage = !self.actors[a].template
+                && self.actors[a].model.as_deref().is_some_and(crate::campaign::is_cage_model)
+                && self.actors[a]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 6));
+            if !near_cine_cam && !breaking_cage {
                 return false;
             }
         }
@@ -2168,6 +2203,7 @@ impl World {
         if frozen_by.is_none() {
             self.intercept_director_shake();
             self.apply_cheats_after_minds();
+            self.keep_tree_plums_upright();
             self.assist_shock_rocket();
             self.assist_lockjaw_and_reflux();
             self.assist_lept15_effects();
@@ -3308,7 +3344,11 @@ impl World {
                     let world_target = sw_pos + self.actors[sw_id].rotation() * local_center;
                     let rocket_pos = self.actors[rid].position();
                     let to_target = world_target - rocket_pos;
-                    if to_target.length_squared() > 1e-4 {
+                    let los_clear = !self
+                        .collision
+                        .ray(rocket_pos, world_target, false)
+                        .is_some_and(|h| h.point.distance(world_target) > 2.5);
+                    if los_clear && to_target.length_squared() > 1e-4 {
                         let dir = to_target.normalize();
                         self.actors[rid].transform = crate::spatial::facing(&self.actors[rid].transform, dir, false);
                         let speed = self.actors[rid]
@@ -3363,9 +3403,23 @@ impl World {
                     })
                     .unwrap_or(Vec3::ZERO);
                 let world_center = sw.position() + sw.rotation() * local_center;
-                let dist = rpos.distance(world_center).min(rpos.distance(sw.position()));
+                let mut dist = rpos.distance(world_center).min(rpos.distance(sw.position()));
+                for spo_ptr in [sw_spo0, sw_spo1].into_iter().flatten() {
+                    if let Some(&sidx) = self.spo_by_at.get(&spo_ptr) {
+                        dist = dist.min(rpos.distance(self.spos[sidx].world.w_axis.truncate()));
+                    }
+                }
                 let targetable = (sw.custom_bits & (1u64 << 45)) != 0;
-                let splash_r = if targetable { 5.8 } else { 4.2 };
+                let in_chimney_shaft = targetable
+                    && rpos.z >= sw.position().z - 7.5
+                    && (rpos.x - sw.position().x).hypot(rpos.y - sw.position().y) < 5.0;
+                let splash_r = if in_chimney_shaft {
+                    7.2
+                } else if targetable {
+                    5.8
+                } else {
+                    4.2
+                };
                 if (direct_spo_hit || dist <= splash_r) && best_sw.is_none_or(|(_, bd)| dist < bd) {
                     best_sw = Some((sw_id, dist));
                 }
@@ -4077,9 +4131,11 @@ impl World {
         }
         if self.cheats.infinite_helicopter && self.is_player_helicoptering() {
             if let Some(main) = self.main_actor {
-                if let Some(mind) = self.actors[main].mind.as_mut() {
-                    if let (Some(max_v), Some(cur_v)) = (mind.vars.get(62).cloned(), mind.vars.get_mut(63)) {
-                        *cur_v = max_v;
+                if self.can_use_movement_cheats(main) {
+                    if let Some(mind) = self.actors[main].mind.as_mut() {
+                        if let (Some(max_v), Some(cur_v)) = (mind.vars.get(62).cloned(), mind.vars.get_mut(63)) {
+                            *cur_v = max_v;
+                        }
                     }
                 }
             }
@@ -4104,6 +4160,65 @@ impl World {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// True when movement cheats (`super_speed`, `super_jump`, `infinite_helicopter`)
+    /// may assist actor `a`. Unlike [`Self::is_camera_scripted`], this stays `true`
+    /// during playable fixed-camera zones and boss cameras while staying off during
+    /// cutscenes (`cinemascope` / `StartCine`), Shock Rocket flight, non-Rayman
+    /// actors/vehicles, or external input locks (`NO_AI` / `NO_MECHANICS` / `UByte_4`).
+    pub(crate) fn can_use_movement_cheats(&self, a: ActorId) -> bool {
+        if Some(a) != self.main_actor {
+            return false;
+        }
+        if self.cinemascope || self.cine.active_camera.is_some() || self.shock_rocket_actor().is_some() {
+            return false;
+        }
+        let actor = &self.actors[a];
+        let is_rayman = actor.name.eq_ignore_ascii_case("Rayman")
+            || actor.family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case("Rayman"));
+        if !is_rayman || !actor.visible() {
+            return false;
+        }
+        let blocked_bits = custom_bits::NO_AI | custom_bits::NO_MECHANICS;
+        if (actor.custom_bits & blocked_bits) != 0 || self.is_externally_input_locked(actor) {
+            return false;
+        }
+        true
+    }
+
+    /// Ensures plums growing or hanging on tree branches (`NIK_mPlum` `rule[0]`,
+    /// `rule[3]`, `rule[13]`) always stay strictly stem-up (`+Z` banking = world `+Z`),
+    /// preserving their yaw even if a level file had a slight tilt or an older save
+    /// left the plum tilted sideways.
+    fn keep_tree_plums_upright(&mut self) {
+        for a in 0..self.actors.len() {
+            if !self.actors[a].active || self.actors[a].template {
+                continue;
+            }
+            if !self.actors[a]
+                .model
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("NIK_mPlum"))
+            {
+                continue;
+            }
+            let rule_idx = self.actors[a]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .filter(|b| !b.reflex)
+                .map(|b| b.index);
+            if matches!(rule_idx, Some(0 | 3 | 13)) && self.actors[a].transform.z_axis.z < 0.999 {
+                let cur_x = self.actors[a].transform.x_axis.truncate();
+                self.actors[a].transform = crate::spatial::oriented_by_banking_and_horizon(
+                    &self.actors[a].transform,
+                    Vec3::Z,
+                    cur_x,
+                );
             }
         }
     }
@@ -4332,7 +4447,7 @@ impl World {
         }
         let mut in_speed = actor.speed;
         let mut horiz_speed_scale = 1.0;
-        if Some(a) == self.main_actor && !self.is_camera_scripted() {
+        if self.can_use_movement_cheats(a) {
             if self.cheats.super_speed {
                 horiz_speed_scale = 1.55;
             }

@@ -219,6 +219,11 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_matuvu_obj();
+    let _ = baked_matuvu_textures();
+}
+
 fn baked_matuvu_textures() -> &'static BakedMatuvuTextures {
     static CACHE: OnceLock<BakedMatuvuTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

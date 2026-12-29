@@ -7034,6 +7034,92 @@ fn menu_00_secret_corridor_and_slide_keep_solid_floor_and_emit_secret_popup() {
     );
 }
 
+#[test]
+fn moor_60_plum_stays_stem_up_on_tree_after_tilt() {
+    let Some(dir) = r3_data::install::guess() else { return };
+    let Ok(level) = Level::load(&dir, "moor_60") else { return };
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &chars);
+    for _ in 0..10 {
+        world.step(1.0 / 60.0);
+    }
+
+    // `ECO_Plum_01` must stay strictly stem-up (`z_axis ≈ +Z`) on its tree branch
+    // even if tilted 90 degrees while growing/hanging (`rule[13]` / `rule[3]`).
+    let pid = world.find("ECO_Plum_01").expect("ECO_Plum_01");
+    let ppos = world.actors[pid].position();
+    world.actors[pid].transform =
+        glam::Mat4::from_translation(ppos) * glam::Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    world.step(1.0 / 60.0);
+    assert!(
+        world.actors[pid].transform.z_axis.z > 0.999,
+        "ECO_Plum_01 on tree must stay strictly stem-up (+Z), got {:?}",
+        world.actors[pid].transform.z_axis.truncate()
+    );
+}
+
+#[test]
+fn menu_20_secret_door_opens_when_both_chimney_switches_flip() {
+    let Some(dir) = r3_data::install::guess() else { return };
+    let Ok(level) = Level::load(&dir, "menu_20") else { return };
+    let ai = std::sync::Arc::new(Ai::read(&level).expect("ai"));
+    let chars = Characters::read(&level).expect("chars");
+    let mut world = World::new(&level, ai, &chars);
+    for t in 0..240 {
+        world.step(1.0 / 60.0);
+        if t > 30 && !world.cinemascope && world.cine.active_names().is_empty() {
+            break;
+        }
+    }
+    world.end_cine("");
+    world.cinemascope = false;
+
+    let sw1 = world.find("FRG_Switch_Mural_01").expect("FRG_Switch_Mural_01");
+    let sw2 = world.find("FRG_Switch_Mural_02").expect("FRG_Switch_Mural_02");
+    let p_in = glam::Vec3::new(121.0, -289.5, -102.0);
+    let p_out = glam::Vec3::new(113.0, -289.5, -102.0);
+    assert!(world.collision.ray(p_in, p_out, false).is_some(), "secret door starts closed");
+
+    let hit = r3_sim::Collider {
+        hit: true,
+        priority: 250,
+        kind: 0,
+        reals: [32.0, 255.0, 0.0, 0.0],
+        vectors: [glam::Vec3::ZERO; 4],
+        actors: [world.main_actor, None, None, None],
+    };
+    // Flipping only one switch leaves the AND-gated secret door closed.
+    world.actors[sw2].collider = Some(hit.clone());
+    for _ in 0..90 {
+        world.step(1.0 / 60.0);
+    }
+    assert!(
+        world.spos[0].world.w_axis.z < -99.0,
+        "only one chimney switch flipped; secret door must stay closed (z={:.2})",
+        world.spos[0].world.w_axis.z
+    );
+
+    // Flipping the second switch opens SPO[0] (`FRG_SpoAutomaticDoor_Secret_Door`) +10u upward.
+    world.actors[sw1].collider = Some(hit);
+    for _ in 0..360 {
+        world.step(1.0 / 60.0);
+    }
+    assert!(
+        world.spos[0].world.w_axis.z > -91.0,
+        "both chimney switches flipped; SPO[0] must rise +10u to ~-90.17 (got z={:.2})",
+        world.spos[0].world.w_axis.z
+    );
+    assert!(
+        world.collision.ray(p_in, p_out, false).is_none(),
+        "collision through open menu_20 secret door must be clear"
+    );
+    assert!(
+        world.is_secret_found_this_run("menu_20_secret"),
+        "opening menu_20 secret door must record menu_20_secret"
+    );
+}
+
 
 
 

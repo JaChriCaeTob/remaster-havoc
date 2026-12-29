@@ -624,6 +624,11 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_black_lum_obj();
+    let _ = baked_black_lum_textures();
+}
+
 fn baked_black_lum_textures() -> &'static BakedBlackLumTextures {
     static CACHE: OnceLock<BakedBlackLumTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

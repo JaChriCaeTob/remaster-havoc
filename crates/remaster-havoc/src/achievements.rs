@@ -108,7 +108,7 @@ pub const ACHIEVEMENTS: &[AchievementDef] = &[
         id: 7,
         event: "all_secrets",
         title: "Master of Mysteries",
-        description: "Discover all 16 hidden secrets across every world.",
+        description: "Discover all 15 hidden secrets across every world.",
         points: 50,
         kind: None,
         bonus: false,

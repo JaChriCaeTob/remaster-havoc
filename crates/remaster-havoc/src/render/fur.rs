@@ -45,6 +45,7 @@ impl FurPass {
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
         shadow_receive_layout: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("fur"),
@@ -118,7 +119,7 @@ impl FurPass {
                     ],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let pipeline = make_pipe("fur 4x", SAMPLES);

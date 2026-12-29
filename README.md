@@ -2,6 +2,8 @@
   <img src="assets/branding/logo.png" alt="Remaster Havoc" width="380" />
 </p>
 
+<h1 align="center">Remaster Havoc</h1>
+
 <p align="center">
   <strong>A native modern remaster engine for <em>Rayman 3: Hoodlum Havoc</em> — written in Rust.</strong>
 </p>
@@ -20,9 +22,11 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.9.1)
+## Highlights (v1.10.0)
 
-- **Full RecompLauncher Support & Portable Linux AppImage** — Ships `recomplauncher.json` in every release archive (Linux `.AppImage` & `.tar.gz`, Windows `.zip`, macOS `arm64`/`x86_64` `.tar.gz`) with Easy Setup, Straight to Game, full in-launcher Display/Graphics/Audio/Controls/Keybinds/Ray Tracing settings, Cloud Saves, folder & cache actions, optional Windows NVIDIA DLSS fetch, and strict opt-in `{data}` isolation.
+- **14 High-Fidelity Cycles-Baked 3D World Props & Organic Mushroom Vortex Screws (`Updated Models` / `M`)** — Reworked world props, relics, and boss ordnance baked from high-poly Blender sculpts with 2048→1024 normal + raytraced AO + MaterialCraft PBR atlases (**Organic Mushroom Giant Vortex Screws** with 72 curved *Lamellen* gills across Limestone and Clearleaf Forest biomes, **Céloche's Torpedo**, **LockJaw Grapple-Ring Drone**, **Golden Teensie Crown Key**, **Jet Funkyboard & Snowboard**, **Mansion Gothic Floor Candelabra**, **Alpine Storm Lantern**, **Factory Steam Grate & Floor Switch**, **Chained Oil Lamps**, and **Razoff's Dungeon Gear**), all toggleable back to 2003 models via `M` or `F1`.
+- **Persistent GPU Pipeline Cache & Faster Area Loading** — Saves compiled shader pipelines on disk and prewarms embedded 3D models/PBR atlases in the background at startup to reduce area-transition stutters.
+- **Full RecompLauncher Support & AppImageHub-Ready Linux AppImage** — Ships `recomplauncher.json` in every release archive (`Remaster_Havoc-<version>-<arch>.AppImage` with bundled XKB/X11 fallback libs + AppStream metainfo, Linux `.tar.gz`, Windows `.zip`/`.exe`, macOS `arm64`/`x86_64` `.tar.gz`) with Easy Setup, Straight to Game, full in-launcher settings/keybinds, Cloud Saves, optional Windows NVIDIA DLSS fetch, and strict opt-in `{data}` isolation.
 - **26 Achievements & Leaderboards (Standalone + Recomp Achievements)** — Earn 26 Rayman 3 achievements (gems, Teensies, secrets, Matuvus, Tribelles, Teensie Highways, powerup suits, all 9 worlds, and bonus challenges) both standalone via **Extras → Achievements** + golden in-game toasts and live in RecompLauncher via the Recomp Achievements v1 protocol (`achievements.json`, rich presence, and score leaderboards).
 - **Volumetric God Rays, Gerstner Ocean Water, Deformable Webs & Experimental Ray Tracing** — Game-wide volumetric god rays & light-colored lens flares, Gerstner waves & parting water froth, high-res deformable bouncy spider webs, 3D LockJaw chain meshes, optional Experimental Ray Tracing (RT Global Illumination, RT Shadows, RT Reflections), and 1-click FFmpeg setup across Windows, Linux, and macOS.
 
@@ -61,10 +65,10 @@ Remaster Havoc installs directly alongside your existing Rayman 3 files without 
 
 ### Linux (Steam / Proton, Lutris, Heroic, Bottles, Wine)
 
-**From a release archive:**
+**From a release archive (or portable AppImage `Remaster_Havoc-1.10.0-x86_64.AppImage`):**
 ```sh
-tar -xzf remaster-havoc-1.4.0-linux-x86_64.tar.gz
-cd remaster-havoc-1.4.0-linux-x86_64
+tar -xzf remaster-havoc-1.10.0-linux-x86_64.tar.gz
+cd remaster-havoc-1.10.0-linux-x86_64
 ./install.sh
 ```
 
@@ -90,7 +94,7 @@ To uninstall cleanly at any time:
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup-1.4.0.exe`.
+2. Run `RemasterHavoc-Setup-1.10.0.exe`.
 3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
 4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
@@ -117,8 +121,8 @@ Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.4.0-macos-arm64.tar.gz   # or macos-x86_64
-cd remaster-havoc-1.4.0-macos-arm64
+tar -xzf remaster-havoc-1.10.0-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.10.0-macos-arm64
 ./install.sh
 ```
 

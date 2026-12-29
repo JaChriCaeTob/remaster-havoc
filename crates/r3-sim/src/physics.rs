@@ -358,7 +358,7 @@ impl World {
         }
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Void);
         let f = |i: usize| args.get(i).map_or(0.0, |v| v.float());
-        let super_jump = self.cheats.super_jump && Some(me) == self.main_actor && !self.is_camera_scripted();
+        let super_jump = self.cheats.super_jump && self.can_use_movement_cheats(me);
         let actor = &mut self.actors[me];
         let motion = &mut actor.motion;
         // `ProposeSpeed…` and `ImposeSpeed…`: along the character's own axes,

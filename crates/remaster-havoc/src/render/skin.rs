@@ -156,7 +156,7 @@ pub struct CharacterSkinner {
 }
 
 impl CharacterSkinner {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("character skin"),
             source: wgpu::ShaderSource::Wgsl(include_str!("skin.wgsl").into()),
@@ -211,7 +211,7 @@ impl CharacterSkinner {
             module: &shader,
             entry_point: Some("cs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+            cache,
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("character skin uniform"),

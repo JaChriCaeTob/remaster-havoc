@@ -11,9 +11,12 @@
 //! geometry, then the blended geometry and the water, which reads the
 //! opaque pass's depth.
 
+pub mod action_props;
 pub mod ao;
 pub mod gi_probes;
+pub mod pipeline_cache;
 pub mod black_lum;
+pub mod boss_ordnance;
 pub mod boss_props;
 pub mod bouncy_mushroom;
 pub mod camera;
@@ -32,6 +35,7 @@ pub mod dev_playground;
 pub mod dlss;
 pub mod factory_crate;
 pub mod factory_oil_lamp;
+pub mod razoff_ball;
 pub mod flame;
 pub mod foliage;
 pub mod fur;
@@ -44,6 +48,7 @@ pub mod hero_teensie;
 pub mod hoodlum_balloon;
 pub mod hoodlum_dirigible;
 pub mod hoodlum_weapons;
+pub mod industrial_props;
 pub mod light_pass;
 pub mod lighting;
 pub mod outline;
@@ -68,6 +73,7 @@ pub mod switchball;
 pub mod teensie_cage;
 pub mod teensie_crown;
 pub mod tribelle;
+pub mod vortex_screw;
 pub mod level;
 pub mod post;
 pub mod tessellate;
@@ -75,6 +81,7 @@ pub mod texture;
 pub mod water;
 pub mod wind;
 pub mod wooden_stake;
+pub mod world_gear;
 
 use std::collections::HashMap;
 
@@ -442,6 +449,8 @@ pub struct Renderer {
     godray_beams_buf: Vec<flame::GodrayBeamInstance>,
     lens_flares_buf: Vec<flame::LensFlareInstance>,
     heat_buf: Vec<[f32; 4]>,
+    gi_dyn_buf: Vec<(glam::Vec3, glam::Vec3, f32)>,
+    gi_flame_buf: Vec<(glam::Vec3, glam::Vec3, f32)>,
     /// Temporally smoothed sun direction/strength so crossing sector boundaries
     /// glides world/character/RT shadows smoothly instead of snapping in 1 frame.
     smoothed_sun: Option<shadow::Sun>,
@@ -451,8 +460,27 @@ pub struct Renderer {
 
 impl Renderer {
     /// `format` is the window surface's format.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::new_with_cache(device, format, None)
+    }
+
+    /// Creates the renderer using an optional persistent on-disk GPU pipeline
+    /// cache (`wgpu::PipelineCache`) keyed by `adapter_info` + WGSL shader hash,
+    /// pre-compiling all main, mirrored-reflection, and 1×/MSAA pipeline variants
+    /// upfront so entering water/mirror rooms or toggling DLSS never stalls.
+    pub fn new_with_cache(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        adapter_info: Option<&wgpu::AdapterInfo>,
+    ) -> Self {
+        let init_t0 = std::time::Instant::now();
         let hdr_format = hdr_format_for(device);
+        let pipe_cache = match adapter_info {
+            Some(info) => pipeline_cache::ShaderPipelineCache::open(device, info, format, hdr_format),
+            None => pipeline_cache::ShaderPipelineCache::disabled(),
+        };
+        let cache = pipe_cache.as_ref();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("level"),
             source: wgpu::ShaderSource::Wgsl(include_str!("level.wgsl").into()),
@@ -528,38 +556,55 @@ impl Renderer {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             },
         );
-        let deform = deform::DeformField::new(device);
-        let rain = rain::RainSystem::new(device, hdr_format);
-        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &mover_buf, &deform, &rain);
-        let shells = shells::ShellPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout);
-        let fur = fur::FurPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout);
-        let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout, &mover_buf);
-        let scatter = scatter::ScatterPass::new(device, hdr_format, &camera_layout, &shadow.receive_layout, &lights.layout);
+        let deform = deform::DeformField::new(device, cache);
+        let rain = rain::RainSystem::new(device, hdr_format, cache);
+        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &mover_buf, &deform, &rain, cache);
+        let shells = shells::ShellPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout, cache);
+        let fur = fur::FurPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout, cache);
+        let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout, &mover_buf, cache);
+        let scatter = scatter::ScatterPass::new(device, hdr_format, &camera_layout, &shadow.receive_layout, &lights.layout, cache);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level"),
             bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&shadow.receive_layout), Some(&lights.layout)],
             immediate_size: 0,
         });
+        // Pre-compile all main, mirrored water/mirror reflection, and 1×/MSAA variants
+        // upfront through the persistent pipeline cache so entering reflective rooms or
+        // toggling DLSS never triggers a synchronous mid-game shader stall.
         let mut pipelines = HashMap::new();
-        for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
-            for cull in [false, true] {
-                pipelines.insert((blend, cull, false, SAMPLES), pipeline(device, &layout, &shader, hdr_format, blend, cull, false, SAMPLES));
+        for mirrored in [false, true] {
+            for samples in [1, SAMPLES] {
+                for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
+                    for cull in [false, true] {
+                        pipelines.insert(
+                            (blend, cull, mirrored, samples),
+                            pipeline(device, &layout, &shader, hdr_format, blend, cull, mirrored, samples, cache),
+                        );
+                    }
+                }
             }
         }
         let camera = CameraSlot::new(device, &camera_layout, &mover_buf, "camera");
         let reflection_camera = CameraSlot::new(device, &camera_layout, &mover_buf, "reflection camera");
-        let water = water::Water::new(device, hdr_format, &camera_layout, &material_layout, &lights.layout);
-        let crystal = crystal::Crystal::new(device, hdr_format, &camera_layout, &material_layout);
-        let flame = flame::FlamePass::new(device, hdr_format, &camera_layout);
-        let gi_probes = gi_probes::GiProbePass::new(device);
-        let ao = ao::AoPass::new(device, hdr_format, &gi_probes.sample_layout);
-        let godrays = godrays::GodRayPass::new(device, hdr_format);
-        let particles = particles::AtmosphericParticles::new(device, hdr_format);
-        let outline = outline::OutlinePass::new(device, hdr_format, &camera_layout);
-        let skinner = skin::CharacterSkinner::new(device);
-        let tessellator = tessellate::Tessellator::new(device);
-        let dlss = dlss::DlssPass::new(device);
-        let post = post::PostPass::new(device, format, hdr_format);
+        let water = water::Water::new(device, hdr_format, &camera_layout, &material_layout, &lights.layout, cache);
+        let crystal = crystal::Crystal::new(device, hdr_format, &camera_layout, &material_layout, cache);
+        let flame = flame::FlamePass::new(device, hdr_format, &camera_layout, cache);
+        let gi_probes = gi_probes::GiProbePass::new(device, cache);
+        let ao = ao::AoPass::new(device, hdr_format, &gi_probes.sample_layout, cache);
+        let godrays = godrays::GodRayPass::new(device, hdr_format, cache);
+        let particles = particles::AtmosphericParticles::new(device, hdr_format, cache);
+        let outline = outline::OutlinePass::new(device, hdr_format, &camera_layout, cache);
+        let skinner = skin::CharacterSkinner::new(device, cache);
+        let tessellator = tessellate::Tessellator::new(device, cache);
+        let dlss = dlss::DlssPass::new(device, cache);
+        let post = post::PostPass::new(device, format, hdr_format, cache);
+        pipe_cache.save();
+        log::info!(
+            "Renderer: {} pipelines ready in {} ms (shader cache: {})",
+            pipelines.len(),
+            init_t0.elapsed().as_millis(),
+            if pipe_cache.loaded_bytes() > 0 { "warm" } else if cache.is_some() { "cold -> saved" } else { "driver-managed" }
+        );
         Self {
             hdr_format,
             material_layout,
@@ -609,6 +654,8 @@ impl Renderer {
             godray_beams_buf: Vec::with_capacity(32),
             lens_flares_buf: Vec::with_capacity(32),
             heat_buf: Vec::with_capacity(post::MAX_HEAT_EMITTERS),
+            gi_dyn_buf: Vec::with_capacity(lights::MAX_DYNAMIC_LIGHTS),
+            gi_flame_buf: Vec::with_capacity(16),
             smoothed_sun: None,
             last_sun_scene: 0,
             last_sun_focus: glam::Vec3::ZERO,
@@ -753,7 +800,7 @@ impl Renderer {
                 for cull in [false, true] {
                     self.pipelines.insert(
                         (blend, cull, false, samples),
-                        pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, false, samples),
+                        pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, false, samples, None),
                     );
                 }
             }
@@ -1088,7 +1135,7 @@ impl Renderer {
                         for cull in [false, true] {
                             self.pipelines.insert(
                                 (blend, cull, true, refl_samples),
-                                pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, true, refl_samples),
+                                pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, true, refl_samples, None),
                             );
                         }
                     }
@@ -1244,20 +1291,20 @@ impl Renderer {
                 let mut dyn_pr = [[0.0f32; 4]; lights::MAX_DYNAMIC_LIGHTS];
                 let mut dyn_ci = [[0.0f32; 4]; lights::MAX_DYNAMIC_LIGHTS];
                 scene.fill_dynamic_lights(&mut dyn_pr, &mut dyn_ci);
-                let mut dyn_list = Vec::with_capacity(lights::MAX_DYNAMIC_LIGHTS);
+                self.gi_dyn_buf.clear();
                 for k in 0..lights::MAX_DYNAMIC_LIGHTS {
                     let rad = dyn_pr[k][3];
                     let inten = dyn_ci[k][3];
                     if rad > 0.1 && inten > 0.01 {
-                        dyn_list.push((
+                        self.gi_dyn_buf.push((
                             glam::Vec3::from_slice(&dyn_pr[k][..3]),
                             glam::Vec3::from_slice(&dyn_ci[k][..3]) * inten,
                             rad,
                         ));
                     }
                 }
-                let mut flame_list = Vec::with_capacity(16);
-                scene.collect_gi_flame_lights(eye, cam.time[0], &mut flame_list);
+                self.gi_flame_buf.clear();
+                scene.collect_gi_flame_lights(eye, cam.time[0], &mut self.gi_flame_buf);
                 let sky_zenith = [cam.background[0], cam.background[1], cam.background[2]];
                 let sky_horizon = [cam.fog_color[0], cam.fog_color[1], cam.fog_color[2]];
                 let shadowed_lights = self.lights.active_shadowed_lights();
@@ -1268,8 +1315,8 @@ impl Renderer {
                     &scene.gi_surfels,
                     self.lights.current_lights(scene),
                     &shadowed_lights,
-                    &dyn_list,
-                    &flame_list,
+                    &self.gi_dyn_buf,
+                    &self.gi_flame_buf,
                     eye,
                     sun_to_light,
                     sky_zenith,
@@ -1773,6 +1820,7 @@ fn pipeline(
     cull: bool,
     mirrored: bool,
     samples: u32,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let (color_blend, depth_write) = match blend {
         Blend::Opaque | Blend::Cutout | Blend::Crystal => (None, true),
@@ -1849,8 +1897,59 @@ fn pipeline(
             targets: if is_opaque_mrt { &target_mrt } else { &target_single },
         }),
         multiview_mask: None,
-        cache: None,
+        cache,
     })
+}
+
+/// Spawns a quiet one-time background thread at startup to pre-parse and decode
+/// embedded remastered prop OBJs and MaterialCraft PBR atlases across CPU cores
+/// while the user is on the Main Menu, eliminating the first-level `OnceLock`
+/// loading stall when entering areas for the first time.
+pub fn spawn_asset_prewarm() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("asset-prewarm".into())
+        .spawn(|| {
+            let t0 = std::time::Instant::now();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    powerup_can::prewarm();
+                    rocket::prewarm();
+                    factory_oil_lamp::prewarm();
+                    teensie_cage::prewarm();
+                });
+                s.spawn(|| {
+                    hoodlum_weapons::prewarm();
+                    enemy_gear::prewarm();
+                    boss_props::prewarm();
+                    boss_ordnance::prewarm();
+                    industrial_props::prewarm();
+                    razoff_ball::prewarm();
+                });
+                s.spawn(|| {
+                    matuvu::prewarm();
+                    tribelle::prewarm();
+                    black_lum::prewarm();
+                    bouncy_mushroom::prewarm();
+                });
+                s.spawn(|| {
+                    plum::prewarm();
+                    plum_barrel::prewarm();
+                    wooden_stake::prewarm();
+                    world_gear::prewarm();
+                    vortex_screw::prewarm();
+                    action_props::prewarm();
+                    piggy_bank::prewarm();
+                });
+            });
+            log::info!(
+                "Asset pre-warm: 21 remastered prop caches ready in {} ms",
+                t0.elapsed().as_millis()
+            );
+        });
 }
 
 #[cfg(test)]

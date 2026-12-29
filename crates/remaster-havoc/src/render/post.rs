@@ -144,7 +144,7 @@ pub struct PostPass {
 }
 
 impl PostPass {
-    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat, hdr_format: wgpu::TextureFormat) -> PostPass {
+    pub fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat, hdr_format: wgpu::TextureFormat, cache: Option<&wgpu::PipelineCache>) -> PostPass {
         let src_wgsl = include_str!("post.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("post"),
@@ -273,7 +273,7 @@ impl PostPass {
                     targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
 
@@ -874,7 +874,7 @@ mod tests {
         let size = (64, 64);
         let fmt = wgpu::TextureFormat::Rgba8Unorm;
         let hdr_fmt = wgpu::TextureFormat::Rgba16Float;
-        let mut post = PostPass::new(&device, fmt, hdr_fmt);
+        let mut post = PostPass::new(&device, fmt, hdr_fmt, None);
 
         let make = |label, format, sample_count, usage| {
             device

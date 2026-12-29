@@ -710,30 +710,30 @@ fn draw_powerup_rainbow_ring(
         return;
     }
 
-    // Active rainbow sweep sampling `sfx/ago_lifebar.gf` circle centered at `(35.5, 196.5)`.
+    // Active rainbow sweep sampling `sfx/ago_lifebar.gf` exact circle centered at `(35.5, 200.5)`
+    // (`x=3..68, y=168..233`, inner radius 19.5px, outer radius 32.5px; inset slightly to stay
+    // strictly clear of the `L1/R1` bracket above and red health pill below).
     let steps = ((ratio * 48.0).ceil() as usize).clamp(3, 48);
     let uv_cx = 35.5f32 / 256.0;
-    let uv_cy = 196.5f32 / 256.0;
-    let uv_r_in_x = 17.5f32 / 256.0;
-    let uv_r_in_y = 19.5f32 / 256.0;
-    let uv_r_out_x = 31.5f32 / 256.0;
-    let uv_r_out_y = 35.0f32 / 256.0;
+    let uv_cy = 200.5f32 / 256.0;
+    let uv_r_in = 20.0f32 / 256.0;
+    let uv_r_out = 31.8f32 / 256.0;
 
     let mut mesh = Mesh::with_texture(lifebar_tex.id());
     for i in 0..=steps {
         let frac = i as f32 / steps as f32;
-        // Start at 12 o'clock (-PI/2) and sweep counter-clockwise/clockwise cleanly
-        // so the remaining wedge always meets the 12 o'clock marker at the top!
+        // Start at 12 o'clock (-PI/2) and sweep clockwise cleanly so the remaining
+        // wedge always meets the 12 o'clock metallic notch at the top.
         let ang = -std::f32::consts::FRAC_PI_2 + frac * ratio * std::f32::consts::TAU;
         let (s, c) = ang.sin_cos();
         mesh.vertices.push(EguiVertex {
             pos: Pos2::new(center.x + c * inner_r, center.y + s * inner_r),
-            uv: Pos2::new(uv_cx + c * uv_r_in_x, uv_cy + s * uv_r_in_y),
+            uv: Pos2::new(uv_cx + c * uv_r_in, uv_cy + s * uv_r_in),
             color: tint,
         });
         mesh.vertices.push(EguiVertex {
             pos: Pos2::new(center.x + c * outer_r, center.y + s * outer_r),
-            uv: Pos2::new(uv_cx + c * uv_r_out_x, uv_cy + s * uv_r_out_y),
+            uv: Pos2::new(uv_cx + c * uv_r_out, uv_cy + s * uv_r_out),
             color: tint,
         });
     }
@@ -755,31 +755,36 @@ fn draw_classic_rayman_lifebar(
     lifebar_tex: &egui::TextureHandle,
     scale: f32,
 ) {
-    let s = scale * 1.10;
+    // 1 texture pixel in `sfx/ago_lifebar.gf` equals `px` UI points so every rail bar,
+    // wooden bracket bolt, medallion stud, and double-ring wall shares one exact scale.
+    let px = scale * 1.18;
     let ratio = (hud.hp as f32 / hud.hp_max.max(1) as f32).clamp(0.0, 1.0);
     let has_powerup = hud.powerup_kind.is_some() && hud.powerup_fill > 0.001;
 
-    // Horizontal rail length grows smoothly leftward with `hp_max` (just like 2003 Rayman 3
-    // extending every 6 freed Teensie cages from 40 HP up to 110+ HP!).
+    // Horizontal rail length grows smoothly leftward with `hp_max` (extending every 6 freed
+    // Teensie cages from 40 HP up to 110+ HP, matching 2003 Rayman 3).
+    // Exact rail sprite height in `ago_lifebar.gf`: `y = 94..115` (`21px`: 3px top pipe,
+    // 15px interior, 3px bottom pipe).
     let ext_steps = ((hud.hp_max.max(40) - 40) as f32 / 10.0).clamp(0.0, 10.0);
-    let rail_straight_w = (128.0 + ext_steps * 18.0) * s;
-    let rail_cap_w = 22.0 * s;
-    let rail_h = 25.0 * s;
-    let wood_w = 17.0 * s;
-    let wood_h = 30.0 * s;
+    let rail_straight_w = (124.0 + ext_steps * 17.0) * px;
+    let rail_cap_w = 24.0 * px; // exact `x = 224..248`
+    let rail_h = 21.0 * px;     // exact `y = 94..115`
+    let wood_w = 17.0 * px;     // exact `x = 109..126` (wood post + bolts + 4px rail merge stub)
+    let wood_h = 30.0 * px;     // exact `y = 52..82` (bars sit at `y = 56..77`, i.e. +4px top, +5px bottom)
 
     // Reserve room at right edge when concentric superpower ring expands around portrait.
-    let ring_overhang = if has_powerup { 12.0 * s } else { 4.0 * s };
+    let ring_overhang = if has_powerup { 18.0 * px } else { 7.0 * px };
     let rail_right = right_x - ring_overhang;
     let rail_top = bottom_y - rail_h;
     let rail_straight_left = rail_right - rail_cap_w - rail_straight_w;
 
-    // 1. Dark recessed backing inside the rail track so drained HP reads cleanly.
+    // 1. Dark recessed backing strictly inside the 15px silver-pipe interior (`y = 97..112`),
+    //    tucked cleanly behind the left wooden bracket so zero vertical gap shows at the wood edge.
     let track_inner = Rect::from_min_max(
-        Pos2::new(rail_straight_left - 2.0 * s, rail_top + 4.5 * s),
-        Pos2::new(rail_right - 5.5 * s, bottom_y - 4.5 * s),
+        Pos2::new(rail_straight_left - 2.5 * px, rail_top + 2.8 * px),
+        Pos2::new(rail_right - 3.6 * px, bottom_y - 2.8 * px),
     );
-    painter.rect_filled(track_inner, CornerRadius::same((6.0 * s).round() as u8), Color32::from_rgba_unmultiplied(16, 18, 36, 195));
+    painter.rect_filled(track_inner, CornerRadius::same((6.5 * px).round() as u8), Color32::from_rgba_unmultiplied(16, 18, 36, 195));
 
     // 2. Classic yellow segmented health fill (pulses warm red-orange at <=25% HP,
     //    shimmers gold during 6-cage lifebar extension).
@@ -794,23 +799,30 @@ fn draw_classic_rayman_lifebar(
     };
     draw_classic_pill_fill(painter, lifebar_tex, track_inner, ratio, low_hp && pulse < 0.45, fill_tint);
 
-    // 3. Silver horizontal rail track + right rounded endcap + left wooden bracket!
+    // 3. Silver horizontal rail track + right rounded endcap + left wooden bracket.
+    //    `wood_ray` has its horizontal bars at `y=56..77` (4px below `y=52`), so offsetting
+    //    `rail_top - 4.0 * px` locks the wood bolts onto the silver pipes to the exact subpixel.
     let rail_mid_dst = Rect::from_min_size(Pos2::new(rail_straight_left, rail_top), Vec2::new(rail_straight_w, rail_h));
     let rail_cap_dst = Rect::from_min_size(Pos2::new(rail_right - rail_cap_w, rail_top), Vec2::new(rail_cap_w, rail_h));
     let wood_dst = Rect::from_min_size(
-        Pos2::new(rail_straight_left - wood_w + 6.5 * s, rail_top - 2.5 * s),
+        Pos2::new(rail_straight_left - wood_w + 4.0 * px, rail_top - 4.0 * px),
         Vec2::new(wood_w, wood_h),
     );
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [92.0, 90.0, 226.0, 115.0], rail_mid_dst, Color32::WHITE, false);
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [226.0, 90.0, 248.0, 115.0], rail_cap_dst, Color32::WHITE, false);
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [92.0, 94.0, 224.0, 115.0], rail_mid_dst, Color32::WHITE, false);
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [224.0, 94.0, 248.0, 115.0], rail_cap_dst, Color32::WHITE, false);
     blit_subrect(painter, lifebar_tex, [256.0, 256.0], [109.0, 52.0, 126.0, 82.0], wood_dst, Color32::WHITE, false);
 
-    // 4. Portrait medallion (and concentric rainbow Superpower Gauge when active!)
-    let medallion_cx = rail_right - 14.0 * s;
+    // 4. Portrait medallion (and concentric rainbow Superpower Gauge when active!).
+    //    Perch right above the curved right cap (`x ≈ 235` on the `224..248` cap -> `rail_right - 13 * px`).
+    let medallion_cx = rail_right - 13.0 * px;
     if has_powerup {
-        let ring_size = 76.0 * s;
-        let ring_center = Pos2::new(medallion_cx, rail_top - 31.0 * s);
-        let ring_rect = Rect::from_center_size(ring_center, Vec2::splat(ring_size));
+        // Exact `power_ring_frame` bounds excluding the boss rail below (`y >= 225`):
+        // `[186.5, 157.5, 254.5, 224.8]` (`68.0 × 67.3` texels), concentric circles centered
+        // at `(220.5, 191.15)` = exact bbox center, with bottom silver stud at `y = 224.5`.
+        let ring_w = 68.0 * px;
+        let ring_h = 67.3 * px;
+        let ring_center = Pos2::new(medallion_cx, rail_top - ring_h * 0.5 + 1.5 * px);
+        let ring_rect = Rect::from_center_size(ring_center, Vec2::new(ring_w, ring_h));
 
         // Subtle pulse when superpower is almost expired (<25% left).
         let warn_pulse = if hud.powerup_fill < 0.25 {
@@ -820,51 +832,54 @@ fn draw_classic_rayman_lifebar(
         };
         let ring_tint = Color32::from_rgba_unmultiplied(255, 255, 255, (warn_pulse * 255.0).round() as u8);
 
-        // Rainbow sweeping timer wheel inside the outer concentric channel!
+        // Rainbow sweeping timer wheel seated strictly inside the metallic concentric channel
+        // (inner metallic ring midline = 18.8px, outer metallic ring midline = 31.5px).
         draw_powerup_rainbow_ring(
             painter,
             lifebar_tex,
             ring_center,
-            19.5 * s,
-            34.0 * s,
+            18.5 * px,
+            31.2 * px,
             hud.powerup_fill,
             ring_tint,
         );
 
-        // Inner blue medallion + Rayman's eyes icon.
-        let inner_med = Rect::from_center_size(ring_center, Vec2::splat(38.0 * s));
-        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [210.0, 52.0, 255.0, 94.0], inner_med, Color32::WHITE, false);
-        let eyes_dst = Rect::from_center_size(ring_center, Vec2::splat(31.0 * s));
-        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [1.0, 2.0, 32.0, 32.0], eyes_dst, Color32::WHITE, false);
+        // Inner Rayman portrait disc (`1..32, 2..33`, which already carries the circular blue
+        // glass fill) sized cleanly inside the inner silver ring (`r = 18.0 * px`).
+        let eyes_dst = Rect::from_center_size(ring_center, Vec2::splat(36.0 * px));
+        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [1.0, 2.0, 32.0, 33.0], eyes_dst, Color32::WHITE, false);
 
-        // Metallic double concentric frame (`182..254, 158..230`) over the rainbow ring.
-        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [182.0, 158.0, 254.0, 230.0], ring_rect, Color32::WHITE, false);
+        // Metallic double concentric frame (`186.5..254.5, 157.5..224.8`) cleanly over the wheel
+        // and portrait with zero boss-rail bleed underneath.
+        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [186.5, 157.5, 254.5, 224.8], ring_rect, Color32::WHITE, false);
 
-        // Iconic golden `x2` multiplier badge floating beside the superpower ring!
-        let bob = (anim.elapsed * 4.5).sin() * 2.0 * s;
+        // Iconic golden `x2` multiplier badge (`133..168, 4..31`, strictly clear of the
+        // neighboring monster-eye icon at `x<=131`) floating beside the superpower ring!
+        let bob = (anim.elapsed * 4.5).sin() * 2.0 * px;
         let x2_dst = Rect::from_min_size(
-            Pos2::new(ring_rect.min.x - 35.0 * s, ring_rect.min.y + 8.0 * s + bob),
-            Vec2::new(34.0 * s, 28.0 * s),
+            Pos2::new(ring_rect.min.x - 39.0 * px, ring_rect.min.y + 8.0 * px + bob),
+            Vec2::new(35.0 * px, 27.0 * px),
         );
-        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [136.0, 4.0, 168.0, 31.0], x2_dst, Color32::WHITE, false);
+        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [133.0, 4.0, 168.0, 31.0], x2_dst, Color32::WHITE, false);
     } else {
-        // Normal blue glass portrait circle perched cleanly atop the right end of the bar.
-        let med_w = 45.0 * s;
-        let med_h = 46.0 * s;
+        // Normal blue glass portrait medallion (`213.5..255.5, 51.5..93.8`, circle center `(234.5, 72.5)`)
+        // perched right atop the curved cap with its silver connecting stud resting on `rail_top`.
+        let med_w = 42.0 * px;
+        let med_h = 42.3 * px;
         let med_dst = Rect::from_min_size(
-            Pos2::new(medallion_cx - med_w * 0.5, rail_top - med_h + 7.5 * s),
+            Pos2::new(medallion_cx - med_w * 0.5, rail_top - med_h + 1.5 * px),
             Vec2::new(med_w, med_h),
         );
-        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [210.0, 52.0, 255.0, 98.0], med_dst, Color32::WHITE, false);
-        let eyes_center = Pos2::new(med_dst.center().x, med_dst.min.y + 21.0 * s);
-        let eyes_dst = Rect::from_center_size(eyes_center, Vec2::splat(33.0 * s));
-        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [1.0, 2.0, 32.0, 32.0], eyes_dst, Color32::WHITE, false);
+        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [213.5, 51.5, 255.5, 93.8], med_dst, Color32::WHITE, false);
+        let eyes_center = Pos2::new(med_dst.center().x, med_dst.min.y + 21.0 * px);
+        let eyes_dst = Rect::from_center_size(eyes_center, Vec2::splat(34.0 * px));
+        blit_subrect(painter, lifebar_tex, [256.0, 256.0], [1.0, 2.0, 32.0, 33.0], eyes_dst, Color32::WHITE, false);
     }
 
     // Subtle "LIFE EXTENDED!" callout during the 6-cage health upgrade sequence.
     if hud.hp_extending {
-        let pos = Pos2::new(rail_straight_left + rail_straight_w * 0.45, rail_top - 12.0 * s);
-        let font = display((15.0 * s).clamp(13.0, 24.0));
+        let pos = Pos2::new(rail_straight_left + rail_straight_w * 0.45, rail_top - 12.0 * px);
+        let font = display((15.0 * px).clamp(13.0, 24.0));
         painter.text(pos + Vec2::new(1.5, 1.5), Align2::CENTER_CENTER, "LIFE EXTENDED!", font.clone(), Color32::from_rgba_unmultiplied(12, 8, 22, 230));
         painter.text(pos, Align2::CENTER_CENTER, "LIFE EXTENDED!", font, Color32::from_rgb(255, 232, 108));
     }
@@ -874,14 +889,14 @@ fn draw_classic_rayman_lifebar(
 fn boss_portrait_src(boss_name: &str) -> [f32; 4] {
     let lower = boss_name.to_ascii_lowercase();
     if lower.contains("razoff") || lower.contains("bégoniax") || lower.contains("begoniax") {
-        // Stitched face/snout icon (`1..32, 32..64`)
-        [1.0, 32.0, 32.0, 64.0]
+        // Stitched face/snout icon (`1..32, 34..65`)
+        [1.0, 34.0, 32.0, 65.0]
     } else if lower.contains("reflux") || lower.contains("céloche") || lower.contains("celoche") || lower.contains("knaaren") {
-        // Monster spiral eye (`96..128, 2..32`)
-        [96.0, 2.0, 128.0, 32.0]
+        // Monster spiral eye (`96..127, 2..33`)
+        [96.0, 2.0, 127.0, 33.0]
     } else {
-        // Classic Hoodlum stitched eyes (`34..64, 2..32`)
-        [34.0, 2.0, 64.0, 32.0]
+        // Classic Hoodlum stitched eyes (`34..65, 2..33`)
+        [34.0, 2.0, 65.0, 33.0]
     }
 }
 
@@ -895,56 +910,56 @@ fn draw_classic_boss_lifebar(
     scale: f32,
 ) {
     let Some(name) = &hud.boss_name else { return };
-    let s = scale * 1.05;
+    let px = scale * 1.12;
     let ratio = (hud.boss_hp as f32 / hud.boss_hp_max.max(1) as f32).clamp(0.0, 1.0);
 
-    let rail_straight_w = 196.0 * s;
-    let rail_cap_w = 20.0 * s;
-    let rail_h = 25.0 * s;
-    let wood_w = 16.0 * s;
-    let wood_h = 31.0 * s;
+    let rail_straight_w = 188.0 * px;
+    let rail_cap_w = 20.0 * px; // exact `x = 218..238`
+    let rail_h = 21.0 * px;     // exact `y = 225..246`
+    let wood_w = 17.0 * px;     // exact `x = 112..129`
+    let wood_h = 31.0 * px;     // exact `y = 182..213` (bars at `y = 187..208`, +5px top)
 
-    let rail_right = right_x - 4.0 * s;
+    let rail_right = right_x - 7.0 * px;
     let rail_top = bottom_y - rail_h;
     let rail_straight_left = rail_right - rail_cap_w - rail_straight_w;
 
-    // 1. Dark backing inside the boss track.
+    // 1. Dark backing strictly inside the boss track (`y = 228..243`), tucked behind wood post.
     let track_inner = Rect::from_min_max(
-        Pos2::new(rail_straight_left - 2.0 * s, rail_top + 4.5 * s),
-        Pos2::new(rail_right - 5.5 * s, bottom_y - 4.5 * s),
+        Pos2::new(rail_straight_left - 2.5 * px, rail_top + 2.8 * px),
+        Pos2::new(rail_right - 3.6 * px, bottom_y - 2.8 * px),
     );
-    painter.rect_filled(track_inner, CornerRadius::same((6.0 * s).round() as u8), Color32::from_rgba_unmultiplied(24, 10, 20, 200));
+    painter.rect_filled(track_inner, CornerRadius::same((6.5 * px).round() as u8), Color32::from_rgba_unmultiplied(24, 10, 20, 200));
 
     // 2. Classic red segmented capsule fill (right-anchored toward the boss portrait).
     draw_classic_pill_fill(painter, lifebar_tex, track_inner, ratio, true, Color32::WHITE);
 
-    // 3. Metallic rail + curved endcap + wooden bracket.
+    // 3. Metallic rail + curved endcap + wooden bracket (exact 1:1 pipe alignment).
     let rail_mid_dst = Rect::from_min_size(Pos2::new(rail_straight_left, rail_top), Vec2::new(rail_straight_w, rail_h));
     let rail_cap_dst = Rect::from_min_size(Pos2::new(rail_right - rail_cap_w, rail_top), Vec2::new(rail_cap_w, rail_h));
     let wood_dst = Rect::from_min_size(
-        Pos2::new(rail_straight_left - wood_w + 6.0 * s, rail_top - 3.0 * s),
+        Pos2::new(rail_straight_left - wood_w + 4.0 * px, rail_top - 5.0 * px),
         Vec2::new(wood_w, wood_h),
     );
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [90.0, 222.0, 218.0, 247.0], rail_mid_dst, Color32::WHITE, false);
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [218.0, 222.0, 238.0, 247.0], rail_cap_dst, Color32::WHITE, false);
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [111.0, 182.0, 127.0, 214.0], wood_dst, Color32::WHITE, false);
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [90.0, 225.0, 218.0, 246.0], rail_mid_dst, Color32::WHITE, false);
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [218.0, 225.0, 238.0, 246.0], rail_cap_dst, Color32::WHITE, false);
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [112.0, 182.0, 129.0, 213.0], wood_dst, Color32::WHITE, false);
 
     // 4. Boss portrait medallion perched at the right end of the boss bar.
-    let med_w = 40.0 * s;
-    let med_h = 41.0 * s;
-    let medallion_cx = rail_right - 13.0 * s;
+    let med_w = 38.0 * px;
+    let med_h = 38.3 * px;
+    let medallion_cx = rail_right - 11.0 * px;
     let med_dst = Rect::from_min_size(
-        Pos2::new(medallion_cx - med_w * 0.5, rail_top - med_h + 7.5 * s),
+        Pos2::new(medallion_cx - med_w * 0.5, rail_top - med_h + 1.5 * px),
         Vec2::new(med_w, med_h),
     );
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [210.0, 52.0, 255.0, 98.0], med_dst, Color32::from_rgb(255, 200, 205), false);
-    let icon_center = Pos2::new(med_dst.center().x, med_dst.min.y + 18.5 * s);
-    let icon_dst = Rect::from_center_size(icon_center, Vec2::splat(29.0 * s));
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [213.5, 51.5, 255.5, 93.8], med_dst, Color32::from_rgb(255, 200, 205), false);
+    let icon_center = Pos2::new(med_dst.center().x, med_dst.min.y + 18.2 * px);
+    let icon_dst = Rect::from_center_size(icon_center, Vec2::splat(32.5 * px));
     blit_subrect(painter, lifebar_tex, [256.0, 256.0], boss_portrait_src(name), icon_dst, Color32::WHITE, false);
 
     // 5. Crisp Boss Name sitting cleanly right above the boss rail to the left of the medallion.
-    let name_pos = Pos2::new(med_dst.min.x - 8.0 * s, rail_top - 10.5 * s);
-    let font = display((16.5 * s).clamp(14.0, 26.0));
+    let name_pos = Pos2::new(med_dst.min.x - 8.0 * px, rail_top - 10.5 * px);
+    let font = display((16.0 * px).clamp(14.0, 26.0));
     let shadow = Color32::from_rgba_unmultiplied(12, 6, 18, 230);
     for (dx, dy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.4), (1.4, 1.4)] {
         painter.text(name_pos + Vec2::new(dx, dy), Align2::RIGHT_CENTER, name, font.clone(), shadow);
@@ -1027,30 +1042,30 @@ fn draw_classic_bonus_gauge(
     fill_ratio: f32,
     scale: f32,
 ) {
-    let s = scale * 1.05;
+    let px = scale * 1.12;
     let ratio = fill_ratio.clamp(0.0, 1.0);
     let cx = screen.center().x;
-    let rail_w = 180.0 * s;
-    let cap_w = 22.0 * s;
-    let rail_h = 24.0 * s;
-    let wood_w = 17.0 * s;
-    let wood_h = 29.0 * s;
+    let rail_w = 174.0 * px;
+    let cap_w = 24.0 * px;
+    let rail_h = 21.0 * px;
+    let wood_w = 17.0 * px;
+    let wood_h = 30.0 * px;
     let total_w = wood_w + rail_w + cap_w;
     let left_x = cx - total_w * 0.5 + wood_w;
-    let top_y = screen.min.y + 22.0 * s;
+    let top_y = screen.min.y + 22.0 * px;
 
     let track_inner = Rect::from_min_max(
-        Pos2::new(left_x + 1.0 * s, top_y + 4.5 * s),
-        Pos2::new(left_x + rail_w + cap_w - 5.5 * s, top_y + rail_h - 4.5 * s),
+        Pos2::new(left_x + 1.0 * px, top_y + 2.8 * px),
+        Pos2::new(left_x + rail_w + cap_w - 3.6 * px, top_y + rail_h - 2.8 * px),
     );
-    painter.rect_filled(track_inner, CornerRadius::same((6.0 * s).round() as u8), Color32::from_rgba_unmultiplied(16, 18, 36, 195));
+    painter.rect_filled(track_inner, CornerRadius::same((6.5 * px).round() as u8), Color32::from_rgba_unmultiplied(16, 18, 36, 195));
     draw_classic_pill_fill(painter, lifebar_tex, track_inner, ratio, ratio <= 0.30, Color32::WHITE);
 
     let mid_dst = Rect::from_min_size(Pos2::new(left_x, top_y), Vec2::new(rail_w, rail_h));
     let cap_dst = Rect::from_min_size(Pos2::new(left_x + rail_w, top_y), Vec2::new(cap_w, rail_h));
-    let wood_dst = Rect::from_min_size(Pos2::new(left_x - wood_w + 4.0 * s, top_y - 2.5 * s), Vec2::new(wood_w, wood_h));
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [92.0, 90.0, 226.0, 115.0], mid_dst, Color32::WHITE, false);
-    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [226.0, 90.0, 248.0, 115.0], cap_dst, Color32::WHITE, false);
+    let wood_dst = Rect::from_min_size(Pos2::new(left_x - wood_w + 4.0 * px, top_y - 4.0 * px), Vec2::new(wood_w, wood_h));
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [92.0, 94.0, 224.0, 115.0], mid_dst, Color32::WHITE, false);
+    blit_subrect(painter, lifebar_tex, [256.0, 256.0], [224.0, 94.0, 248.0, 115.0], cap_dst, Color32::WHITE, false);
     blit_subrect(painter, lifebar_tex, [256.0, 256.0], [109.0, 52.0, 126.0, 82.0], wood_dst, Color32::WHITE, false);
 }
 

@@ -439,7 +439,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "LockJaw Grapple Ring",
-            subtitle: "Flying Mechanical Grapple Hook Ring (`LAU_mLumGrappin`)",
+            subtitle: "Sculta 4-Bone Aerospace Steel Rotor Drone + Articulated Pincer Jaws · 1024 PBR",
             category: Upgraded,
             donor: "wood_10",
             model: "LAU_mLumGrappin",
@@ -448,11 +448,11 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             keep_objects: None,
             hover_z: Some(0.95),
             yaw_deg: 18.0,
-            usage_note: "39 levels · LockJaw swing anchor",
+            usage_note: "39 levels · 860+ LockJaw swing anchors",
         }),
         Char(CharSpec {
             title: "Golden Teensie Key",
-            subtitle: "Ornate Reflective Gold Lock Key (`LAU_mKey`)",
+            subtitle: "Sculta Chased 24K Royal Filigree Crown Relic + Sapphire Cabochons · 1024 PBR",
             category: Upgraded,
             donor: "Flash_20",
             model: "LAU_mKey",
@@ -661,20 +661,20 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Razoff's Harpoon",
-            subtitle: "Barbed Iron Mansion Hunting Spear (`NIN_m_Harpoon`)",
+            subtitle: "Sculta Barbed Bronze Broadhead + Whittled Walnut Shaft & Hemp Wrap · 1024 PBR",
             category: Props,
             donor: "Swamp_50",
             model: "NIN_m_Harpoon",
             state: Some(0),
             frame: 0.0,
-            keep_objects: Some(&[0]),
+            keep_objects: Some(&[1]),
             hover_z: Some(0.95),
             yaw_deg: 55.0,
             usage_note: "Swamp_50 · Razoff's Mansion weapon",
         }),
         Char(CharSpec {
             title: "Céloche Homing Torpedo",
-            subtitle: "Riveted Iron Underwater Missile (`SET_mTargetTorpedo`)",
+            subtitle: "Sculta Riveted Submarine Hull + Ram-Spike + Glowing Aqua Lens · 1024 PBR",
             category: Props,
             donor: "moor_19",
             model: "SET_mTargetTorpedo",
@@ -687,7 +687,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodlum Cannonball",
-            subtitle: "Heavy Riveted Warship Shell (`NIK_mCanonBall`)",
+            subtitle: "Sculta Stapled Cast-Iron Naval Bomb + Brass Turret & Burning Fuse · 1024 PBR",
             category: Props,
             donor: "Sea_10",
             model: "NIK_mCanonBall",
@@ -713,7 +713,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Hoodlum Ship Flag",
-            subtitle: "Tattered Mountain & Warship Pennant (`MAT_mFlag`)",
+            subtitle: "Sculta Frost-Dusted Cedar Mast, Hemp Lashings & Iron Finial + Waving Banner · 1024 PBR",
             category: Props,
             donor: "Sea_10",
             model: "MAT_mFlag",
@@ -726,7 +726,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Factory Steam Grate",
-            subtitle: "Hoodlum HQ Pressurized Steam Vent Wall (`MAT_mSteamWall`)",
+            subtitle: "Sculta Open-Depth Wrought-Iron Boiler Exhaust Grate & Internal Louvers · 1024 PBR",
             category: Props,
             donor: "Fact_55",
             model: "MAT_mSteamWall",
@@ -735,7 +735,43 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             keep_objects: None,
             hover_z: None,
             yaw_deg: 0.0,
-            usage_note: "3 levels · Hoodlum Headquarters hazard",
+            usage_note: "3 levels · 14 Hoodlum Headquarters steam vents",
+        }),
+        Static(StaticSpec {
+            title: "Factory Floor Switch",
+            subtitle: "Sculta Beveled Octagonal Hammered Copper Bezel & Weathered Olive-Oak Pad · 1024 PBR",
+            category: Props,
+            donor: "Fact_50",
+            tex_substr: "objets/switch",
+            hover_z: None,
+            usage_note: "3 levels · 11+ Hoodlum HQ pressure switches",
+        }),
+        Static(StaticSpec {
+            title: "Summit Mountain Lantern",
+            subtitle: "Sculta Riveted Hexagonal Walnut & Iron Lantern + Glowing Amber Mantle · 1024 PBR",
+            category: Props,
+            donor: "Mount_50",
+            tex_substr: "mountain/mo_lantern01",
+            hover_z: None,
+            usage_note: "Mount_50 · 31 Summit hanging/post lanterns",
+        }),
+        Static(StaticSpec {
+            title: "Vortex Screw (Limestone)",
+            subtitle: "Sculta Giant Carved Ancient Stone Helical Vortex Screw Platform · 1024 PBR",
+            category: Props,
+            donor: "moor_00",
+            tex_substr: "lande/lan_pasdevis00",
+            hover_z: None,
+            usage_note: "4 levels · Livid Dead & Knaaren Vortex screws",
+        }),
+        Static(StaticSpec {
+            title: "Vortex Screw (Forest)",
+            subtitle: "Sculta Luminous Rose-Pink Spotted Cap & Carved Purple-Slate Helical Auger · 1024 PBR",
+            category: Props,
+            donor: "wood_10",
+            tex_substr: "wood/wood_padvis",
+            hover_z: None,
+            usage_note: "3 levels · Clearleaf Forest Vortex screws",
         }),
         Char(CharSpec {
             title: "Teensie Highway Plank",
@@ -1527,13 +1563,13 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Funkyboard",
-            subtitle: "Teensie Highway & Summit Hover-Snowboard (`Mic_mRailsurf`)",
+            subtitle: "Sculta Twin-Rocker Baroque Wood Deck, Steel Rails & Jet Thruster · 1024 PBR",
             category: Props,
             donor: "sk8_00",
             model: "Mic_mRailsurf",
             state: Some(1),
             frame: 0.0,
-            keep_objects: Some(&[0, 1]),
+            keep_objects: Some(&[0]),
             hover_z: Some(0.55),
             yaw_deg: 35.0,
             usage_note: "4 levels · Teensie Highway & Summit",
@@ -1592,7 +1628,7 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Razoff's Spiked Mine",
-            subtitle: "Swinging Iron Chain-Ball Mine (`NIN_m_MineRazoff`)",
+            subtitle: "Sculta Hammered Cast-Pewter Sea-Mine & 8 Forged Barbed Harpoon Spikes · 1024 PBR",
             category: Props,
             donor: "Swamp_50",
             model: "NIN_m_MineRazoff",
@@ -1602,6 +1638,15 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             hover_z: Some(0.80),
             yaw_deg: 0.0,
             usage_note: "3 levels · Razoff & Tower_40",
+        }),
+        Static(StaticSpec {
+            title: "Mansion Gothic Candelabra",
+            subtitle: "Sculta 3-Arm Wrought-Iron Pedestal, Triangular Drip Pans & Dripping Beeswax · 1024 PBR",
+            category: Props,
+            donor: "Swamp_50",
+            tex_substr: "maraisbego/mar_candel",
+            hover_z: None,
+            usage_note: "2 levels · 9+ Razoff's Mansion floor candelabra",
         }),
 
         // =====================================================================
@@ -2511,7 +2556,7 @@ pub fn build_dev_playground(
                 let donor_key = spec.donor.to_ascii_lowercase();
                 let Some((level, Some(geo))) = donor_levels.get(&donor_key) else { continue };
                 // Pick the most compact standalone prop mesh matching `tex_substr` (avoiding giant merged room walls!)
-                let mut best_static: Option<((usize, u32, u32), Ptr, &r3_data::level::geometry::Mesh, String, Vec3, Vec3)> = None;
+                let mut best_static: Option<((usize, usize, u32, u32), Ptr, &r3_data::level::geometry::Mesh, String, Vec3, Vec3)> = None;
                 for (&ptr, m) in &geo.meshes {
                     if m.look_at != 0 || m.vertices.is_empty() || m.parts.is_empty() {
                         continue;
@@ -2551,10 +2596,14 @@ pub fn build_dev_playground(
                     }
                     let sz = hi - lo;
                     let max_dim = sz.x.max(sz.y).max(sz.z);
-                    if max_dim > 5.2 || max_dim < 0.2 {
+                    if max_dim > 9.8 || max_dim < 0.2 {
                         continue;
                     }
-                    let score = (tris, (max_dim * 100.0) as u32, ptr.offset);
+                    let prefers_builtin = super::industrial_props::is_standalone_factory_floor_switch(m, &tex)
+                        || super::industrial_props::is_standalone_mountain_lantern(m, &tex)
+                        || super::vortex_screw::detect_standalone_vortex_screw(m, &tex).is_some()
+                        || super::action_props::is_standalone_mansion_candelabra(m, &tex);
+                    let score = (if prefers_builtin { 0usize } else { 1usize }, tris, (max_dim * 100.0) as u32, ptr.offset);
                     if best_static.as_ref().is_none_or(|b| score < b.0) {
                         best_static = Some((score, ptr, m, tex, lo, hi));
                     }
@@ -2932,6 +2981,35 @@ pub fn build_dev_playground(
                             ))
                         } else if super::wooden_stake::is_standalone_wooden_stake(mesh, &tex_name) {
                             Some(super::wooden_stake::append_wooden_stake_modern_geometry(
+                                &mut out,
+                                mesh,
+                                xform,
+                                [0.96, 0.96, 0.96, 1.0],
+                            ))
+                        } else if super::industrial_props::is_standalone_factory_floor_switch(mesh, &tex_name) {
+                            Some(super::industrial_props::append_factory_floor_switch_modern_geometry(
+                                &mut out,
+                                mesh,
+                                xform,
+                                [0.96, 0.96, 0.96, 1.0],
+                            ))
+                        } else if super::industrial_props::is_standalone_mountain_lantern(mesh, &tex_name) {
+                            Some(super::industrial_props::append_mountain_lantern_modern_geometry(
+                                &mut out,
+                                mesh,
+                                xform,
+                                [0.96, 0.96, 0.96, 1.0],
+                            ))
+                        } else if let Some(biome) = super::vortex_screw::detect_standalone_vortex_screw(mesh, &tex_name) {
+                            Some(super::vortex_screw::append_vortex_screw_modern_geometry(
+                                &mut out,
+                                mesh,
+                                biome,
+                                xform,
+                                [0.96, 0.96, 0.96, 1.0],
+                            ))
+                        } else if super::action_props::is_standalone_mansion_candelabra(mesh, &tex_name) {
+                            Some(super::action_props::append_mansion_candelabra_modern_geometry(
                                 &mut out,
                                 mesh,
                                 xform,

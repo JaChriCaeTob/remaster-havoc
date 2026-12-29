@@ -656,6 +656,10 @@ struct BakedCanTextures {
     normal_pbr_mips: Vec<Vec<u8>>,
 }
 
+pub(crate) fn prewarm() {
+    let _ = baked_can_textures();
+}
+
 fn baked_can_textures() -> &'static BakedCanTextures {
     static CACHE: OnceLock<BakedCanTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

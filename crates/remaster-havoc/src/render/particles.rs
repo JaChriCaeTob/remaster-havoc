@@ -58,7 +58,7 @@ pub struct AtmosphericParticles {
 }
 
 impl AtmosphericParticles {
-    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, hdr_format: wgpu::TextureFormat, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
             source: wgpu::ShaderSource::Wgsl(include_str!("particles.wgsl").into()),
@@ -113,7 +113,7 @@ impl AtmosphericParticles {
             module: &shader,
             entry_point: Some("cs_step"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
 
         let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -178,7 +178,7 @@ impl AtmosphericParticles {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let render_pipeline = make_pipe("particles render", SAMPLES);

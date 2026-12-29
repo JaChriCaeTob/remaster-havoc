@@ -420,6 +420,11 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_mushroom_obj();
+    let _ = baked_mushroom_textures();
+}
+
 fn baked_mushroom_textures() -> &'static BakedMushroomTextures {
     static CACHE: OnceLock<BakedMushroomTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

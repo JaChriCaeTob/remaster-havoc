@@ -85,6 +85,7 @@ pub struct LightPass {
     casters_scratch: Vec<usize>,
     visible_scratch: Vec<usize>,
     current_scratch: Vec<Option<u32>>,
+    near_draws_scratch: Vec<usize>,
 }
 
 impl LightPass {
@@ -93,6 +94,7 @@ impl LightPass {
         camera_layout: &wgpu::BindGroupLayout,
         material_layout: &wgpu::BindGroupLayout,
         mover_buf: &wgpu::Buffer,
+        pipe_cache: Option<&wgpu::PipelineCache>,
     ) -> LightPass {
         let vf_entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty, count: None };
         let f_entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
@@ -195,7 +197,7 @@ impl LightPass {
             sampler,
             slots_buffer,
             faces,
-            casters: Casters::new_with_bias(device, camera_layout, material_layout, 1, 1.15),
+            casters: Casters::new_with_bias(device, camera_layout, material_layout, 1, 1.15, pipe_cache),
             slots,
             scene: 0,
             last_eye: Vec3::ZERO,
@@ -204,6 +206,7 @@ impl LightPass {
             casters_scratch: Vec::with_capacity(64),
             visible_scratch: Vec::with_capacity(64),
             current_scratch: Vec::with_capacity(MAX_SLOTS),
+            near_draws_scratch: Vec::with_capacity(128),
         }
     }
 
@@ -228,8 +231,27 @@ impl LightPass {
         let teleported = scene_changed || self.last_eye.distance_squared(eye) > 20.0 * 20.0;
         self.last_eye = eye;
         let has_flames = scene.lights.cpu.has_animated_flames();
-        if has_flames && scene.lights.on {
+        let has_attached = !scene.lights.cpu.attached_lamps.is_empty();
+        if (has_flames || has_attached) && scene.lights.on {
             scene.lights.cpu.eval_animated_into(time, &mut self.animated_lights);
+            for att in &scene.lights.cpu.attached_lamps {
+                if let Some(al) = self.animated_lights.get_mut(att.light_idx) {
+                    if let Some((delta, visible)) = scene.spo_delta_for_node(att.node) {
+                        if !visible {
+                            al.lo_intensity[3] = 0.0;
+                        } else {
+                            let jitter = al.position() - att.base_pos;
+                            let moved = delta.transform_point3(att.base_pos) + jitter;
+                            let lo = Vec3::from_slice(&al.lo_intensity[..3]) + Vec3::splat(0.15);
+                            let hi = Vec3::from_slice(&al.hi[..3]) - Vec3::splat(0.15);
+                            let clamped = moved.clamp(lo.min(hi), hi.max(lo));
+                            al.position_near[0] = clamped.x;
+                            al.position_near[1] = clamped.y;
+                            al.position_near[2] = clamped.z;
+                        }
+                    }
+                }
+            }
             if !self.animated_lights.is_empty() {
                 queue.write_buffer(&scene.lights.lights_buffer, 0, bytemuck::cast_slice(&self.animated_lights));
             }
@@ -355,14 +377,14 @@ impl LightPass {
             made += 1;
         }
 
-        // Refresh active visible dancing fire & candle shadow cubemaps smoothly
-        // (up to `FLAME_REBAKES_PER_FRAME` per frame, prioritizing roaring fires over
-        // slower candles) so fireplace grates, torches, and candelabras cast living,
-        // dancing shadows throughout the entire game!
-        if has_flames && !self.animated_lights.is_empty() && made < budget {
+        // Refresh active visible dancing fire, swinging lantern, & candle shadow cubemaps
+        // smoothly (up to `FLAME_REBAKES_PER_FRAME` per frame, prioritizing roaring fires and
+        // swinging hanging lamps over slower candles).
+        if (has_flames || has_attached) && !self.animated_lights.is_empty() && made < budget {
             let mut flame_rebakes = 0usize;
             let n_slots = self.slots.len();
-            // Pass 0: roaring fires (`hi[3] < 1.5`), Pass 1: gentler candles (`hi[3] >= 1.5`).
+            // Pass 0: roaring fires (`< 1.5`) & swinging hanging lamps (`> 2.5`),
+            // Pass 1: gentler candles (`1.5..2.5`).
             for pass_kind in 0..2u8 {
                 for step in 0..n_slots {
                     if flame_rebakes >= FLAME_REBAKES_PER_FRAME || made >= budget {
@@ -376,8 +398,8 @@ impl LightPass {
                     if mode < 0.5 {
                         continue;
                     }
-                    let is_fire = mode < 1.5;
-                    if (pass_kind == 0) != is_fire {
+                    let is_fast = mode < 1.5 || mode > 2.5;
+                    if (pass_kind == 0) != is_fast {
                         continue;
                     }
                     let (pos, far) = (al.position(), al.far());
@@ -386,7 +408,13 @@ impl LightPass {
                     if !in_view {
                         continue;
                     }
-                    let (min_move, min_dt) = if is_fire { (0.025f32, 0.042f32) } else { (0.016f32, 0.095f32) };
+                    let (min_move, min_dt) = if mode > 2.5 {
+                        (0.032f32, 0.030f32)
+                    } else if mode < 1.5 {
+                        (0.025f32, 0.042f32)
+                    } else {
+                        (0.016f32, 0.095f32)
+                    };
                     let moved = pos.distance_squared(slot.last_baked_pos) >= min_move * min_move;
                     let aged = (time - slot.last_baked_time).abs() >= min_dt;
                     if moved && aged {
@@ -522,11 +550,26 @@ impl LightPass {
         let (position, far) = (l.position(), l.far());
         let faces = lights::face_matrices(position, far);
         let static_draws = &scene.draws[..scene.static_draw_count()];
-        // what can cast: opaque and cut-out parts inside the light's reach
-        let near: Vec<&super::level::GpuDraw> = static_draws
+        // Exclude the light's own hanging lantern mover slot so the opaque frosted glass globe
+        // doesn't self-occlude the point light sitting dead-center inside it!
+        let skip_mover_slot = scene
+            .lights
+            .cpu
+            .attached_lamps
             .iter()
-            .filter(|d| matches!(d.blend, Blend::Opaque | Blend::Cutout) && lights::box_touches_sphere(d.lo, d.hi, position, far))
-            .collect();
+            .find(|att| att.light_idx == light as usize)
+            .and_then(|att| scene.mover_slot_for_node(att.node))
+            .filter(|&slot| slot != 0);
+        // what can cast: opaque and cut-out parts inside the light's reach (reusing scratch vec!)
+        self.near_draws_scratch.clear();
+        for (di, d) in static_draws.iter().enumerate() {
+            if Some(d.mover_slot) == skip_mover_slot {
+                continue;
+            }
+            if matches!(d.blend, Blend::Opaque | Blend::Cutout) && lights::box_touches_sphere(d.lo, d.hi, position, far) {
+                self.near_draws_scratch.push(di);
+            }
+        }
         for (f, m) in faces.iter().enumerate() {
             let face = &self.faces[i * 6 + f];
             queue.write_buffer(&face.buffer, 0, bytemuck::bytes_of(&WorldShadowPassUniform { view_proj: m.to_cols_array_2d(), params: [0.0; 4] }));
@@ -546,7 +589,11 @@ impl LightPass {
             pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
             let mut current = None;
             let mut current_mat = None;
-            for d in near.iter().filter(|d| lights::box_in_view(m, d.lo, d.hi)) {
+            for &di in &self.near_draws_scratch {
+                let d = &static_draws[di];
+                if !lights::box_in_view(m, d.lo, d.hi) {
+                    continue;
+                }
                 let cutout = d.blend == Blend::Cutout;
                 if current != Some(cutout) {
                     pass.set_pipeline(self.casters.pipeline(cutout));

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Builds a portable Type-2 SquashFS Linux AppImage for Remaster Havoc.
-# Follows RecompLauncher's unpacked-AppImage standards:
+# Follows both AppImageHub catalog guidelines and RecompLauncher's unpacked-AppImage standards:
 #   - recomplauncher.json sits at the AppDir root
 #   - AppRun runs directly from any unpacked directory with APPIMAGE unset
+#   - Bundles non-base XKB/X11 runtime fallback libraries (loaded only when missing on host)
+#   - Ships freedesktop .desktop, 256x256 icon, and validated AppStream metainfo
 #   - Built on ubuntu-22.04 (glibc 2.35) in CI; zero proprietary game files included
 set -euo pipefail
 
@@ -11,6 +13,7 @@ VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head
 ARCH="$(uname -m)"
 SKIP_BUILD=0
 TARGET_TRIPLE=""
+CUSTOM_BIN=""
 
 usage() {
     cat <<'EOF'
@@ -19,6 +22,7 @@ Usage: ./packaging/package-appimage.sh [OPTIONS]
 Options:
   --skip-build             Use existing compiled release binary
   --target <TRIPLE>        Build/stage a specific Rust target triple (e.g. x86_64-unknown-linux-gnu)
+  --binary <PATH>          Stage a prebuilt remaster-havoc binary from PATH (implies --skip-build)
   --help, -h               Show this help message
 EOF
 }
@@ -31,6 +35,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --target)
             TARGET_TRIPLE="${2:-}"
+            shift 2
+            ;;
+        --binary)
+            CUSTOM_BIN="${2:-}"
+            SKIP_BUILD=1
             shift 2
             ;;
         --help|-h)
@@ -50,7 +59,9 @@ if [[ "$(uname -s)" != "Linux" ]]; then
     exit 1
 fi
 
-if [[ -n "$TARGET_TRIPLE" ]]; then
+if [[ -n "$CUSTOM_BIN" ]]; then
+    BIN_PATH="$CUSTOM_BIN"
+elif [[ -n "$TARGET_TRIPLE" ]]; then
     case "$TARGET_TRIPLE" in
         aarch64-*) ARCH="aarch64" ;;
         x86_64-*)  ARCH="x86_64" ;;
@@ -77,12 +88,55 @@ if [[ ! -f "$REPO_ROOT/recomplauncher.json" ]]; then
     exit 1
 fi
 
+resolve_host_lib() {
+    local soname="$1"
+    local arch_tag="x86-64"
+    local search_dirs="/usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu /usr/lib64 /lib64 /usr/lib"
+    if [[ "$ARCH" == "aarch64" ]]; then
+        arch_tag="AArch64"
+        search_dirs="/usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/lib64 /lib64 /usr/lib"
+    fi
+
+    local ldcfg=""
+    if command -v ldconfig >/dev/null 2>&1; then
+        ldcfg="ldconfig"
+    elif [[ -x /sbin/ldconfig ]]; then
+        ldcfg="/sbin/ldconfig"
+    elif [[ -x /usr/sbin/ldconfig ]]; then
+        ldcfg="/usr/sbin/ldconfig"
+    fi
+
+    if [[ -n "$ldcfg" ]]; then
+        local hit
+        hit="$("$ldcfg" -p 2>/dev/null | awk -v l="$soname" -v a="$arch_tag" '$1 == l && index($0, a) > 0 { print $NF; exit }')"
+        if [[ -n "$hit" && -r "$hit" ]]; then
+            readlink -f "$hit"
+            return 0
+        fi
+    fi
+
+    local d
+    for d in $search_dirs; do
+        if [[ -r "$d/$soname" ]]; then
+            readlink -f "$d/$soname"
+            return 0
+        fi
+    done
+    return 1
+}
+
 DIST_DIR="$REPO_ROOT/dist"
 APPDIR="$DIST_DIR/RemasterHavoc.AppDir"
-OUT_APPIMAGE="$DIST_DIR/remaster-havoc-${VERSION}-linux-${ARCH}.AppImage"
+# AppImageHub naming convention: omit "linux" since all AppImages target Linux.
+OUT_APPIMAGE="$DIST_DIR/Remaster_Havoc-${VERSION}-${ARCH}.AppImage"
 
 rm -rf "$APPDIR" "$OUT_APPIMAGE"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib"
+mkdir -p \
+    "$APPDIR/usr/bin" \
+    "$APPDIR/usr/lib/fallback" \
+    "$APPDIR/usr/share/applications" \
+    "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+    "$APPDIR/usr/share/metainfo"
 
 echo "==> Staging AppDir at $APPDIR..."
 install -m 0755 "$BIN_PATH" "$APPDIR/usr/bin/remaster-havoc"
@@ -90,7 +144,36 @@ install -m 0644 "$REPO_ROOT/recomplauncher.json" "$APPDIR/recomplauncher.json"
 install -m 0644 "$REPO_ROOT/README.md" "$APPDIR/README.txt"
 install -m 0644 "$REPO_ROOT/THIRD_PARTY_LICENSES.txt" "$APPDIR/THIRD_PARTY_LICENSES.txt"
 install -m 0644 "$REPO_ROOT/crates/remaster-havoc/assets/icon.png" "$APPDIR/remaster-havoc.png"
+install -m 0644 "$REPO_ROOT/crates/remaster-havoc/assets/icon.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/remaster-havoc.png"
 ln -sf "remaster-havoc.png" "$APPDIR/.DirIcon"
+
+# Bundle non-excluded XKB / X11 client libraries dynamically loaded by winit/xkbcommon-dl
+# so the AppImage launches cleanly on minimal Linux environments lacking libxkbcommon-x11.
+# Each library lives in its own fallback subdir and AppRun only exposes subdirs missing on the host.
+echo "==> Bundling XKB/X11 fallback runtime libraries..."
+FALLBACK_LIBS=(
+    "xkbcommon:libxkbcommon.so.0"
+    "xkbcommon-x11:libxkbcommon-x11.so.0"
+    "xcb-xkb:libxcb-xkb.so.1"
+    "xcursor:libXcursor.so.1"
+    "xfixes:libXfixes.so.3"
+    "xrender:libXrender.so.1"
+    "xi:libXi.so.6"
+    "xext:libXext.so.6"
+)
+for spec in "${FALLBACK_LIBS[@]}"; do
+    slug="${spec%%:*}"
+    soname="${spec#*:}"
+    if ! lib_src="$(resolve_host_lib "$soname")"; then
+        echo "Error: required runtime library '$soname' not found on build host." >&2
+        echo "Install on Debian/Ubuntu: sudo apt-get install -y libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxi6" >&2
+        rm -rf "$APPDIR"
+        exit 1
+    fi
+    mkdir -p "$APPDIR/usr/lib/fallback/$slug"
+    install -m 0644 "$lib_src" "$APPDIR/usr/lib/fallback/$slug/$soname"
+    echo "  + $soname <= $lib_src"
+done
 
 cat > "$APPDIR/remaster-havoc.desktop" <<'EOF'
 [Desktop Entry]
@@ -103,20 +186,96 @@ Categories=Game;ActionGame;
 StartupWMClass=remaster-havoc
 Terminal=false
 EOF
+install -m 0644 "$APPDIR/remaster-havoc.desktop" "$APPDIR/usr/share/applications/remaster-havoc.desktop"
+
+APPDATA_SRC="$REPO_ROOT/packaging/linux/io.github.jachricaetob.remaster_havoc.appdata.xml"
+if [[ -f "$APPDATA_SRC" ]]; then
+    RELEASE_DATE="$(git -C "$REPO_ROOT" log -1 --format=%cs 2>/dev/null || date -u +%Y-%m-%d)"
+    sed \
+        -e "s/@VERSION@/${VERSION}/g" \
+        -e "s/@DATE@/${RELEASE_DATE}/g" \
+        "$APPDATA_SRC" > "$APPDIR/usr/share/metainfo/io.github.jachricaetob.remaster_havoc.appdata.xml"
+fi
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env sh
 set -eu
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 export APPDIR="${APPDIR:-$HERE}"
-if [ -d "$HERE/usr/lib" ] && [ -n "$(ls -A "$HERE/usr/lib" 2>/dev/null)" ]; then
-    export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+if [ -d "$HERE/usr/lib" ]; then
+    for so in "$HERE/usr/lib"/*.so*; do
+        if [ -e "$so" ]; then
+            LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            export LD_LIBRARY_PATH
+            break
+        fi
+    done
 fi
+
+# Expose bundled XKB/X11 fallback libraries only when missing on the host system,
+# ensuring minimal distros work out of the box without shadowing newer host libraries.
+if [ -d "$HERE/usr/lib/fallback" ]; then
+    ARCH_NAME="$(uname -m 2>/dev/null || echo x86_64)"
+    case "$ARCH_NAME" in
+        aarch64|arm64)
+            LDCONFIG_ARCH="AArch64"
+            HOST_LIB_DIRS="/lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu /lib64 /usr/lib64 /usr/lib"
+            ;;
+        *)
+            LDCONFIG_ARCH="x86-64"
+            HOST_LIB_DIRS="/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /lib64 /usr/lib64 /usr/lib"
+            ;;
+    esac
+
+    LDCONFIG_BIN=""
+    if command -v ldconfig >/dev/null 2>&1; then
+        LDCONFIG_BIN="ldconfig"
+    elif [ -x /sbin/ldconfig ]; then
+        LDCONFIG_BIN="/sbin/ldconfig"
+    elif [ -x /usr/sbin/ldconfig ]; then
+        LDCONFIG_BIN="/usr/sbin/ldconfig"
+    fi
+    LDCONFIG_CACHE=""
+    if [ -n "$LDCONFIG_BIN" ]; then
+        LDCONFIG_CACHE="$("$LDCONFIG_BIN" -p 2>/dev/null || true)"
+    fi
+
+    host_has_lib() {
+        lib="$1"
+        if [ -n "$LDCONFIG_CACHE" ]; then
+            hit="$(printf '%s\n' "$LDCONFIG_CACHE" | awk -v l="$lib" -v a="$LDCONFIG_ARCH" '$1 == l && index($0, a) > 0 { print $NF; exit }')"
+            if [ -n "$hit" ] && [ -e "$hit" ]; then
+                return 0
+            fi
+        fi
+        for d in $HOST_LIB_DIRS; do
+            if [ -e "$d/$lib" ]; then
+                return 0
+            fi
+        done
+        return 1
+    }
+
+    for sub in "$HERE/usr/lib/fallback"/*; do
+        [ -d "$sub" ] || continue
+        for so in "$sub"/*.so*; do
+            [ -e "$so" ] || continue
+            soname="$(basename "$so")"
+            if ! host_has_lib "$soname"; then
+                LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$sub"
+                export LD_LIBRARY_PATH
+            fi
+            break
+        done
+    done
+fi
+
 exec "$HERE/usr/bin/remaster-havoc" "$@"
 EOF
 chmod 0755 "$APPDIR/AppRun"
 
-echo "==> Running ship safety audit..."
+echo "==> Running ship safety & metadata audits..."
 BAD_FILES="$(find "$APPDIR" -type f \( \
     -iname '*.lvl' -o -iname '*.ptr' -o -iname '*.cnt' -o \
     -iname '*.hos' -o -iname '*.hst' -o -iname '*.hxc' -o \
@@ -127,6 +286,21 @@ if [[ -n "$BAD_FILES" ]]; then
     echo "$BAD_FILES" >&2
     rm -rf "$APPDIR"
     exit 1
+fi
+
+BLACKLISTED_LIBS="$(find "$APPDIR/usr/lib" -type f -printf '%f\n' | grep -E '^(libc|libm|libdl|libpthread|librt|libgcc_s|libstdc\+\+|libasound|libX11|libX11-xcb|libxcb|libwayland-client|libGL|libEGL|libGLX|libGLdispatch|libOpenGL|libdrm|libvulkan)\.so' || true)"
+if [[ -n "$BLACKLISTED_LIBS" ]]; then
+    echo "ABORT: Blacklisted host system libraries detected in AppDir:" >&2
+    echo "$BLACKLISTED_LIBS" >&2
+    rm -rf "$APPDIR"
+    exit 1
+fi
+
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    desktop-file-validate "$APPDIR/remaster-havoc.desktop"
+fi
+if command -v appstreamcli >/dev/null 2>&1 && [[ -f "$APPDIR/usr/share/metainfo/io.github.jachricaetob.remaster_havoc.appdata.xml" ]]; then
+    appstreamcli validate-tree --no-net "$APPDIR"
 fi
 
 APPIMAGETOOL=""

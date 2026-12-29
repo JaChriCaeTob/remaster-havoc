@@ -115,17 +115,30 @@ pub struct Stats {
     pub cut: usize,
 }
 
+/// A point light rigidly attached to a swinging/moving scene node (e.g. hanging
+/// `lande/lan_caglampe.gf` signpost oil lanterns in `moor_60` & `moor_30`).
+#[derive(Debug, Clone, Copy)]
+pub struct AttachedLampLight {
+    pub light_idx: usize,
+    pub node: r3_data::level::scene::NodeId,
+    pub base_pos: Vec3,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LevelLights {
     pub lights: Vec<GpuLight>,
     pub grid: Grid,
     pub stats: Stats,
+    /// Point lights that track a moving SPO's transform delta each frame.
+    pub attached_lamps: Vec<AttachedLampLight>,
 }
 
 /// Packed in `GpuLight::hi[3]`: roaring fireplace / hearth / brazier / torch motion.
 pub const FLAME_MOTION_FIRE: f32 = 1.0;
 /// Packed in `GpuLight::hi[3]`: slower, gentler candle / candelabra / chandelier flicker.
 pub const FLAME_MOTION_CANDLE: f32 = 2.0;
+/// Packed in `GpuLight::hi[3]`: swinging hanging oil lantern attached to a moving SPO.
+pub const FLAME_MOTION_SWING_LAMP: f32 = 3.0;
 
 impl LevelLights {
     /// Returns true when at least one point light in this level is linked to a
@@ -264,7 +277,7 @@ impl LevelLights {
         let (grid, mut stats) = build_grid(&lights);
         stats.lights = lights.len();
         stats.too_far = too_far;
-        LevelLights { lights, grid, stats }
+        LevelLights { lights, grid, stats, attached_lamps: Vec::new() }
     }
 
     /// Builds level point lights from CPA sectors and automatically aligns
@@ -272,10 +285,163 @@ impl LevelLights {
     /// flame sources (`data.flames`) across all levels, merging duplicate
     /// front-offset hearth lights so fireplace grates and cages cast crisp
     /// shadows, and synthesizing warm/cyan/green lights for unlit braziers.
+    #[cfg(test)]
     pub fn new_with_flames(sectors: &[Sector], flames: &[super::flame::FlameInstance]) -> LevelLights {
         let mut ll = Self::new(sectors);
         ll.align_to_flames(flames, sectors);
         ll
+    }
+
+    /// Builds level point lights aligned to volumetric flames AND binds/synthesizes
+    /// warm moving point lights for swinging hanging lanterns (`data.hanging_lamps`)
+    /// so light & cast shadows glide seamlessly as lanterns swing in the wind.
+    pub fn new_with_flames_and_lamps(
+        sectors: &[Sector],
+        flames: &[super::flame::FlameInstance],
+        hanging_lamps: &[(r3_data::level::scene::NodeId, Vec3)],
+    ) -> LevelLights {
+        let mut ll = Self::new(sectors);
+        ll.align_to_flames(flames, sectors);
+        ll.attach_hanging_lamp_lights(hanging_lamps, sectors);
+        ll
+    }
+
+    /// Snaps nearby warm point lights (or synthesizes warm lantern lights when none
+    /// exist) directly onto each swinging hanging lantern's glowing glass globe and
+    /// records its `NodeId` so `LightPass` transforms the light & shadow map live.
+    pub fn attach_hanging_lamp_lights(
+        &mut self,
+        hanging_lamps: &[(r3_data::level::scene::NodeId, Vec3)],
+        sectors: &[Sector],
+    ) {
+        if hanging_lamps.is_empty() {
+            return;
+        }
+        let mut remove_mask = vec![false; self.lights.len()];
+        let mut tagged: Vec<(GpuLight, Option<(r3_data::level::scene::NodeId, Vec3)>)> =
+            self.lights.iter().map(|&l| (l, None)).collect();
+        let mut synth: Vec<(GpuLight, Option<(r3_data::level::scene::NodeId, Vec3)>)> = Vec::new();
+
+        for &(node, globe_pos) in hanging_lamps {
+            let is_static_lamp = node >= super::factory_oil_lamp::STATIC_LAMP_NODE_BASE;
+            let motion_mode = if is_static_lamp { 0.0 } else { FLAME_MOTION_SWING_LAMP };
+            let mut matches: Vec<(usize, f32)> = Vec::new();
+            for (li, &(l, ref att)) in tagged.iter().enumerate() {
+                if remove_mask[li] || att.is_some() || l.lo_intensity[3] <= 0.0 || l.far() > 14.0 {
+                    continue;
+                }
+                let c = l.color();
+                // Warm orange/yellow lantern light check (R >= B).
+                if c.x < c.z * 0.9 {
+                    continue;
+                }
+                let d = l.position().distance(globe_pos);
+                if d <= 2.9 {
+                    matches.push((li, d));
+                }
+            }
+
+            if !matches.is_empty() {
+                let primary_idx = matches
+                    .iter()
+                    .copied()
+                    .max_by(|&(ia, _), &(ib, _)| {
+                        let sa = tagged[ia].0.far() * tagged[ia].0.brightness().max(0.2);
+                        let sb = tagged[ib].0.far() * tagged[ib].0.brightness().max(0.2);
+                        sa.total_cmp(&sb)
+                    })
+                    .unwrap()
+                    .0;
+
+                let mut col = tagged[primary_idx].0.color();
+                let mut far = tagged[primary_idx].0.far();
+                let mut lo = Vec3::from_slice(&tagged[primary_idx].0.lo_intensity[..3]);
+                let mut hi = Vec3::from_slice(&tagged[primary_idx].0.hi[..3]);
+                for &(other_idx, _) in &matches {
+                    if other_idx == primary_idx {
+                        continue;
+                    }
+                    let ol = tagged[other_idx].0;
+                    col = col.max(ol.color());
+                    far = far.max(ol.far());
+                    lo = lo.min(Vec3::from_slice(&ol.lo_intensity[..3]));
+                    hi = hi.max(Vec3::from_slice(&ol.hi[..3]));
+                    remove_mask[other_idx] = true;
+                }
+                // Warm glowing oil-lantern reach large enough for crisp ground/signpost/tent shadows
+                // and wide enough to keep every cell in the swing arc populated in the light grid.
+                let far = far.max(7.8);
+                let pad = Vec3::splat(3.0);
+                lo = lo.min(globe_pos - pad);
+                hi = hi.max(globe_pos + pad);
+                let peak = col.max_element();
+                if peak > 0.01 && peak < 1.35 {
+                    col *= 1.35 / peak;
+                }
+                tagged[primary_idx].0 = GpuLight {
+                    position_near: [globe_pos.x, globe_pos.y, globe_pos.z, 0.55],
+                    color_far: [col.x, col.y, col.z, far],
+                    lo_intensity: [lo.x, lo.y, lo.z, 1.0],
+                    hi: [hi.x, hi.y, hi.z, motion_mode],
+                };
+                tagged[primary_idx].1 = Some((node, globe_pos));
+            } else {
+                // Hanging lantern with no nearby CPA point light (e.g. `moor_30`, `moor_60`, `Swamp_82`):
+                // synthesize a tasteful warm oil-lantern light anchored dead-center inside its globe.
+                let far = 7.8f32;
+                let mut best_box: Option<(f32, Vec3, Vec3)> = None;
+                for s in sectors {
+                    if s.is_virtual {
+                        continue;
+                    }
+                    let lo = Vec3::from(s.border.0) - Vec3::splat(2.5);
+                    let hi = Vec3::from(s.border.1) + Vec3::splat(2.5);
+                    if lo.cmple(globe_pos).all() && globe_pos.cmple(hi).all() {
+                        let vol = (hi - lo).element_product();
+                        if best_box.is_none_or(|(bv, _, _)| vol < bv) {
+                            best_box = Some((vol, lo, hi));
+                        }
+                    }
+                }
+                let (s_lo, s_hi) = best_box
+                    .map(|(_, lo, hi)| (lo, hi))
+                    .unwrap_or_else(|| (globe_pos - Vec3::splat(far), globe_pos + Vec3::splat(far)));
+                synth.push((
+                    GpuLight {
+                        position_near: [globe_pos.x, globe_pos.y, globe_pos.z, 0.50],
+                        color_far: [1.18, 0.66, 0.25, far],
+                        lo_intensity: [s_lo.x, s_lo.y, s_lo.z, 1.0],
+                        hi: [s_hi.x, s_hi.y, s_hi.z, motion_mode],
+                    },
+                    Some((node, globe_pos)),
+                ));
+            }
+        }
+
+        let mut kept: Vec<(GpuLight, Option<(r3_data::level::scene::NodeId, Vec3)>)> = tagged
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, item)| (!remove_mask[i]).then_some(item))
+            .collect();
+        kept.extend(synth);
+        kept.sort_by(|a, b| b.0.brightness().total_cmp(&a.0.brightness()));
+
+        let mut lights = Vec::with_capacity(kept.len());
+        let mut attached_lamps = Vec::new();
+        for (idx, (l, att)) in kept.into_iter().enumerate() {
+            lights.push(l);
+            if let Some((node, base_pos)) = att {
+                attached_lamps.push(AttachedLampLight { light_idx: idx, node, base_pos });
+            }
+        }
+        let too_far = self.stats.too_far;
+        let (grid, mut stats) = build_grid(&lights);
+        stats.lights = lights.len();
+        stats.too_far = too_far;
+        self.lights = lights;
+        self.grid = grid;
+        self.stats = stats;
+        self.attached_lamps = attached_lamps;
     }
 
     /// Automatically snaps offset fire/hearth/chandelier point lights onto
@@ -840,7 +1006,7 @@ mod tests {
 
     fn lights(list: Vec<GpuLight>) -> LevelLights {
         let (grid, stats) = build_grid(&list);
-        LevelLights { lights: list, grid, stats }
+        LevelLights { lights: list, grid, stats, attached_lamps: Vec::new() }
     }
 
     /// The lights a point finds, the way the shader looks them up.

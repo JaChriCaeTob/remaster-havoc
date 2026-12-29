@@ -86,7 +86,7 @@ pub const TOTAL_CAMPAIGN_MATUVUS: usize = 40;
 pub const TOTAL_CAMPAIGN_TRIBELLES: usize = 13;
 
 /// Total number of tracked optional secret rooms / secret-jingle puzzles across all 9 worlds.
-pub const TOTAL_CAMPAIGN_SECRETS: usize = 16;
+pub const TOTAL_CAMPAIGN_SECRETS: usize = 15;
 
 /// Complete, ordered Rayman 3 campaign graph from `intro_10` to `endgame`.
 pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
@@ -140,7 +140,7 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         stages: &[
             CampaignStage { id: "moor_00", title: "Livid Shores", env: 4, playable: true, cages: 4, matuvus: 1, tribelles: 0, secrets: 0 },
             CampaignStage { id: "moor_30", title: "Tower of the Dead", env: 4, playable: true, cages: 2, matuvus: 1, tribelles: 1, secrets: 0 },
-            CampaignStage { id: "moor_60", title: "Céloche's Lake", env: 4, playable: true, cages: 3, matuvus: 2, tribelles: 0, secrets: 1 },
+            CampaignStage { id: "moor_60", title: "Céloche's Lake", env: 4, playable: true, cages: 3, matuvus: 2, tribelles: 0, secrets: 0 },
             CampaignStage { id: "moor_19", title: "Roméo's Courtyard", env: 4, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
             CampaignStage { id: "menu_20", title: "Roméo Patti's Office", env: 4, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 1 },
             CampaignStage { id: "sk8_20", title: "Teensie Highway III", env: 4, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
@@ -258,12 +258,17 @@ pub fn secret_key_for_trigger(stage_id: &str, actor_name: &str) -> Option<&'stat
             | "FRG_Pickup_Secret_Red_02",
         ) => Some("swamp_81_secret_barge"),
         // Note: `moor_60`'s `MAN_NIK_mGenSoundJingle_BreakableDebut` (`XAP_SpoBreakDoor_Debut`)
-        // is the mandatory start-of-level wooden barrier, NOT a secret room.
-        ("moor_60", "IDA_mGenSoundJingle_SnipePower01") => Some("moor_60_snipe_secret"),
+        // and `IDA_mGenSoundJingle_SnipePower01` (`XAP_GenBoutonPoussoir_02`, opening the
+        // mandatory 2nd-floor stone-tower doors & spawning the Throttle Copter sniper needed
+        // to climb the tower) are mandatory main-path progression triggers, NOT secret rooms.
         ("menu_20", "FRG_GenGratPonctuel_Secret" | "FRG_SpoAutomaticDoor_Secret_Door") => {
             Some("menu_20_secret")
         }
-        ("knaar_10", "OLP_SwitchDalle_DoorSnipe") => Some("knaar_10_snipe_door"),
+        // Note: `knaar_10`'s `OLP_SwitchDalle_DoorSnipe`, `GST_SwitchDalle_PorteFin`,
+        // and `IDA_mGenSoundJingle_JingleBreakDoor01` are mandatory main-path progression
+        // puzzles/doors, NOT optional secrets. The stage's secret is the hidden
+        // `SalleBonus` stone alcove containing the big Green Gem (`OLP_BigGreenPickup`).
+        ("knaar_10", "OLP_BigGreenPickup") => Some("knaar_10_green_gem"),
         ("knaar_20", "OLP_GenDalleKnaaren") => Some("knaar_20_floor_riddle"),
         // Note: `knaar_70`'s `AHO_mGenSoundJingle_01BreakDoor` (`XAP_Porte_01`) is a
         // mandatory progression breakable door, NOT the secret chamber (`FRG_GenGratPonctuel_Secret`).

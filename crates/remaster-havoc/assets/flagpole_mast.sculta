@@ -1,0 +1,95 @@
+# Rayman 3: Remaster Havoc — Hoodlum Warship & Summit Timber Flagpole Mast (`flagpole_mast`)
+# Lean watertight Sculta hard-surface silhouette (~1,000 tris, 1 draw call):
+#   orig bounds (`Sea_10` `MAT_mFlag obj[6]`, `mountain/mo_boisetcorde.gf`):
+#     x[-0.049..+0.332], y[-0.252..+0.245], z[-0.033..+5.250]
+#   Leaves all waving cloth flag panels (`obj[0..5, 7..8]`) untouched while upgrading
+#   the bowed timber flagpole mast into a hand-hewn weathered cedar spar with:
+#     - Exact wind-bowed S-curve centerline matching the cloth flag attachment edge!
+#     - Heavy iron-bolted base socket collar (`z = -0.02..+0.38`)
+#     - Twin thick snow-dusted coiled hemp rope lashing collars (`z = 1.14` & `z = 2.90`)
+#     - Flared forged-iron crow's-nest finial spear & cross-cleat cap (`z = 4.92..5.25`)
+#   ALL timber grain, bark cracks, 3-ply twisted rope coils & frost patches BAKED into `world_gear` atlas!
+
+smooth(38)
+
+# 1. Bowed Hand-Hewn Cedar Flagpole Spar (`mast_pole`)
+#    Follows exact measured centerline of orig `Sea_10_MAT_mFlag_obj6.obj` from z=-0.02 to z=5.12!
+mast_pole = tube([
+    (0.220,  0.153, -0.020),
+    (0.127,  0.100,  0.560),
+    (0.049,  0.054,  1.140),
+    (0.035,  0.044,  1.740),
+    (0.008,  0.018,  2.320),
+    (0.005, -0.012,  2.900),
+    (0.015, -0.024,  3.500),
+    (0.072, -0.062,  4.080),
+    (0.168, -0.116,  4.660),
+    (0.214, -0.143,  5.080)
+], 0.062, segs=10)
+  | deform("noise", amount=0.006, scale=2.2, octaves=2, seed=19)
+  | mat("mat_mast_wood", color=(0.42, 0.28, 0.16), metallic=0.0, roughness=0.78)
+  | group("flagpole_mast")
+
+# 2. Forged Iron Flanged Mast Base Socket Collar (`mast_base`)
+mast_base = revolve([
+    (0.000, -0.033),
+    (0.112, -0.033),
+    (0.116,  0.050),
+    (0.095,  0.095),
+    (0.090,  0.260),
+    (0.098,  0.295),
+    (0.082,  0.340),
+    (0.000,  0.340)
+], segs=12)
+  | rot(5.5, -8.5, 0)
+  | move(0.210, 0.147, 0.000)
+  | intent("seated")
+  | mat("mat_mast_iron", color=(0.24, 0.23, 0.24), metallic=0.86, roughness=0.42)
+  | group("flagpole_mast")
+
+# 3. Three Bulky Coiled Hemp Rope Lashings Binding Flag & Mast (`mast_rope_low/mid/top`)
+def rope_wrap(cx, cy, cz, rx, ry, h_half) = (
+    revolve([
+        (0.000, -h_half),
+        (0.076, -h_half * 0.85),
+        (0.092, -h_half * 0.35),
+        (0.088,  0.000),
+        (0.092,  h_half * 0.35),
+        (0.076,  h_half * 0.85),
+        (0.000,  h_half)
+    ], segs=12)
+    | deform("noise", amount=0.004, scale=12.0, octaves=2, seed=31)
+    | rot(rx, ry, 0)
+    | move(cx, cy, cz)
+    | intent("seated")
+    | mat("mat_mast_rope", color=(0.64, 0.54, 0.34), metallic=0.0, roughness=0.90)
+    | group("flagpole_mast")
+)
+
+mast_rope_low = rope_wrap(0.049,  0.054, 1.14,  4.0, -5.0, 0.22)
+mast_rope_mid = rope_wrap(0.005, -0.012, 2.90,  1.5,  0.0, 0.26)
+mast_rope_top = rope_wrap(0.184, -0.126, 4.82, -5.5,  8.5, 0.22)
+
+# 4. Flared Forged-Iron Masthead Finial Cap & Banner Halyard Ring (`mast_finial`)
+#    Centered at local z=0..0.31 before tilt + move so it seats dead-center atop the bowed cedar spar!
+_finial_cap = revolve([
+    (0.000, 0.00),
+    (0.084, 0.01),
+    (0.096, 0.10),
+    (0.112, 0.16),
+    (0.104, 0.22),
+    (0.066, 0.25),
+    (0.028, 0.29),
+    (0.000, 0.31)
+], segs=12)
+
+_finial_ring = torus(0.054, 0.016, segs=10, rings=8)
+  | rot(90, 0, 0)
+  | move(-0.088, 0.0, 0.10)
+
+mast_finial = union([_finial_cap, _finial_ring])
+  | rot(-5.5, 8.5, 0)
+  | move(0.214, -0.143, 4.94)
+  | intent("seated")
+  | mat("mat_mast_iron", color=(0.24, 0.23, 0.24), metallic=0.86, roughness=0.42)
+  | group("flagpole_mast")

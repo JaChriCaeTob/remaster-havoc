@@ -46,8 +46,8 @@ pub struct Casters {
 }
 
 impl Casters {
-    pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout) -> Casters {
-        Self::new_with_bias(device, camera_layout, material_layout, 2, 2.0)
+    pub fn new(device: &wgpu::Device, camera_layout: &wgpu::BindGroupLayout, material_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Casters {
+        Self::new_with_bias(device, camera_layout, material_layout, 2, 2.0, cache)
     }
 
     /// Creates depth-caster pipelines with explicit raster depth bias. Point-light
@@ -60,6 +60,7 @@ impl Casters {
         material_layout: &wgpu::BindGroupLayout,
         constant_bias: i32,
         slope_scale: f32,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Casters {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("shadow"), source: wgpu::ShaderSource::Wgsl(include_str!("shadow.wgsl").into()) });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("shadow"), bind_group_layouts: &[Some(camera_layout), Some(material_layout)], immediate_size: 0 });
@@ -89,7 +90,7 @@ impl Casters {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: cutout.then_some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_cutout"), compilation_options: Default::default(), targets: &[] }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         Casters { opaque: make(false), cutout: make(true) }
@@ -112,6 +113,7 @@ impl ShadowMap {
         mover_buf: &wgpu::Buffer,
         deform: &DeformField,
         rain: &RainSystem,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> ShadowMap {
         let make_depth = |label, sz| {
             device
@@ -277,7 +279,7 @@ impl ShadowMap {
         };
         let receive_groups = [make_receive(0), make_receive(1)];
 
-        let casters = Casters::new(device, camera_layout, material_layout);
+        let casters = Casters::new(device, camera_layout, material_layout, cache);
         ShadowMap {
             view,
             world_view,

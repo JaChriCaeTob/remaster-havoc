@@ -1238,6 +1238,9 @@ impl CharacterSceneData {
                     "charact/razoff_gun.gf" => {
                         return super::boss_props::try_build_razoff_rifle_rework(mesh, &bones, scene);
                     }
+                    "charact/raz_ball.gf" => {
+                        return super::razoff_ball::try_build_razoff_ball_rework(mesh, &bones, scene);
+                    }
                     "charact/beg_clothing.gf" => {
                         return super::boss_props::try_build_begoniax_fork_rework(mesh, &bones, scene);
                     }
@@ -1246,6 +1249,37 @@ impl CharacterSceneData {
                     }
                     "charact/ref_sceptre.gf" | "charact/sceptreshine.gf" => {
                         return super::boss_props::try_build_reflux_sceptre_rework(mesh, &bones, scene);
+                    }
+                    // High-fidelity Sculta + 1024px MaterialCraft Boss & Warship Ordnance Pack
+                    "sfx/harpoon2.gf" => {
+                        return super::boss_ordnance::try_build_razoff_harpoon_rework(mesh, &bones, scene);
+                    }
+                    "charact/celoche03.gf" | "charact/celoche04.gf" => {
+                        return super::boss_ordnance::try_build_celoche_torpedo_rework(mesh, &bones, scene);
+                    }
+                    "charact/celoche02.gf" => {
+                        return super::boss_ordnance::try_build_hoodlum_cannonball_rework(mesh, &bones, scene);
+                    }
+                    // High-fidelity Sculta + 1024px MaterialCraft World Mechanical & Relic Gear Pack
+                    "charact/grapmachine.gf" if bones.len() == 4 => {
+                        return super::world_gear::try_build_grapple_ring_rework(mesh, &verts, &parts, &bones, scene);
+                    }
+                    "sfx/gold02_txy_reflect.gf" if second_tex == "charact/pickup.gf" => {
+                        return super::world_gear::try_build_golden_key_rework(mesh, &bones, scene);
+                    }
+                    "mountain/mo_boisetcorde.gf" => {
+                        return super::world_gear::try_build_flagpole_mast_rework(mesh, &bones, scene);
+                    }
+                    // High-fidelity Sculta + 1024px MaterialCraft Industrial Steam Vent Grate
+                    "factory/fac_railings.gf" => {
+                        return super::industrial_props::try_build_factory_steam_grate_rework(mesh, &bones, scene);
+                    }
+                    // High-fidelity Sculta + 1024px MaterialCraft Action & Mansion Hard-Surface Props
+                    "charact/railsurf.gf" => {
+                        return super::action_props::try_build_funkyboard_rework(mesh, &bones, scene);
+                    }
+                    "charact/raz_mine.gf" => {
+                        return super::action_props::try_build_razoff_mine_rework(mesh, &bones, scene);
                     }
                     // High-fidelity Blender-sculpted Enemy & World Inorganic Gear Pack
                     "charact/bouclius_shield.gf" => {

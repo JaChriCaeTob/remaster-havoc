@@ -1,0 +1,101 @@
+# Rayman 3: Remaster Havoc — Count Razoff's Spiked Harpoon Mine (`razoff_mine`)
+# Lean watertight Sculta hard-surface silhouette (~1,350 tris, 1 draw call):
+#   orig bounds (`Swamp_50/51`, `Tower_40` `NIN_m_MineRazoff obj[0]`, `charact/raz_mine.gf`, bones=0):
+#     x[-0.995..+0.961], y[-0.920..+1.194], z[-0.859..+0.744]
+#   Faithfully matches Ubisoft's original `MineRazoff` silhouette & all 8 radial harpoon-spike axes:
+#     - Heavy cast-pewter spherical naval mine hull (`r = 0.495 m`)
+#     - Chamfered forged equatorial seam band + crown suspension ring collar
+#     - 8 stepped dark-iron flanged firing-port sockets seated cleanly around the hull
+#     - 8 razor-sharp 4-faceted barbed forged-steel harpoon spikes extending to the EXACT original tips!
+#   ALL mottled cast-pewter armor grain, hammer dimples, soot rings, bolts & battle scratches are
+#   BAKED into our shared 1024x1024 MaterialCraft PBR + normal atlas (`action_props`)!
+
+smooth(34)
+
+# 1. Heavy Cast-Pewter Spherical Naval Mine Hull (`mine_hull`, r = 0.495 m)
+mine_hull = sphere(0.495, segs=20, rings=12)
+  | mat("mat_mine_pewter", color=(0.58, 0.56, 0.52), metallic=0.84, roughness=0.38)
+  | group("razoff_mine")
+
+# 2. Chamfered Riveted Equatorial Weld Seam Band (`mine_band`)
+mine_band = revolve([
+    (0.470, -0.056),
+    (0.514, -0.056),
+    (0.528, -0.036),
+    (0.528,  0.036),
+    (0.514,  0.056),
+    (0.470,  0.056),
+    (0.470, -0.056)
+], segs=20)
+  | intent("seated")
+  | mat("mat_mine_iron", color=(0.24, 0.22, 0.21), metallic=0.90, roughness=0.40)
+  | group("razoff_mine")
+
+# 3. Helper: Orient a Z-aligned part to any unit direction vector via Euler tilt + yaw!
+#    For unit vector (dx, dy, dz): tilt = acos(dz) around Y -> then yaw = atan2(dy, dx) around Z!
+#    (Wait: Sculta rot(rx, ry, rz) applies X, Y, Z! Applying rot(0, tilt_deg, 0) maps +Z -> (sin(t), 0, cos(t)),
+#     then rot(0, 0, yaw_deg) maps that to (sin(t)*cos(y), sin(t)*sin(y), cos(t)) = (dx, dy, dz)!)
+def socket_at(tilt_deg, yaw_deg) = (
+    revolve([
+        (0.000, 0.440),
+        (0.155, 0.440),
+        (0.168, 0.488),
+        (0.146, 0.532),
+        (0.112, 0.542),
+        (0.088, 0.515),
+        (0.000, 0.515)
+    ], segs=8)
+    | rot(0, tilt_deg, 0)
+    | rot(0, 0, yaw_deg)
+    | intent("seated")
+    | mat("mat_mine_iron", color=(0.18, 0.17, 0.18), metallic=0.88, roughness=0.46)
+    | group("razoff_mine")
+)
+
+# Barbed forged harpoon spike extending from r = 0.46 out to `tip_len`!
+def spike_at(tilt_deg, yaw_deg, tip_len) = (
+    revolve([
+        (0.000, 0.460),
+        (0.058, 0.460),
+        (0.050, 0.675),
+        (0.044, 0.720),
+        (0.128, 0.690),
+        (0.118, 0.760),
+        (0.068, tip_len * 0.84),
+        (0.008, tip_len),
+        (0.000, tip_len)
+    ], segs=4)
+    | rot(0, tilt_deg, 0)
+    | rot(0, 0, yaw_deg)
+    | intent("seated")
+    | mat("mat_mine_steel", color=(0.76, 0.74, 0.70), metallic=0.92, roughness=0.26)
+    | group("razoff_mine")
+)
+
+# All 8 exact Ubisoft `NIN_m_MineRazoff` spike directions (tilt_deg, yaw_deg, length):
+#   0: (-0.767, +0.497, -0.406) -> tilt=114.0, yaw=+147.1, len=1.18
+#   1: (-0.844, +0.201, +0.496) -> tilt= 60.3, yaw=+166.6, len=1.08
+#   2: (+0.289, +0.574, +0.767) -> tilt= 39.9, yaw= +63.3, len=0.98
+#   3: (+0.723, -0.517, +0.459) -> tilt= 62.7, yaw= -35.6, len=1.00
+#   4: (+0.870, -0.267, -0.415) -> tilt=114.5, yaw= -17.1, len=1.14
+#   5: (-0.258, -0.613, -0.747) -> tilt=138.3, yaw=-112.8, len=1.14
+#   6: (-0.401, -0.915, +0.038) -> tilt= 87.8, yaw=-113.7, len=1.04
+#   7: (+0.434, +0.893, -0.117) -> tilt= 96.7, yaw= +64.1, len=1.24
+
+mine_sock_0 = socket_at(114.0,  147.1)
+mine_sock_1 = socket_at( 60.3,  166.6)
+mine_sock_2 = socket_at( 39.9,   63.3)
+mine_sock_3 = socket_at( 62.7,  -35.6)
+mine_sock_4 = socket_at(114.5,  -17.1)
+mine_sock_5 = socket_at(138.3, -112.8)
+mine_sock_6 = socket_at( 87.8, -113.7)
+mine_sock_7 = socket_at( 96.7,   64.1)
+
+mine_spike_0 = spike_at(114.0,  147.1, 1.18)
+mine_spike_1 = spike_at( 60.3,  166.6, 1.08)
+mine_spike_2 = spike_at( 39.9,   63.3, 0.98)
+mine_spike_3 = spike_at( 62.7,  -35.6, 1.00)
+mine_spike_4 = spike_at(114.5,  -17.1, 1.14)
+mine_spike_5 = spike_at(138.3, -112.8, 1.14)
+mine_spike_6 = spike_at( 87.8, -113.7, 1.04)
+mine_spike_7 = spike_at( 96.7,   64.1, 1.24)

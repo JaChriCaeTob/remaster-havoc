@@ -980,6 +980,11 @@ struct BakedRocketTextures {
 
 /// Bakes our 1024×1024 Shock Rocket Albedo+Emissive & Tangent-Space Normal+Metallic+Roughness
 /// texture atlas ONCE per process (subsequent level loads clone the cached mip chain in <1ms).
+pub(crate) fn prewarm() {
+    let _ = baked_rocket_textures();
+    let _ = parsed_cutscene_rocket_obj();
+}
+
 fn baked_rocket_textures() -> &'static BakedRocketTextures {
     static CACHE: OnceLock<BakedRocketTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

@@ -1150,6 +1150,42 @@ impl World {
     /// when transitioning from another level or loading from disk).
     pub fn load_save(&mut self, save: SaveState) {
         self.game_flow.save = save;
+        self.backfill_stage_cages_from_global_bits();
+    }
+
+    /// Backfills `save.stage_progress[current_level].cages` for any cage in the
+    /// loaded level whose persistent CPA bit (`"global save"`, `IntegerArray_46`)
+    /// is already set in a pre-existing save (silent: no HUD popup emitted).
+    pub fn backfill_stage_cages_from_global_bits(&mut self) {
+        let Some(words) = self.game_flow.save.arrays.get("global save").cloned() else {
+            return;
+        };
+        if words.is_empty() {
+            return;
+        }
+        let stage = self.game_flow.current_level.clone();
+        let bit_is_set = |bit_idx: usize| -> bool {
+            let (word, bit) = (bit_idx / 32, bit_idx % 32);
+            words.get(word).is_some_and(|&w| ((w as u32) >> bit) & 1 != 0)
+        };
+        for a in &self.actors {
+            if a.template {
+                continue;
+            }
+            let Some(model) = a.model.as_deref() else { continue };
+            if !campaign::is_cage_model(model) {
+                continue;
+            }
+            let Some(mind) = a.mind.as_ref() else { continue };
+            if model == "SET_mTeensyGhost" && !mind.vars.first().is_some_and(Value::truthy) {
+                continue;
+            }
+            let bit_var = if model == "SET_mTeensyGhost" { 7 } else { 6 };
+            let raw_idx = mind.vars.get(bit_var).map_or(-1, Value::int);
+            if raw_idx >= 0 && bit_is_set((raw_idx + 1) as usize) {
+                self.game_flow.save.record_stage_cage(&stage, &a.name);
+            }
+        }
     }
 
     /// Take a snapshot of persistent save state for disk persistence or carry-over.

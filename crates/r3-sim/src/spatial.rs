@@ -125,6 +125,75 @@ pub(crate) fn oriented_by_banking(m: &Mat4, banking: Vec3, sighting: Vec3) -> Ma
     looking(f, z, m.w_axis.truncate())
 }
 
+/// Faces with its top (`+Z`, banking) along `banking` and its horizon (`+X`)
+/// towards `horizon` projected perpendicular to `banking`
+/// (`SetFullPersoOrientation(..., mode = 3)`, used by `NIK_mPlum` to stand
+/// stem-up on trees, stakes, and water via `MainActor.GetPersoBanking()`).
+pub(crate) fn oriented_by_banking_and_horizon(m: &Mat4, banking: Vec3, horizon: Vec3) -> Mat4 {
+    let z = banking.normalize_or_zero();
+    if z == Vec3::ZERO {
+        return *m;
+    }
+    let cur = rot_of(m);
+    let proj = |v: Vec3| v - z * v.dot(z);
+    let x = [horizon, cur.x_axis, -cur.y_axis, cur.z_axis]
+        .into_iter()
+        .map(proj)
+        .find(|v| v.length_squared() > 1e-8)
+        .map(Vec3::normalize)
+        .unwrap_or_else(|| {
+            let alt = if z.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
+            alt.cross(z).normalize()
+        });
+    let y = z.cross(x).normalize_or(Vec3::Y);
+    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+}
+
+/// Faces with its horizon (`+X`) along `horizon` and its sighting (`-Y`)
+/// towards `sighting` projected perpendicular to `horizon` (`mode = 4`).
+pub(crate) fn oriented_by_horizon_and_sighting(m: &Mat4, horizon: Vec3, sighting: Vec3) -> Mat4 {
+    let x = horizon.normalize_or_zero();
+    if x == Vec3::ZERO {
+        return *m;
+    }
+    let cur = rot_of(m);
+    let proj = |v: Vec3| v - x * v.dot(x);
+    let f = [sighting, -cur.y_axis, cur.z_axis]
+        .into_iter()
+        .map(proj)
+        .find(|v| v.length_squared() > 1e-8)
+        .map(Vec3::normalize)
+        .unwrap_or_else(|| {
+            let alt = if x.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
+            x.cross(alt).normalize()
+        });
+    let y = -f;
+    let z = x.cross(y).normalize_or(Vec3::Z);
+    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+}
+
+/// Faces with its horizon (`+X`) along `horizon` and its top (`+Z`, banking)
+/// towards `banking` projected perpendicular to `horizon` (`mode = 5`).
+pub(crate) fn oriented_by_horizon_and_banking(m: &Mat4, horizon: Vec3, banking: Vec3) -> Mat4 {
+    let x = horizon.normalize_or_zero();
+    if x == Vec3::ZERO {
+        return *m;
+    }
+    let cur = rot_of(m);
+    let proj = |v: Vec3| v - x * v.dot(x);
+    let z = [banking, cur.z_axis, -cur.y_axis]
+        .into_iter()
+        .map(proj)
+        .find(|v| v.length_squared() > 1e-8)
+        .map(Vec3::normalize)
+        .unwrap_or_else(|| {
+            let alt = if x.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
+            alt.cross(x).normalize()
+        });
+    let y = z.cross(x).normalize_or(Vec3::Y);
+    compose(Mat3::from_cols(x, y, z), m.w_axis.truncate())
+}
+
 /// Applies `SetFullPersoOrientation` / `SetFullPersoOrientationWithOffset` /
 /// `SetFullModuleOrientation` according to CPA's axis-pair mode:
 /// - `mode == 0`: `(a = sighting, b = banking)` (`sighting` primary)
@@ -132,10 +201,17 @@ pub(crate) fn oriented_by_banking(m: &Mat4, banking: Vec3, sighting: Vec3) -> Ma
 /// - `mode == 2`: `(a = banking, b = sighting)` (`banking` primary; when `b`
 ///   is zero or parallel to `a`, keeps current sighting projected perpendicular
 ///   to `a`, e.g. leveling upright after a swing or underwater loop-the-loop).
+/// - `mode == 3`: `(a = banking, b = horizon)` (`banking` primary; used by
+///   `NIK_mPlum` to level stem-up on trees, stakes, and water).
+/// - `mode == 4`: `(a = horizon, b = sighting)` (`horizon` primary).
+/// - `mode == 5`: `(a = horizon, b = banking)` (`horizon` primary).
 pub(crate) fn oriented_mode(m: &Mat4, a: Vec3, b: Vec3, mode: i32) -> Mat4 {
     match mode {
         1 => oriented_by_horizon(m, a, b),
         2 => oriented_by_banking(m, a, b),
+        3 => oriented_by_banking_and_horizon(m, a, b),
+        4 => oriented_by_horizon_and_sighting(m, a, b),
+        5 => oriented_by_horizon_and_banking(m, a, b),
         _ => oriented(m, a, b),
     }
 }

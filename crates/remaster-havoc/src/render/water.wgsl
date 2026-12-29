@@ -132,27 +132,29 @@ fn eval_gerstner_ocean(p_xy: vec2<f32>, t: f32, amp_scale: f32) -> GerstnerEval 
     var tangent_y = vec3<f32>(0.0, 1.0, 0.0);
     var crest_accum = 0.0;
 
-    // 6 non-collinear ocean wave trains traveling past the pirate ship (predominantly -Y/+X)
+    // 6 non-collinear pre-normalized ocean wave trains traveling past the pirate ship
+    // with precomputed wave numbers `k = 2π/λ` and angular speeds `speed * sqrt(9.8*k) * 0.44`
+    // (eliminates 6× normalize + div + sqrt per ocean vertex!).
     let dirs = array<vec2<f32>, 6>(
-        vec2<f32>( 0.28, -0.96),
-        vec2<f32>(-0.34, -0.94),
-        vec2<f32>( 0.62, -0.78),
-        vec2<f32>(-0.58, -0.81),
-        vec2<f32>( 0.85, -0.52),
-        vec2<f32>(-0.14, -0.99),
+        vec2<f32>( 0.280000, -0.960000),
+        vec2<f32>(-0.340777, -0.940144),
+        vec2<f32>( 0.622366, -0.782726),
+        vec2<f32>(-0.582155, -0.813078),
+        vec2<f32>( 0.853057, -0.521817),
+        vec2<f32>(-0.140021, -0.990149),
     );
-    let wavelengths = array<f32, 6>(74.0, 48.0, 31.0, 21.5, 14.5, 9.6);
+    let ks = array<f32, 6>(0.084908, 0.130900, 0.202683, 0.292241, 0.433323, 0.654498);
+    let omegas = array<f32, 6>(0.461665, 0.657988, 0.961280, 1.325782, 1.858891, 2.617756);
     let steepness = array<f32, 6>(0.21, 0.19, 0.16, 0.14, 0.11, 0.09);
     let amps = array<f32, 6>(1.32, 0.88, 0.54, 0.34, 0.20, 0.11);
-    let speeds = array<f32, 6>(1.15, 1.32, 1.55, 1.78, 2.05, 2.35);
 
     for (var i = 0; i < 6; i++) {
-        let d = normalize(dirs[i]);
-        let k = 6.2831853 / wavelengths[i];
+        let d = dirs[i];
+        let k = ks[i];
         let a = amps[i] * amp_scale;
         let q = steepness[i] / max(k * a * 6.0, 0.001);
         let qa = min(q * a, a * 2.1);
-        let phase = k * dot(d, p_xy) - t * speeds[i] * sqrt(9.8 * k) * 0.44 + f32(i) * 1.37;
+        let phase = k * dot(d, p_xy) - t * omegas[i] + f32(i) * 1.37;
         let c = cos(phase);
         let s = sin(phase);
 
@@ -244,6 +246,19 @@ const GRAD16 = array<vec2<f32>, 16>(
 fn hash2(p: vec2<i32>) -> vec2<f32> {
     let h = pcg(bitcast<u32>(p.x) ^ pcg(bitcast<u32>(p.y) + 0x9e3779b9u));
     return GRAD16[h & 15u];
+}
+
+// Lean scalar gradient noise (exact same value as `noised(p).x` without derivative ALU!).
+fn noise2d(p: vec2<f32>) -> f32 {
+    let fl = floor(p);
+    let i = vec2<i32>(fl);
+    let f = p - fl;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let va = dot(hash2(i), f);
+    let vb = dot(hash2(i + vec2<i32>(1, 0)), f - vec2<f32>(1.0, 0.0));
+    let vc = dot(hash2(i + vec2<i32>(0, 1)), f - vec2<f32>(0.0, 1.0));
+    let vd = dot(hash2(i + vec2<i32>(1, 1)), f - vec2<f32>(1.0, 1.0));
+    return va + u.x * (vb - va) + u.y * (vc - va) + u.x * u.y * (va - vb - vc + vd);
 }
 
 // Gradient noise with its derivatives: (value, d/dx, d/dy).
@@ -1795,16 +1810,22 @@ fn shade_ocean(in: VertexOut, t: f32, n_gerstner: vec3<f32>, view: vec3<f32>, sc
     // 5. Crisp Lacy Breaking Whitecaps & Wind-Driven Langmuir Sea-Foam Streaks
     let fp_foam = p + vec2<f32>(0.0, t * 7.8);
     let f_warp = noised(fp_foam * 0.11 + vec2<f32>(t * 0.14, -t * 0.22)).yz;
-    let f_lo = noised(fp_foam * 0.20 + f_warp * 0.55).x * 0.5 + 0.5;
-    let f_hi = noised(fp_foam * 0.72 - f_warp * 0.45 + vec2<f32>(4.2, -3.7)).x * 0.5 + 0.5;
-    let f_lace = 1.0 - abs(noised(fp_foam * 1.45 + f_warp * 0.80).x);
-    let lacy_cells = clamp(smoothstep(0.36, 0.76, f_lo * 0.46 + f_hi * 0.54) * (0.45 + 0.75 * pow(f_lace, 2.2)), 0.0, 1.0);
+    let f_lo = noise2d(fp_foam * 0.20 + f_warp * 0.55) * 0.5 + 0.5;
+    let f_hi = noise2d(fp_foam * 0.72 - f_warp * 0.45 + vec2<f32>(4.2, -3.7)) * 0.5 + 0.5;
     let foam_dist_fade = 1.0 - smoothstep(260.0, 620.0, dist_eye);
+    var lacy_cells = 0.0;
+    if (foam_dist_fade > 0.01) {
+        let f_lace = 1.0 - abs(noise2d(fp_foam * 1.45 + f_warp * 0.80));
+        lacy_cells = clamp(smoothstep(0.36, 0.76, f_lo * 0.46 + f_hi * 0.54) * (0.45 + 0.75 * pow(f_lace, 2.2)), 0.0, 1.0);
+    }
     // Breaking whitecaps right on steep Gerstner peaks
     let whitecap = smoothstep(0.52, 1.02, crest_j + (f_lo - 0.5) * 0.34) * (0.28 + 0.85 * lacy_cells) * foam_dist_fade;
     // Delicate wind-blown Langmuir foam lanes drifting along the swell backs
-    let streak_n = noised(vec2<f32>(p.x * 0.24 + f_warp.x * 0.9, p.y * 0.048 + t * 0.28)).x * 0.5 + 0.5;
-    let langmuir = smoothstep(0.74, 0.92, streak_n) * smoothstep(0.46, 0.82, f_hi) * 0.32 * foam_dist_fade;
+    var langmuir = 0.0;
+    if (foam_dist_fade > 0.01) {
+        let streak_n = noise2d(vec2<f32>(p.x * 0.24 + f_warp.x * 0.9, p.y * 0.048 + t * 0.28)) * 0.5 + 0.5;
+        langmuir = smoothstep(0.74, 0.92, streak_n) * smoothstep(0.46, 0.82, f_hi) * 0.32 * foam_dist_fade;
+    }
 
     // 6. Pirate-Ship Hull Bow Collar Spray & Churning Trailing Stern V-Wake (`sea_10`)
     var wake_foam = 0.0;
@@ -1831,13 +1852,16 @@ fn shade_ocean(in: VertexOut, t: f32, n_gerstner: vec3<f32>, view: vec3<f32>, sc
             * smoothstep(0.0, 12.0, behind_stern)
             * (1.0 - smoothstep(110.0, 270.0, behind_stern));
 
-        // High-frequency crisp bubbly seafoam filaments (no blurry cloudy patches!)
-        let wake_tex = noised(vec2<f32>(p.x * 0.30, p.y * 0.18 + t * 2.8) + f_warp * 0.65).x * 0.5 + 0.5;
-        let wake_fine = noised(vec2<f32>(p.x * 1.15, p.y * 0.82 + t * 5.4)).x * 0.5 + 0.5;
-        let wake_web = pow(1.0 - abs(noised(vec2<f32>(p.x * 1.85, p.y * 1.35 + t * 6.4) + f_warp).x), 2.4);
-        let lacy_wake = clamp(smoothstep(0.32, 0.78, wake_tex * 0.42 + wake_fine * 0.58) * (0.35 + 0.95 * wake_web), 0.0, 1.0);
-        wake_churn = clamp(stern_trail * 0.72 + v_arm * 0.52 + collar * 0.78, 0.0, 1.0);
-        wake_foam = clamp((collar * 0.95 + bow_spray + v_arm * 0.88 + stern_trail * 0.76) * lacy_wake, 0.0, 1.0);
+        let wake_env = collar * 0.95 + bow_spray + v_arm * 0.88 + stern_trail * 0.76;
+        // Skip 3 high-frequency wake noise lookups on 95% of open ocean outside the wake!
+        if (wake_env > 0.004) {
+            let wake_tex = noise2d(vec2<f32>(p.x * 0.30, p.y * 0.18 + t * 2.8) + f_warp * 0.65) * 0.5 + 0.5;
+            let wake_fine = noise2d(vec2<f32>(p.x * 1.15, p.y * 0.82 + t * 5.4)) * 0.5 + 0.5;
+            let wake_web = pow(1.0 - abs(noise2d(vec2<f32>(p.x * 1.85, p.y * 1.35 + t * 6.4) + f_warp)), 2.4);
+            let lacy_wake = clamp(smoothstep(0.32, 0.78, wake_tex * 0.42 + wake_fine * 0.58) * (0.35 + 0.95 * wake_web), 0.0, 1.0);
+            wake_churn = clamp(stern_trail * 0.72 + v_arm * 0.52 + collar * 0.78, 0.0, 1.0);
+            wake_foam = clamp(wake_env * lacy_wake, 0.0, 1.0);
+        }
     }
 
     // Churning aerated turquoise-aqua turbulence right beneath the wake foam!
@@ -2035,40 +2059,40 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let shallow_tint = mix(material.water.rgb * 1.25 + vec3<f32>(0.05, 0.14, 0.17), material.water.rgb * 0.56, 1.0 - transmit);
     let cp1 = in.world.xy * 1.25 + flow * t * 0.55 + vec2<f32>(t * 0.18, -t * 0.14);
     let cp2 = vec2<f32>(0.8 * in.world.x - 0.6 * in.world.y, 0.6 * in.world.x + 0.8 * in.world.y) * 1.85 - flow * t * 0.35 + vec2<f32>(-t * 0.16, t * 0.21);
-    let c1 = pow(clamp(1.0 - abs(noised(cp1).x) * 3.0, 0.0, 1.0), 3.2);
-    let c2 = pow(clamp(1.0 - abs(noised(cp2).x) * 3.0, 0.0, 1.0), 3.2);
+    let c1 = pow(clamp(1.0 - abs(noise2d(cp1)) * 3.0, 0.0, 1.0), 3.2);
+    let c2 = pow(clamp(1.0 - abs(noise2d(cp2)) * 3.0, 0.0, 1.0), 3.2);
     let caustic = (c1 * 0.58 + c2 * 0.42) * smoothstep(0.0, 0.25, below) * (0.35 + 0.65 * transmit) * (1.0 - fresnel) * 0.30;
     let body = shallow_tint * light * pattern * wave_shade + (material.water.rgb * 0.65 + vec3<f32>(0.24, 0.42, 0.50)) * light * caustic;
 
-    // Counter-Strike 2-style interactive floating surface froth, organic marsh slush & wake:
-    // murky swamp/bog water carries soft organic froth & duckweed rafts while clear forest
-    // streams stay crystal-clear with only delicate wispy bank froth. When Rayman wades or
-    // splashes through, turbulent eddies physically part the floating froth aside along
-    // `part_grad` to expose a DARK, GLOSSY, MIRROR-REFLECTIVE wake channel with organically
-    // pushed slush edges (ZERO geometric oval outline or milky fill!), slowly creeping back!
+    // Counter-Strike 2-style interactive floating surface froth, organic marsh slush & wake
+    // (optimized with scalar `noise2d`, gated wake eddies & distance-culled micro-foam!).
     let shore = (1.0 - smoothstep(0.0, 0.16, below)) * smoothstep(0.0, 0.02, below);
     let base_drift = in.world.xy + flow * t * 0.28;
-    // Domain-warp the parting boundary with fluid turbulence so the cleared trail has
-    // natural swirling eddies instead of a smooth stadium-pill border!
-    let eddy_a = noised(base_drift * 0.85 + vec2<f32>(t * 0.04, -t * 0.03)).x;
-    let eddy_b = noised(base_drift * 1.95 - vec2<f32>(t * 0.06, t * 0.05) + vec2<f32>(eddy_a * 1.1, -eddy_a * 0.9)).x;
-    let part_turb = eddy_a * 0.62 + eddy_b * 0.38;
-    // Gently push floating froth UVs outward from the wake (clamped so UVs never streak)
+    var part_turb = 0.0;
+    if (part_mask > 0.015) {
+        let eddy_a = noise2d(base_drift * 0.85 + vec2<f32>(t * 0.04, -t * 0.03));
+        let eddy_b = noise2d(base_drift * 1.95 - vec2<f32>(t * 0.06, t * 0.05) + vec2<f32>(eddy_a * 1.1, -eddy_a * 0.9));
+        part_turb = eddy_a * 0.62 + eddy_b * 0.38;
+    }
     let push_vec = clamp(part_grad * 1.25, vec2<f32>(-0.55), vec2<f32>(0.55));
     let drift_uv = base_drift + push_vec;
     let fp = vec2<f32>(0.8 * drift_uv.x - 0.6 * drift_uv.y, 0.6 * drift_uv.x + 0.8 * drift_uv.y);
 
-    // Smooth organic multi-scale surface froth & duckweed (soft wispy clusters + bright
-    // foam filigree, ZERO sharp dark stipple dots!)
     let warp_n = vec2<f32>(
-        noised(fp * 0.68 + vec2<f32>(1.7, -t * 0.024)).x,
-        noised(fp * 0.68 + vec2<f32>(-3.1, t * 0.020)).x,
+        noise2d(fp * 0.68 + vec2<f32>(1.7, -t * 0.024)),
+        noise2d(fp * 0.68 + vec2<f32>(-3.1, t * 0.020)),
     );
     let fp_w = fp + warp_n * 0.62;
-    let slush_macro = noised(fp * 0.30 + vec2<f32>(t * 0.018, -t * 0.014)).x * 0.5 + 0.5;
-    let slush_mid = noised(fp_w * 1.15 - vec2<f32>(t * 0.030, t * 0.022)).x * 0.5 + 0.5;
-    let slush_fine = noised(fp_w * 3.4 + vec2<f32>(t * 0.045, -t * 0.035)).x * 0.5 + 0.5;
-    let foam_micro = noised(fp_w * 7.8 - vec2<f32>(t * 0.07, t * 0.05)).x * 0.5 + 0.5;
+    let slush_macro = noise2d(fp * 0.30 + vec2<f32>(t * 0.018, -t * 0.014)) * 0.5 + 0.5;
+    let slush_mid = noise2d(fp_w * 1.15 - vec2<f32>(t * 0.030, t * 0.022)) * 0.5 + 0.5;
+    var slush_fine = 0.5;
+    if (footprint < 0.32) {
+        slush_fine = noise2d(fp_w * 3.4 + vec2<f32>(t * 0.045, -t * 0.035)) * 0.5 + 0.5;
+    }
+    var foam_micro = 0.5;
+    if (footprint < 0.16) {
+        foam_micro = noise2d(fp_w * 7.8 - vec2<f32>(t * 0.07, t * 0.05)) * 0.5 + 0.5;
+    }
     let froth_tex = clamp(slush_mid * 0.52 + slush_fine * 0.32 + foam_micro * 0.16, 0.0, 1.0);
     // Delicate foamy lace highlights on the crests of floating slush patches
     let lace_filigree = smoothstep(0.46, 0.82, slush_fine * 0.58 + foam_micro * 0.42);

@@ -70,7 +70,7 @@ pub struct DeformField {
 }
 
 impl DeformField {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("deform"),
             source: wgpu::ShaderSource::Wgsl(include_str!("deform.wgsl").into()),
@@ -118,7 +118,7 @@ impl DeformField {
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
 
         let dummy_view = device

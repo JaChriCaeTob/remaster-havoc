@@ -108,6 +108,7 @@ impl OutlinePass {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         camera_layout: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("secret finder outline"),
@@ -271,7 +272,7 @@ impl OutlinePass {
                         })],
                     }),
                     multiview_mask: None,
-                    cache: None,
+                    cache,
                 });
                 pipelines.insert((mode, samples), pipe);
             }

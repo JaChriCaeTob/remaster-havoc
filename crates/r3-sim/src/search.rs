@@ -100,11 +100,12 @@ impl World {
         for a in 0..self.actors.len() {
             // Skip hidden actors (including `spo = 0x2` cutscene/vehicle-hidden Rayman and
             // `spo = 0x3` parked wave enemies), except intentional invisible interactive
-            // markers such as plum stakes (`NIK_mPlumMagnet`, `spo = 0x2`) and SPO breakable
-            // door controllers (`NIK_mSpoBreakDoor`, whose child SPOs carry the visible planks).
+            // markers such as plum stakes/targets (`NIK_mPlumMagnet`, `NIK_mPlumTarget`,
+            // `spo = 0x2`) and SPO breakable door controllers (`NIK_mSpoBreakDoor`, whose
+            // child SPOs carry the visible planks).
             let invisible_marker = matches!(
                 self.actors[a].model.as_deref(),
-                Some("NIK_mPlumMagnet" | "NIK_mSpoBreakDoor")
+                Some("NIK_mPlumMagnet" | "NIK_mPlumTarget" | "NIK_mSpoBreakDoor")
             );
             if !self.candidate(me, a, aim.mask) || (!self.actors[a].visible() && !invisible_marker) {
                 continue;

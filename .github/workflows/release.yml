@@ -20,10 +20,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux audio & input dev libraries
+      - name: Install Linux audio, input & AppImage runtime libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libudev-dev pkg-config libxkbcommon-dev
+          sudo apt-get install -y \
+            libasound2-dev libudev-dev pkg-config libxkbcommon-dev \
+            libxkbcommon-x11-0 libxcursor1 libxi6 \
+            desktop-file-utils appstream
 
       - uses: dtolnay/rust-toolchain@stable
         with:

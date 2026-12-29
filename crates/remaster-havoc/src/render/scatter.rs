@@ -105,6 +105,7 @@ impl ScatterPass {
         camera_layout: &wgpu::BindGroupLayout,
         shadow_receive_layout: &wgpu::BindGroupLayout,
         lights_layout: &wgpu::BindGroupLayout,
+        cache: Option<&wgpu::PipelineCache>,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scatter"),
@@ -196,7 +197,7 @@ impl ScatterPass {
                     ],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let pipeline = make_pipe("scatter", SAMPLES);

@@ -135,7 +135,7 @@ pub struct AoPass {
 }
 
 impl AoPass {
-    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, gi_sample_layout: &wgpu::BindGroupLayout) -> AoPass {
+    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, gi_sample_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> AoPass {
         let src_wgsl = include_str!("ao.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ssao"),
@@ -405,7 +405,7 @@ impl AoPass {
                     ],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let half_gbuf_pipeline = make_gbuf_pipe("ssao half gbuf", &shader, &depth_layout);
@@ -434,7 +434,7 @@ impl AoPass {
                 ],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         let blur_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -460,7 +460,7 @@ impl AoPass {
                     ],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let ao_blur_h_pipeline = make_blur_pipe("ssao+ssgi blur h", "fs_ao_blur_h");
@@ -485,7 +485,7 @@ impl AoPass {
                 targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         let ssr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -502,7 +502,7 @@ impl AoPass {
                 targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         let make_comp_pipe = |label, sh: &wgpu::ShaderModule, d_layout: &wgpu::BindGroupLayout, samples| {
@@ -529,7 +529,7 @@ impl AoPass {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let combined_composite_pipeline = make_comp_pipe("ssao+ssgi+ssr composite", &shader, &depth_layout, SAMPLES);

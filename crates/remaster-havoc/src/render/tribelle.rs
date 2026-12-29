@@ -425,6 +425,11 @@ fn decode_rgba_png(bytes: &[u8]) -> Image {
     Image { width: info.width, height: info.height, rgba }
 }
 
+pub(crate) fn prewarm() {
+    let _ = parsed_tribelle_obj();
+    let _ = baked_tribelle_textures();
+}
+
 fn baked_tribelle_textures() -> &'static BakedTribelleTextures {
     static CACHE: OnceLock<BakedTribelleTextures> = OnceLock::new();
     CACHE.get_or_init(|| {

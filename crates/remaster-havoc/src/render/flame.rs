@@ -44,8 +44,8 @@ pub struct FlameInstance {
 }
 
 /// One oriented 3D volumetric ray-marched godray shaft extracted from flat 2D
-/// window/skylight/forest light-beam cards (`raz_light_adnzw`, `mar_lucarn_light`,
-/// `ptz_lucarn_light*`, `wood_ray*`, etc.).
+/// window/skylight/forest light-beam cards (`raz_light_adnzw`, `ptz_lucarn_light*`,
+/// `lan_light`, `wood_ray*`, etc.).
 #[derive(Debug, Clone, Copy)]
 pub struct GodrayBeamInstance {
     pub center: Vec3,
@@ -197,7 +197,7 @@ pub struct FlamePass {
 }
 
 impl FlamePass {
-    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, camera_layout: &wgpu::BindGroupLayout, cache: Option<&wgpu::PipelineCache>) -> Self {
         let src_wgsl = include_str!("flame.wgsl");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("flame"),
@@ -351,7 +351,7 @@ impl FlamePass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let beam_half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("godray beam volumetric half"),
@@ -403,7 +403,7 @@ impl FlamePass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let flare_half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("lens flare half"),
@@ -448,7 +448,7 @@ impl FlamePass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let smoke_half_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smoke volumetric half"),
@@ -489,7 +489,7 @@ impl FlamePass {
                 })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
 
         let comp_plain_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -548,7 +548,7 @@ impl FlamePass {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let comp_bg_plain_pipeline = make_comp("flame comp bg plain", &shader, &comp_plain_pipe_layout, "fs_flame_comp_plain", 1, false);
@@ -588,7 +588,7 @@ impl FlamePass {
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let smoke_comp_bg_pipeline = make_smoke_comp("smoke comp bg", 1, false);
@@ -1010,22 +1010,30 @@ impl FlamePass {
 }
 
 /// Identifies legacy flat shimmering glare/halo cards (`wood_eclat`, `sfx/lens_ad`,
-/// `lep_glow`, `eclat*_spritegen`) that should be replaced by subtle, light-source-colored,
-/// depth-occluded optical lens flares snapped directly onto their real light source.
+/// `lep_glow`, `eclat*_spritegen`, `lan_light00/01`, `mar_lucarn_light`) that should
+/// be replaced by subtle, light-source-colored, depth-occluded optical lens flares
+/// snapped directly onto their real light source.
 pub fn is_lens_flare_card_texture(tex_path: &str) -> bool {
     tex_path.contains("wood_eclat")
         || tex_path.eq_ignore_ascii_case("sfx/lens_ad.gf")
         || tex_path.contains("lep_glow")
         || tex_path.contains("eclat2_spritegen")
         || tex_path.contains("eclat3_spritegen")
+        || tex_path.ends_with("/lan_light00.gf")
+        || tex_path.ends_with("/lan_light01.gf")
+        || tex_path.contains("mar_lucarn_light")
 }
 
 /// Identifies flat 2D window/skylight/forest/tower/factory light-beam cards
 /// across all levels that should be upgraded to true 3D volumetric ray-marched
 /// godray shafts in Modern mode.
+///
+/// NOTE: Radial starburst lamp-halo cards (`lande/lan_light00.gf`,
+/// `lande/lan_light01.gf`, `maraisbego/mar_lucarn_light.gf`) are intentionally
+/// excluded here and routed through [`is_lens_flare_card_texture`] instead so
+/// hanging lanterns and torches never spawn giant hazy volumetric godray boxes.
 pub fn is_godray_beam_texture(tex_path: &str) -> bool {
     tex_path.contains("raz_light_adnzw")
-        || tex_path.contains("mar_lucarn_light")
         || tex_path.contains("mar_cocon_light2")
         || tex_path.contains("mar_cocon_light02")
         || tex_path.contains("mar_lightwoogla")
@@ -1040,8 +1048,6 @@ pub fn is_godray_beam_texture(tex_path: &str) -> bool {
         || tex_path.contains("lum_raylight")
         || tex_path.contains("kna_light")
         || tex_path.ends_with("/lan_light.gf")
-        || tex_path.ends_with("/lan_light00.gf")
-        || tex_path.ends_with("/lan_light01.gf")
         || tex_path.contains("tow_beam")
         || tex_path.contains("tow_light2")
         || tex_path.contains("tow_lighting")

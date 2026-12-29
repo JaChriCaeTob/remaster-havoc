@@ -39,8 +39,8 @@ pub fn run(
     let info = adapter.get_info();
     let ts_features = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let has_ts = adapter.features().contains(ts_features);
-    let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
-    let required_features = (if has_ts { ts_features } else { wgpu::Features::empty() }) | optional_hdr;
+    let optional = crate::gpu::select_optional_features(&adapter);
+    let required_features = (if has_ts { ts_features } else { wgpu::Features::empty() }) | optional;
     let (device, queue) = render::dlss::request_device_with_ngx(
         &adapter,
         &wgpu::DeviceDescriptor {
@@ -72,7 +72,7 @@ pub fn run(
     let (scene_data, _hud, start_cam, _sound) = viewer::load(&data.dir, level_name, &archives, &assets, Language::English)?;
     let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
 
-    let mut renderer = Renderer::new(&device, surface_format);
+    let mut renderer = Renderer::new_with_cache(&device, surface_format, Some(&adapter.get_info()));
     renderer.set_dlss_mode(dlss_mode);
     if has_ts {
         renderer.profiler = Some(GpuProfiler::new(&device, &queue));

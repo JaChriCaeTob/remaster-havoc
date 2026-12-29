@@ -130,6 +130,7 @@ impl App {
         let data = open_data(&settings);
         let saves = save::SaveBank::load();
         let assets = assets::AssetHub::new(settings.rework());
+        render::spawn_asset_prewarm();
         let mut menu = ui::Menu::new(&settings);
         let mut dev = DevOptions::default();
         let mut dev_update_banner: Option<String> = None;
@@ -1106,7 +1107,7 @@ impl ApplicationHandler for App {
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, gpu.config.format, egui_wgpu::RendererOptions::default());
-        let mut renderer = render::Renderer::new(&gpu.device, gpu.config.format);
+        let mut renderer = render::Renderer::new_with_cache(&gpu.device, gpu.config.format, Some(&gpu.adapter_info));
         renderer.set_dlss_mode(self.settings.display.dlss);
         renderer.set_quality(self.settings.display.quality);
         renderer.set_render_scale(self.settings.display.render_scale);

@@ -47,6 +47,43 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.10.0",
+        title: "AAA World Prop Overhaul, Organic Mushroom Vortex Screws, GPU Pipeline Cache & AppImageHub Polish",
+        date: "2026-12-29",
+        summary: "Adds 14 high-fidelity Cycles-baked PBR world props & boss ordnance (organic mushroom Giant Vortex Screws with 72 curved underside Lamellen in both Limestone and Clearleaf Forest biomes, Céloche's Torpedo, LockJaw Grapple-Ring Drone, Golden Teensie Crown Key, Funkyboard, Gothic Candelabra, Alpine Storm Lantern, Factory Steam Grate & Floor Switch, Chained Oil Lamps, and Razoff's Dungeon Ball/Harpoon/Mine), persistent on-disk GPU shader pipeline caching + background asset prewarming to cut area-load hitches, AppImageHub-compliant Linux AppImage packaging, macOS 15 CI fix, and Teensie cage / Knaar_10 / Classic HUD / Plum fixes.",
+        highlights: &[
+            "14 remastered PBR world props & boss ordnance (M toggle): Organic Mushroom Vortex Screws with 72 curved Lamellen gills (Limestone & Clearleaf Forest), Céloche's Torpedo, Grapple-Ring Drone, Golden Crown Key, Funkyboard, Gothic Candelabra, Storm Lantern, Steam Grate, Floor Switch, Chained Oil Lamps, and Razoff's Dungeon gear.",
+            "Faster area loading: persistent on-disk GPU shader PipelineCache and background startup prewarming for embedded 3D meshes and PBR atlases.",
+            "Gameplay & UI fixes: Shock Rocket-opened Teensie cages now count toward stats, Knaar_10 Green Gem secret & menu_20 secret door fixed, Classic 2003 HUD aligned, Infinite Helicopter under fixed cameras & Plum auto-target/orientation fixed.",
+            "Linux AppImageHub compliance (bundled XKB/X11 fallback libs + AppStream metainfo) and macos-15 CI fix.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Organic Mushroom Giant Vortex Screws (vortex_screw.rs across 7 campaign levels): plump uneven domed mushroom cap, 72 wavy curved underside Lamellen gills (zero straight bars), and undulating helical auger stem with dedicated 1024×1024 Limestone and Clearleaf Forest biome PBR atlases.",
+                    "13 additional high-fidelity Cycles-baked world props & boss ordnance: Céloche's Homing Torpedo, 4-bone LockJaw Grapple-Ring Drone, Golden Teensie Crown Key, Jet Funkyboard & Summit Snowboard, Mansion Gothic Floor Candelabra, Summit Alpine Storm Lantern, Factory Steam Grate, Factory Floor Switch, chained hanging Oil Lamps (moving & static), Razoff's Wrecking Ball, Harpoon & Spiked Mine, Hoodlum Cannonball, and Flagpole Mast.",
+                    "Persistent on-disk wgpu PipelineCache (pipeline_cache.rs) and background startup asset prewarming to cut shader compilation and level-entry stutters.",
+                    "AppImageHub-compliant Linux AppImage packaging (Remaster_Havoc-<version>-<arch>.AppImage with host-aware XKB/X11 fallback libs and validated AppStream metainfo) plus permanent AAA modeling guidelines (docs/MODELING_STANDARD.md, AGENTS.md).",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Engine-wide rendering & hot-path optimization pass keeping frame times lean across all new lighting, reflection, and remastered model features.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed Teensie cages opened via Shock Rocket not counting toward stage/campaign stats, fixed Knaar_10 pressure plate false secret (now highlights the hidden Green Gem room), and fixed menu_20 secret door activation.",
+                    "Fixed Classic 2003 HUD alignment, removed stray god-ray cards on static hanging lamps, fixed Infinite Helicopter during fixed-camera segments, restored Plum lock-on targeting, and ensured tree Plums always hang stem-up.",
+                    "Migrated GitHub Actions CI from retired macos-14 to macos-15 so macOS builds pass reliably.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.9.1",
         title: "Classic 2003 Rayman 3 HUD (F2), macOS Release Fix & Release Checksums",
         date: "2026-12-28",
