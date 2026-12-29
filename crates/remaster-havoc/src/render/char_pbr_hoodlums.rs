@@ -447,22 +447,33 @@ fn classify_hoodmonger(u: f32, v: f32, rgb: [f32; 3], elite: bool) -> MatSample 
 }
 
 fn classify_hoodmonger_l15(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Upper-right riveted metal & brass gauge assembly (`u >= 0.48, v < 0.50`)
-    if u >= 0.48 && v < 0.50 {
-        return if is_gold_brass_pixel(rgb) {
-            MatSample::new(MatKind::MetalBrassGold, 1.20)
-        } else {
-            MatSample::new(MatKind::MetalIron, 1.25)
-        };
+    // Circular glass pressure-gauge dial (`(0.502, 0.305)`) + riveted canister & brass fittings (`u 0.45..0.85, v < 0.56`)
+    if (u - 0.502).hypot(v - 0.305) < 0.036 {
+        return MatSample::eye();
     }
-    // Glowing eye peering out of lower-left orange hood
-    if (0.24..0.40).contains(&u) && (0.62..0.76).contains(&v) && (is_hoodlum_glow_eye(rgb) || is_white_eye_pixel(rgb)) {
-        return MatSample::glow(0.84);
+    if (0.45..0.85).contains(&u) && (0.04..0.56).contains(&v) && luma(rgb) > 0.06 {
+        if is_gold_brass_pixel(rgb) {
+            return MatSample::with_intensity(MatKind::MetalBrassGold, 0.72, 1.05);
+        }
+        if is_cool_metal_pixel(rgb) || (u < 0.56 && v < 0.38) || (u >= 0.55 && v >= 0.24) {
+            return MatSample::with_intensity(MatKind::MetalIron, 0.76, 1.08);
+        }
     }
+    // Hand-hewn wooden rifle grip rungs (`u 0.42..0.53, v 0.50..0.76`)
+    if (0.42..0.53).contains(&u) && (0.50..0.76).contains(&v) {
+        return MatSample::new(MatKind::WoodHewn, 1.24);
+    }
+    // Glowing eye peering out of lower-left orange hood (`u 0.26..0.36, v 0.66..0.78`)
+    if (0.26..0.36).contains(&u) && (0.66..0.78).contains(&v) && (is_hoodlum_glow_eye(rgb) || is_white_eye_pixel(rgb)) {
+        return MatSample::glow(0.88);
+    }
+    // Stitched leather trim patches vs rich orange patterned cloak & hand-loomed burlap
     if is_stitch_accent(rgb) {
-        MatSample::new(MatKind::Stitching, 1.42)
+        MatSample::new(MatKind::Stitching, 1.44)
+    } else if (u < 0.46 && v < 0.48) || (u >= 0.52 && v < 0.46) {
+        MatSample::new(MatKind::VelvetCloth, 1.16)
     } else {
-        MatSample::new(MatKind::BurlapCloth, 1.15)
+        MatSample::new(MatKind::BurlapCloth, 1.18)
     }
 }
 
@@ -594,22 +605,34 @@ fn classify_grim_keeper(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
 }
 
 fn classify_heckler_body(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Center glossy eye (`u 0.34..0.46, v 0.52..0.66`)
-    if (0.34..0.46).contains(&u) && (0.52..0.66).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.20) {
+    // Both glossy eyes (`(0.13..0.16, 0.12..0.16)` upper collar eye + `(0.37..0.45, 0.50..0.58)` main eyeball)
+    if ((0.12..0.17).contains(&u) && (0.11..0.17).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.22))
+        || ((0.37..0.45).contains(&u) && (0.50..0.58).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.22))
+    {
         return MatSample::eye();
     }
-    // Heavy twisted hemp waist belt (`v 0.24..0.42`)
-    if (0.24..0.42).contains(&v) && is_stitch_accent(rgb) {
-        return MatSample::new(MatKind::Stitching, 1.45);
+    // Heavy twisted hemp waist rope belt (`v 0.28..0.40`)
+    if (0.28..0.40).contains(&v) && (is_stitch_accent(rgb) || (rgb[0] > 0.36 && rgb[1] > 0.24 && rgb[2] < 0.24)) {
+        return MatSample::new(MatKind::Stitching, 1.48);
     }
-    // Bronze armor rim (`u 0.40..0.52, v 0.58..0.88`)
-    if (0.40..0.52).contains(&u) && (0.58..0.88).contains(&v) {
-        return MatSample::new(MatKind::MetalBrassGold, 0.65);
+    // Forged iron grommet eyelets along belt seam (`v 0.38..0.46`)
+    if (0.38..0.46).contains(&v) && is_cool_metal_pixel(rgb) && luma(rgb) > 0.38 {
+        return MatSample::new(MatKind::MetalIron, 1.22);
+    }
+    // Weathered leather gloves & boots (`u < 0.40, v >= 0.64`)
+    if u < 0.40 && v >= 0.64 && rgb[0] > rgb[2] * 1.45 {
+        return MatSample::new(MatKind::Leather, 1.12);
+    }
+    // Burnished bronze armor rim (`u 0.40..0.52, v 0.56..0.96`)
+    if (0.40..0.52).contains(&u) && (0.56..0.96).contains(&v) && rgb[0] > rgb[2] * 1.35 {
+        return MatSample::with_intensity(MatKind::MetalBrassGold, 0.62, 0.96);
     }
     if is_stitch_accent(rgb) {
-        MatSample::new(MatKind::Stitching, 1.40)
+        MatSample::new(MatKind::Stitching, 1.42)
+    } else if v < 0.20 || ((0.40..0.50).contains(&v) && rgb[0] > rgb[2] * 1.65) {
+        MatSample::new(MatKind::VelvetCloth, 1.14)
     } else {
-        MatSample::new(MatKind::BurlapCloth, 1.15)
+        MatSample::new(MatKind::BurlapCloth, 1.18)
     }
 }
 

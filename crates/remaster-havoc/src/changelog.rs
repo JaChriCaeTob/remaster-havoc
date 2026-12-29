@@ -47,6 +47,41 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.11.0",
+        title: "25 Remastered Gear, Gunships, Machines & VFX + Async Startup",
+        date: "2026-12-29",
+        summary: "Adds 25 Cycles-baked 3D models & next-gen VFX shaders (Leptys Sniper Rifle, Hoodstyler 7-bone Jetpack/Rotor, Heckler 4-bone Siege Armor, Pirate Gunships, Horrible Machine, Master Kaag's Gantry, Fairies, Francesco, Piranhas, Doppler Blunderbuss Shot, Refractive Ice Block, Volumetric Knaaren Spirit, Glittering Snowball, and Seamless Riveted Cannonball), moves 3D startup off the UI thread (~0.48s interactive Main Menu), and fixes invisible Fairy Council cutscene airships (#2) & Vortex Fist UVs.",
+        highlights: &[
+            "25 remastered PBR models & VFX shaders (M toggle): Leptys Sniper Rifle, Hoodstyler Jetpack/Rotor, Heckler Siege Armor, Pirate Gunships, Horrible Machine, Master Kaag's Gantry, Fairies, Francesco, 3D-fanged Piranhas, Seamless Riveted Cannonball, Doppler Blunderbuss Shot, Refractive Ice Block, Volumetric Shadow Spirit, and Glittering Snowball.",
+            "Non-blocking async 3D startup + cached DLSS discovery: interactive Main Menu in ~0.48s with zero UI freeze.",
+            "Fixed invisible Fairy Council (intro_15) overhead cutscene airships (#2) and Vortex Tornado Fist UV mapping.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Rigged Enemy Gear (enemy_gear_pack2.rs): Hybrid Leptys L15 Sniper Blunderbuss Rifle, 7-bone Hoodstyler (Hoodstormer) steam jetpack, cannon, crane & 3D rotor, and 4-bone Heckler (Hoodlock) tailored front-to-dorsal siege carapace, bevor, colander helm, shoulder cannon & pull-trigger crane.",
+                    "Rigged Gunships & Boss Machines (gunships.rs, boss_machines.rs): Razorfly / Pirate Gunship, Turreted Armaguiddon Shuttle, Horrible Machine (3D gears, pipes & readable gauge), and Master Kaag's 7-bone Gantry (anchor loops, sheaves & 3D suspension cables).",
+                    "Critters, Fairies, Plants & Riveted Cannonball (critter_props.rs, boss_ordnance.rs, char_pbr*.rs): Golden Fairy Lum, Luminous Blue Luisane Butterfly, Swamp Bramble, 3D cloth-rippling Ship Flag, Francesco (3D plumage & clean beak), 3D-fanged Swamp & Mini Piranhas, upgraded fur/scale/eye PBR across critters, and a seamless 8-octant Cycles-baked Hoodlum Cannonball with 1:1 circular strap rivets.",
+                    "Modern VFX, Ice, Snow & Ghost Shaders (vfx_props.rs, crystal.wgsl, level.wgsl): Animated Doppler Shock-Wave Blunderbuss Shot, clear refractive Globox Ice Block with enclosed air bubbles, Knaaren Shadow Spirit with 16-step 3D raymarched volumetric trail, and Giant Rolling Snowball with SSS & micro-crystalline glitter.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Async background Renderer initialization (main.rs) with non-blocking polling, deferred asset prewarming, and OnceLock + on-disk dlss_dir.txt caching (dlss.rs) — cutting startup-to-interactive Main Menu to ~0.48s with 0ms UI freeze.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed invisible Fairy Council (intro_15) overhead cutscene airships (#2) by evaluating post-pose animated bounds and unclamped model radii/reach on cutscene tracks.",
+                    "Fixed Vortex Tornado Fist (YAM_Poing slot 2) UV projection in hero_rayman.rs & level.wgsl.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.10.1",
         title: "Instant Startup (Lazy 3D Renderer) & macOS Runner Update",
         date: "2026-12-29",

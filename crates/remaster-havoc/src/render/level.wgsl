@@ -304,6 +304,29 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
     var trampoline_wave_energy = 0.0;
     if (material.wind.x > 0.0 && camera.wind_steady.w > 0.0) {
         position += wind_offset(position, v.wind);
+    } else if (camera.time.y > 0.5 && material.water2.x > 8.5 && material.water2.x < 9.5 && material.water.w < -0.5 && material.water.w > -1.5) {
+        // Smooth 60+ fps animated cloth wave flutter for Hoodlum Ship Flags (`Bay #38 MAT_mFlag`):
+        // mast edge (`u = 0`) stays rigidly pinned while travelling sea-breeze waves ripple
+        // organically to the free tattered fly edge (`u = 1`) with analytical normal tilt!
+        let t = camera.time.x;
+        let u = clamp(v.uv0.x, 0.0, 1.0);
+        let vc = clamp(v.uv0.y, 0.0, 1.0);
+        let pin = pow(smoothstep(0.02, 0.96, u), 1.25);
+        let wphase = position.z * 0.85 + position.x * 0.25 + position.y * 0.25;
+        let w1 = sin(u * 7.6 - t * 6.4 + wphase);
+        let w2 = sin(u * 13.8 + vc * 4.2 - t * 10.6 + wphase * 1.3);
+        let w3 = cos(vc * 5.6 - t * 4.1 + u * 3.2);
+        let amp = (w1 * 0.20 + w2 * 0.072 + w3 * 0.028) * pin;
+        let dw_du = (cos(u * 7.6 - t * 6.4 + wphase) * 7.6 * 0.20
+                   + cos(u * 13.8 + vc * 4.2 - t * 10.6 + wphase * 1.3) * 13.8 * 0.072) * pin;
+        let n_len = length(normal);
+        let n_dir = select(vec3<f32>(0.0, -1.0, 0.0), normal / n_len, n_len > 1e-4);
+        let up_ax = vec3<f32>(0.0, 0.0, 1.0);
+        let tang_raw = cross(up_ax, n_dir);
+        let tang_len = length(tang_raw);
+        let tang = select(vec3<f32>(1.0, 0.0, 0.0), tang_raw / tang_len, tang_len > 1e-4);
+        position += n_dir * amp + up_ax * (w2 * 0.026 * pin);
+        normal = normalize(n_dir + tang * clamp(dw_du * 0.26, -0.75, 0.75));
     } else if (material.params.z != 1u && material.params.z != 3u && material.water2.x > 3.5 && material.water2.x < 4.5 && material.water2.y > 0.5) {
         // Horizontal bouncy spider-web trampoline (`wood/wood_spyderfil2.gf`):
         // outer borders stay anchored to wooden branches (`pin_w = v.wind.w = 0`), while
@@ -2305,9 +2328,14 @@ fn shade_pbr_character(
     let emissive_boost = max(material.water2.y, 0.0);
     let normal_strength = clamp(material.water2.z, 0.0, 2.0);
     let installed_albedo_mode = emissive_boost <= 0.001;
+    let is_ship_flag_pbr = material.water.w < -0.5 && material.water.w > -1.5;
+    let is_snowball_pbr = material.water.w <= -1.5;
+    let is_poing_vortex = installed_albedo_mode && material.water.x < -0.5 && material.water.w >= -0.1 && in.extra.y < 0.88;
     // Per-vertex detail mask packed in `in.extra.y` on installed-albedo heroes (`1.0` default;
     // smoothly `0.0` on Globox's hands so shared belly UVs never add lizard scales to his hands).
-    let vert_detail = select(1.0, clamp(in.extra.y, 0.0, 1.0), installed_albedo_mode);
+    // On `YAM_Poing slot 2` (`is_poing_vortex`), `in.extra.y` carries the per-part UV repair tag,
+    // so keep full `1.0` PBR detail & normal strength.
+    let vert_detail = select(1.0, select(clamp(in.extra.y, 0.0, 1.0), 1.0, is_poing_vortex), installed_albedo_mode);
 
     var albedo = t0.rgb;
     // In installed-albedo mode, `t1.a < 0.045` is a reserved emissive tag (no physical
@@ -2320,13 +2348,13 @@ fn shade_pbr_character(
         installed_albedo_mode,
     );
     let emissive_mask = select(t0.a, installed_glow, installed_albedo_mode);
-    let metallic = select(clamp(t1.b, 0.0, 1.0), 0.0, installed_albedo_mode && t1.a < 0.045);
+    let metallic = select(clamp(t1.b, 0.0, 1.0), 0.0, (installed_albedo_mode && t1.a < 0.045) || is_snowball_pbr);
     var roughness = clamp(select(t1.a, max(t1.a, 0.16), installed_albedo_mode && t1.a < 0.045), 0.08, 0.96);
     if (installed_albedo_mode) {
         roughness = mix(0.74, roughness, vert_detail);
     }
     // Support dynamic water wetness (`in.extra.x`) on installed-albedo heroes (e.g. Rayman stepping out of water).
-    if (installed_albedo_mode && (material.params.w & 1u) != 0u) {
+    if (installed_albedo_mode && (material.params.w & 1u) != 0u && !is_snowball_pbr) {
         let wetness = clamp(in.extra.x, 0.0, 1.0);
         albedo *= 1.0 - wetness * 0.16;
         roughness = mix(roughness, 0.14, wetness * 0.62);
@@ -2351,6 +2379,53 @@ fn shade_pbr_character(
     let nm_xy = (t1.rg * 2.0 - vec2<f32>(1.0)) * (normal_strength * uv_valid * vert_detail);
     let nm_z = sqrt(max(1.0 - dot(nm_xy, nm_xy), 0.08));
     var n = normalize(t_uv * nm_xy.x + b_uv * nm_xy.y + n_geo * nm_z);
+
+    // Dedicated Triplanar Sparkly Fluffy Snowball Surface (`Bay #108 SET_mGenSnowBall`):
+    // 100% 3D world/object-aligned triplanar snow micro-relief (ZERO UV poles or stretching!),
+    // crisp alpine white powder albedo with soft cool glacier-blue pocket shading.
+    var snow_cavity = 1.0;
+    if (is_snowball_pbr) {
+        let tw_raw = pow(abs(n_geo), vec3<f32>(4.0));
+        let tw = tw_raw / max(tw_raw.x + tw_raw.y + tw_raw.z, 1e-4);
+        let p_c = in.world * 1.15;
+        let p_f = in.world * 4.85;
+        // Triplanar 2-octave packed-snow clumps + fine powder grain
+        let c_xy = noise2(p_c.xy);
+        let c_yz = noise2(p_c.yz);
+        let c_xz = noise2(p_c.xz);
+        let clump = c_xy * tw.z + c_yz * tw.x + c_xz * tw.y;
+
+        let f_xy = noise2(p_f.xy + vec2<f32>(11.3, 4.7));
+        let f_yz = noise2(p_f.yz + vec2<f32>(5.1, 17.9));
+        let f_xz = noise2(p_f.xz + vec2<f32>(19.2, 8.3));
+        let grain = f_xy * tw.z + f_yz * tw.x + f_xz * tw.y;
+
+        // Analytical finite-difference triplanar snow bump gradient (2-octave clump + powder crust, seamless 360°)
+        let eps_s = 0.08;
+        let gx_n = (noise2((in.world.xy + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((in.world.xy - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.z
+                 + (noise2((in.world.xz + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((in.world.xz - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.y
+                 + 0.42 * ((noise2((in.world.xy + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((in.world.xy - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.z
+                         + (noise2((in.world.xz + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((in.world.xz - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.y);
+        let gy_n = (noise2((in.world.xy + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((in.world.xy - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.z
+                 + (noise2((in.world.yz + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((in.world.yz - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.x
+                 + 0.42 * ((noise2((in.world.xy + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((in.world.xy - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.z
+                         + (noise2((in.world.yz + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((in.world.yz - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.x);
+        let gz_n = (noise2((in.world.yz + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((in.world.yz - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.x
+                 + (noise2((in.world.xz + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((in.world.xz - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.y
+                 + 0.42 * ((noise2((in.world.yz + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((in.world.yz - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.x
+                         + (noise2((in.world.xz + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((in.world.xz - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.y);
+        let tri_grad = vec3<f32>(gx_n, gy_n, gz_n);
+        let surf_grad = tri_grad - n_geo * dot(tri_grad, n_geo);
+        n = normalize(n_geo - surf_grad * 1.18);
+
+        // Fresh alpine snow powder palette (rich tactile snow-clump relief & cool glacier-blue pockets
+        // staying well below ACES clip so Frostbite micro-crystal pinpoints sparkle sharply on top!)
+        let snow_bright = vec3<f32>(0.80, 0.86, 0.93);
+        let snow_dimple = vec3<f32>(0.54, 0.67, 0.84);
+        albedo = mix(snow_dimple, snow_bright, clamp(clump * 0.64 + grain * 0.36, 0.0, 1.0));
+        roughness = clamp(0.80 + (1.0 - grain) * 0.12, 0.72, 0.94);
+        snow_cavity = 0.78 + 0.22 * clump;
+    }
     if (dot(n, view) < 0.04) {
         n = normalize(mix(n_geo, n, 0.45));
     }
@@ -2434,7 +2509,11 @@ fn shade_pbr_character(
     // Combines sun wrap + back-lit transmission + dynamic point-light wrap so standing near
     // torches, glowing Lums, or blasts warmly illuminates Rayman, Globox, Murfy, Teensies, Fairies & Knaaren!
     var sss_contrib = vec3<f32>(0.0);
-    let sss_strength = clamp(material.water.w, 0.0, 1.5);
+    let sss_strength = select(
+        select(clamp(material.water.w, 0.0, 1.5), 0.42, is_ship_flag_pbr),
+        0.82,
+        is_snowball_pbr,
+    );
     if (sss_strength > 0.001) {
         let sss_custom = material.water.xyz;
         let auto_tint_raw = pow(max(albedo, vec3<f32>(0.015)), vec3<f32>(0.56)) * vec3<f32>(1.24, 1.10, 0.96);
@@ -2451,13 +2530,79 @@ fn shade_pbr_character(
         let edge_scatter = pow(om, 2.25) * (0.28 + 0.72 * ndl_wrap);
         let dyn_wrap = dot(dl.diffuse + tdl.diffuse, vec3<f32>(0.333)) * (0.34 + 0.46 * om);
         let eye_gate = smoothstep(0.10, 0.22, roughness);
-        let cloth_gate = select(1.0, 1.0 - 0.78 * smoothstep(0.86, 0.93, roughness), installed_albedo_mode);
+        let cloth_gate = select(1.0, 1.0 - 0.78 * smoothstep(0.86, 0.93, roughness), installed_albedo_mode && !is_snowball_pbr && !is_ship_flag_pbr);
         let sss_amount = (terminator_band * 0.82 + back_key * 0.95 + back_fill + edge_scatter * 0.48 + dyn_wrap)
             * sss_strength
             * (1.0 - metallic)
             * eye_gate
             * cloth_gate;
         sss_contrib = sss_tint * sector_lit * sss_amount;
+    }
+
+    // 360° Fluffy Powder Rim-Fuzz & Frostbite Micro-Crystalline Snow Glitter (`Bay #108`):
+    var snow_fx = vec3<f32>(0.0);
+    if (is_snowball_pbr) {
+        // Fluffy fresh-powder grazing rim fuzz (Oren-Nayar velvet scatter brightening silhouettes!)
+        let ndl_s = clamp((dot(n, key_dir) + 0.45) / 1.45, 0.0, 1.0);
+        let powder_fuzz = pow(om, 2.35) * (0.30 + 0.70 * ndl_s * world_sh);
+        let fluff_col = mix(vec3<f32>(0.72, 0.88, 1.04), vec3<f32>(0.94, 0.98, 1.05), ndl_s);
+        snow_fx += fluff_col * sector_lit * (powder_fuzz * 0.24 * snow_cavity);
+
+        // Authentic DICE Frostbite (BF1 / Star Wars Battlefront Hoth) pixel-crisp stochastic
+        // micro-crystal snow glitter: footprint-adaptive 3D micro-facet voxels stay razor-sharp
+        // (~1-2 pixels) from macro close-up to 45m with ZERO circular polka-dots!
+        let world_fp = max(length(dx), length(dy));
+        let dist_sp = 1.0 - smoothstep(32.0, 78.0, dist_eye);
+        if (dist_sp > 0.01) {
+            let h_s1 = normalize(key_dir + view);
+            let h_s2 = normalize(fill_dir + view);
+            // Lock micro-crystal voxel scale to ~1.5 screen pixels across distance via smooth octave MIP crossfade.
+            let log_oct = clamp(-log2(max(world_fp, 0.0012) * 26.0), 0.0, 5.5);
+            let oct0 = floor(log_oct);
+            let oct_t = fract(log_oct);
+            let sun_gate = 0.20 + 0.80 * ndl_s * world_sh;
+
+            var sparkle_rgb = vec3<f32>(0.0);
+            var shimmer_acc = 0.0;
+            for (var oi = 0; oi < 2; oi = oi + 1) {
+                let oct_w = select(1.0 - oct_t, oct_t, oi == 1);
+                let freq_base = exp2(oct0 + f32(oi)) * 16.0;
+                for (var ly = 0; ly < 2; ly = ly + 1) {
+                    let freq = freq_base * select(1.0, 1.63, ly == 1);
+                    let seed_off = select(vec3<f32>(0.0), vec3<f32>(31.7, 17.3, 43.1), ly == 1);
+                    let cell = floor(in.world * freq + seed_off);
+                    let rnd = hash33(cell);
+                    let rnd2 = hash33(cell + vec3<f32>(53.1, 19.7, 89.3));
+
+                    // Random 3D ice micro-crystal facet orientation (no circular disc mask!)
+                    let jitter = normalize(rnd * 2.0 - vec3<f32>(1.0) + vec3<f32>(1e-4));
+                    let mn = normalize(n + jitter * 0.96);
+                    let d_sun = max(dot(mn, h_s1), 0.0);
+                    let d_fill = max(dot(mn, h_s2), 0.0);
+
+                    // Razor-sharp pinpoint micro-facet reflection spike (only exact specular-aligned crystals flash!)
+                    let spike = pow(d_sun, 250.0) * 4.4 + pow(d_fill, 195.0) * 2.1;
+                    let rarity = smoothstep(0.30, 0.92, rnd2.z);
+                    // Subtle Frostbite diamond chromatic dispersion (cool glacier blue / pure ice white / faint sun gold)
+                    let c_cool = vec3<f32>(0.72, 0.95, 1.32);
+                    let c_white = vec3<f32>(1.08, 1.09, 1.12);
+                    let c_warm = vec3<f32>(1.24, 1.08, 0.86);
+                    let prism_tint = select(
+                        mix(c_white, c_warm, smoothstep(0.55, 0.98, rnd2.x)),
+                        mix(c_cool, c_white, smoothstep(0.02, 0.55, rnd2.x)),
+                        rnd2.x < 0.55,
+                    );
+                    let ly_w = select(1.0, 0.75, ly == 1);
+                    sparkle_rgb += prism_tint * (spike * rarity * oct_w * ly_w);
+
+                    // Delicate fine-grain crystalline frost shimmer catching sunlight across snow clumps
+                    let micro_sheen = (pow(d_sun, 52.0) * 0.70 + pow(d_fill, 42.0) * 0.35) * smoothstep(0.28, 0.90, rnd2.y);
+                    shimmer_acc += micro_sheen * oct_w * ly_w;
+                }
+            }
+            let frost_shimmer = vec3<f32>(0.84, 0.94, 1.08) * (shimmer_acc * 0.11 * sun_gate * snow_cavity);
+            snow_fx += (sparkle_rgb * (2.35 * sun_gate) + frost_shimmer) * dist_sp;
+        }
     }
 
     // Physical Fabric / Burlap / Velvet Microfiber Sheen (Estevez-Kulla Charlie NDF + grazing fuzz)
@@ -2527,13 +2672,17 @@ fn shade_pbr_character(
         direct_spec += env_sharp * (coat_fresnel * 0.38 * armor_coat_w * spec_cavity) * env_lit_scale;
     }
 
-    // Subtle pearlescent thin-film iridescence on organic chitin shells, fish scales & ice crystals
-    // (`installed_albedo_mode`, `metallic` tagged in `0.05..0.15`, `eff_rough < 0.50`).
+    // Subtle pearlescent thin-film iridescence + wet calcified clearcoat glint on organic
+    // chitin shells, crab carapaces, fish scales & ice crystals (`metallic` in `0.05..0.15`).
     if (installed_albedo_mode && metallic > 0.045 && metallic < 0.16 && eff_rough < 0.50) {
-        let chitin_w = smoothstep(0.045, 0.075, metallic) * (1.0 - smoothstep(0.11, 0.16, metallic)) * (1.0 - smoothstep(0.36, 0.50, eff_rough));
+        let chitin_w = smoothstep(0.045, 0.075, metallic) * (1.0 - smoothstep(0.115, 0.16, metallic)) * (1.0 - smoothstep(0.36, 0.50, eff_rough));
         let opd = 410.0 + 235.0 * ndv + 75.0 * sin(in.uv0.x * 16.0 + in.uv0.y * 12.0);
         let irid = bubble_irid_refl(opd);
-        direct_spec += irid * sector_lit * (pow(om, 1.85) * 0.34 * chitin_w * spec_cavity);
+        let wet_shell_w = chitin_w * (1.0 - smoothstep(0.24, 0.38, eff_rough));
+        let wet_coat = (pow(max(dot(n, h_key), 0.0), 190.0) * 0.68 * world_sh
+            + pow(max(dot(n, h_fill), 0.0), 120.0) * 0.32) * wet_shell_w;
+        direct_spec += (irid * sector_lit * (pow(om, 1.85) * 0.38 * chitin_w)
+            + vec3<f32>(1.0, 0.96, 0.92) * wet_coat) * spec_cavity;
     }
 
     // Subtle grazing rim scaled cleanly by room luminance & gloss so matte skin stays organic in dim rooms!
@@ -2552,7 +2701,7 @@ fn shade_pbr_character(
     let eff_emissive_boost = select(emissive_boost, 2.25, installed_albedo_mode);
     let emissive = albedo * (emissive_mask * emissive_mask * eff_emissive_boost);
 
-    var rgb = diffuse + metal_core + sss_contrib + cloth_sheen + ibl_spec + direct_spec + rim + albedo * caustics * 0.65 + emissive;
+    var rgb = diffuse + metal_core + sss_contrib + snow_fx + cloth_sheen + ibl_spec + direct_spec + rim + albedo * caustics * 0.65 + emissive;
     let fog = fog_amount(in.world, dist_eye);
     let fog_rgb = fog_tint(dist_eye);
     rgb = mix(rgb, fog_rgb, fog * (1.0 - clamp(emissive_mask * 0.75, 0.0, 0.75)));
@@ -2630,11 +2779,14 @@ fn shade_pbr_insect_wing(
         vein_relief = clamp(max(length(raw_nm) * 2.10, dark_rib), 0.0, 1.0);
     } else {
         // Original 2003 single-layer wing cards (`ludi_wing.gf`, `lumgen_wing_adnzw.gf`):
-        // black exterior around the oval wing silhouette keys cleanly to zero alpha.
+        // black exterior around the oval wing silhouette keys cleanly to zero alpha,
+        // enriched with delicate procedural fairy-gossamer vein shimmer & iridescence!
         let peak = max(t0.r, max(t0.g, t0.b));
         wing_mask = t0.a * smoothstep(0.03, 0.15, peak);
-        albedo = clamp(t0.rgb * 1.48, vec3<f32>(0.0), vec3<f32>(1.0));
-        vein_relief = smoothstep(0.18, 0.50, peak);
+        albedo = clamp(t0.rgb * 1.62, vec3<f32>(0.0), vec3<f32>(1.0));
+        let gossamer = 0.5 + 0.5 * sin(in.uv0.x * 38.0 + sin(in.uv0.y * 22.0) * 1.4);
+        vein_relief = clamp(smoothstep(0.16, 0.48, peak) + pow(gossamer, 5.0) * 0.24, 0.0, 1.0);
+        roughness = 0.15;
     }
 
     let ndv = clamp(abs(dot(n, view)), 0.0, 1.0);
@@ -2685,7 +2837,8 @@ fn shade_pbr_insect_wing(
     let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.26, 0.32, 0.44));
     let refl_dir = reflect(-view, n);
     let env_refl = pbr_studio_env(refl_dir, sky_base);
-    let irid_tint = mix(vec3<f32>(1.0), irid * 1.28, clamp(irid_strength * 0.72, 0.0, 0.88));
+    let irid_eff = select(irid_strength, min(irid_strength * 1.42, 1.45), !has_pbr);
+    let irid_tint = mix(vec3<f32>(1.0), irid * 1.28, clamp(irid_eff * 0.72, 0.0, 0.90));
     let ibl_sheen = env_refl * irid_tint * (schlick * (0.34 + 0.44 * gloss));
 
     let h_key = normalize(key_dir + view);
@@ -2693,9 +2846,9 @@ fn shade_pbr_insect_wing(
     let spec_exp = mix(28.0, 165.0, gloss * gloss);
     let spec_key = pow(max(abs(dot(n, h_key)), 0.0), spec_exp) * (0.48 + 0.95 * gloss);
     let spec_fill = pow(max(abs(dot(n, h_fill)), 0.0), spec_exp * 0.65) * (0.26 + 0.52 * gloss);
-    let direct_spec = mix(vec3<f32>(1.0, 0.99, 0.97), irid, clamp(irid_strength * 0.45, 0.0, 0.55)) * (spec_key + spec_fill)
+    let direct_spec = mix(vec3<f32>(1.0, 0.99, 0.97), irid, clamp(irid_eff * 0.45, 0.0, 0.58)) * (spec_key + spec_fill)
         + dl.specular * (0.55 + 0.65 * gloss);
-    let rim_irid = mix(sky_base * 0.95, irid * 1.15, clamp(irid_strength * 0.68, 0.0, 0.85)) * (fresnel_rim * 0.28);
+    let rim_irid = mix(sky_base * 0.95, irid * 1.22, clamp(irid_eff * 0.68, 0.0, 0.88)) * (fresnel_rim * select(0.28, 0.44, !has_pbr));
 
     // Subtle soft sparkle on Tribelle's golden spots if `has_pbr` carries emissive in `t0.a`.
     let spot_glow = select(vec3<f32>(0.0), albedo * (t0.a * t0.a * 0.65), has_pbr);
@@ -2761,7 +2914,52 @@ fn shade_fragment(in: VertexOut) -> FragOut {
         vec2<f32>(0.002),
         vec2<f32>(0.998),
     );
-    let uv0_eff = select(in.uv0, sphere_uv, sphere0);
+    var uv0_eff = select(in.uv0, sphere_uv, sphere0);
+    // Exact UV repair for `YAM_Poing slot 2` (Bay #07 Thrown Vortex Tornado Fist):
+    // Ubisoft left `YAM_Poing slot 2` mapped to an obsolete prototype layout that hits the red
+    // gloves & top-right black void on the carapace and collapses all fingers onto a green pixel,
+    // whereas Rayman's worn Vortex gauntlets (`slot 36`, `in.extra.y == 1.0`) match the final
+    // `charact/rayhands_tornado.gf` layout. Remap strictly when `in.extra.y < 0.88`!
+    if (modern && material.water2.x > 8.5 && material.water2.y <= 0.001 && material.water.x < -0.5 && material.water.w >= -0.1) {
+        if (in.extra.y < 0.88) {
+            let u_in = in.uv0.x;
+            let v_in = in.uv0.y;
+            let is_finger_uv = in.extra.y < 0.35
+                && u_in > 0.452 && u_in < 0.478
+                && v_in > 0.456 && v_in < 0.476;
+            let is_chrome_bar = in.extra.y > 0.65;
+            let is_rear_cap = abs(u_in - 0.5355) < 0.015 && abs(v_in - 0.038) < 0.015;
+            let is_rear_check = !is_chrome_bar && v_in > 0.805;
+            if (is_finger_uv) {
+                // Supple pebbled crimson racing leather gloves (`[0.06..0.34, 0.06..0.32]`)
+                uv0_eff = vec2<f32>(
+                    clamp(0.20 + (u_in - 0.465) * 14.0, 0.06, 0.34),
+                    clamp(0.18 + (v_in - 0.465) * 14.0, 0.06, 0.32),
+                );
+            } else if (is_chrome_bar) {
+                // Underside brushed mirror-chrome trim bar & octagonal hub (`[0.272..0.442, 0.922..0.992]`)
+                let tu = clamp((u_in - 0.728) / 0.258, 0.0, 1.0);
+                let tv = clamp((v_in - 0.928) / 0.072, 0.0, 1.0);
+                uv0_eff = vec2<f32>(mix(0.272, 0.442, tu), mix(0.922, 0.992, tv));
+            } else if (is_rear_cap) {
+                // Glossy dark-chrome turbine exhaust cap at rear tip
+                uv0_eff = vec2<f32>(0.352, 0.878);
+            } else if (is_rear_check) {
+                // Gloss ceramic-enamel black-and-white checkered racing turbine collar (`[0.0..0.26, 0.835..0.992]`)
+                let tile_u = fract(max(u_in - 0.17, 0.0) * 2.4) * 0.258;
+                uv0_eff = vec2<f32>(clamp(tile_u, 0.004, 0.260), clamp(v_in, 0.835, 0.992));
+            } else {
+                // Metallic emerald carapace + glowing red/gold cyclone medallion centered cleanly on top-outer back!
+                // Smooth monotonic C-infinity tanh curve keeps the medallion round with ZERO seams & ZERO black void!
+                let x_th = clamp((u_in - 0.68) * 4.6, -6.0, 6.0);
+                let e2x = exp(2.0 * x_th);
+                let th = (e2x - 1.0) / (e2x + 1.0);
+                let ru = clamp(0.242 + 0.162 * th, 0.025, 0.405);
+                let rv = mix(0.456, 0.804, clamp(v_in / 0.818, 0.0, 1.0));
+                uv0_eff = vec2<f32>(ru, rv);
+            }
+        }
+    }
     let uv1_eff = select(select(in.uv1, sphere_uv, sphere1), uv0_eff, material.water2.x > 8.5);
 
     let duvx_raw = dpdx(uv0_eff);

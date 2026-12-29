@@ -19,16 +19,20 @@
 //!    with brass leading-edge trim & control linkages, cruciform tail fins, brass Kort
 //!    nozzle shroud & 4-blade bronze screw propeller).
 //! 3. **Hoodlum Warship Riveted Cannonball** (`NIK_mCanonBall obj[0]`, `Sea_10`,
-//!    `charact/celoche02.gf`, `bones = 0`) — `assets/hoodlum_cannonball.sculta` -> `.obj`
-//!    (~1,890 faces: hammered cast-iron bomb sphere with baked patchwork armor
-//!    plates & iron staples, chamfered equatorial/meridian straps, bolted brass
-//!    naval fuse turret, twin forged lifting lugs & burning hemp powder-fuse).
+//!    `charact/celoche02.gf`, `bones = 0`) — `assets/hoodlum_cannonball.obj` +
+//!    dedicated 2048→1024 Cycles OptiX baked PBR atlas
+//!    `assets/hoodlum_cannonball_{albedo,pbr}.png` (seamless 8-octant cast-iron
+//!    bomb sphere with baked patchwork repair plates & forged iron staples,
+//!    48-segment layered equatorial/meridian straps with 1:1 conformal arc-length
+//!    UVs and Cycles-baked circular domed rivets + crossing gusset plates, bolted
+//!    iron & aged naval-brass fuse turret, twin forged lifting lugs & braided
+//!    hemp powder-fuse with glowing ember tip).
 //!
 //! **100% Optional & Toggleable:** toggles cleanly back to Ubisoft's original 2003
 //! meshes whenever **Updated Models (`M`)** or **Classic 2003 (`F1`)** is off.
 
 use std::collections::HashMap;
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::PI;
 use std::sync::OnceLock;
 
 use glam::{Mat4, Vec3};
@@ -45,6 +49,8 @@ const CELOCHE_TORPEDO_OBJ: &str = include_str!("../../assets/celoche_torpedo.obj
 const CELOCHE_TORPEDO_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/celoche_torpedo_albedo.png");
 const CELOCHE_TORPEDO_PBR_PNG: &[u8] = include_bytes!("../../assets/celoche_torpedo_pbr.png");
 const HOODLUM_CANNONBALL_OBJ: &str = include_str!("../../assets/hoodlum_cannonball.obj");
+const HOODLUM_CANNONBALL_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/hoodlum_cannonball_albedo.png");
+const HOODLUM_CANNONBALL_PBR_PNG: &[u8] = include_bytes!("../../assets/hoodlum_cannonball_pbr.png");
 const ORDNANCE_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/boss_ordnance_albedo.png");
 const ORDNANCE_PBR_PNG: &[u8] = include_bytes!("../../assets/boss_ordnance_pbr.png");
 const ATLAS_SIZE: u32 = 1024;
@@ -52,15 +58,14 @@ pub(crate) const ORDNANCE_ALBEDO_TEX_PATH: &str = "procedural/boss_ordnance_albe
 const ORDNANCE_PBR_TEX_PATH: &str = "procedural/boss_ordnance_pbr.gf";
 const CELOCHE_TORPEDO_ALBEDO_TEX_PATH: &str = "procedural/celoche_torpedo_albedo.gf";
 const CELOCHE_TORPEDO_PBR_TEX_PATH: &str = "procedural/celoche_torpedo_pbr.gf";
+const HOODLUM_CANNONBALL_ALBEDO_TEX_PATH: &str = "procedural/hoodlum_cannonball_albedo.gf";
+const HOODLUM_CANNONBALL_PBR_TEX_PATH: &str = "procedural/hoodlum_cannonball_pbr.gf";
 
 // Atlas tile rects (with 4px inner inset margins so bilinear filtering never bleeds)
-const TILE_CB_SHELL: (f32, f32, f32, f32) = (0.504, 0.996, 0.004, 0.496);
 const TILE_HARP_BLADE: (f32, f32, f32, f32) = (0.004, 0.336, 0.504, 0.754);
 const TILE_WOOD: (f32, f32, f32, f32) = (0.344, 0.676, 0.504, 0.754);
 const TILE_IRON_BAND: (f32, f32, f32, f32) = (0.684, 0.996, 0.504, 0.754);
-const TILE_BRASS: (f32, f32, f32, f32) = (0.004, 0.336, 0.762, 0.996);
 const TILE_ROPE: (f32, f32, f32, f32) = (0.344, 0.676, 0.762, 0.996);
-const TILE_EMBER: (f32, f32, f32, f32) = (0.844, 0.996, 0.762, 0.996);
 
 struct ScultaObjPart {
     name: String,
@@ -215,9 +220,9 @@ fn parsed_celoche_torpedo() -> &'static ParsedBakedObj {
     CACHE.get_or_init(|| parse_baked_obj(CELOCHE_TORPEDO_OBJ))
 }
 
-fn parsed_hoodlum_cannonball() -> &'static ParsedScultaObj {
-    static CACHE: OnceLock<ParsedScultaObj> = OnceLock::new();
-    CACHE.get_or_init(|| parse_sculta_obj(HOODLUM_CANNONBALL_OBJ, 0.58))
+fn parsed_hoodlum_cannonball() -> &'static ParsedBakedObj {
+    static CACHE: OnceLock<ParsedBakedObj> = OnceLock::new();
+    CACHE.get_or_init(|| parse_baked_obj(HOODLUM_CANNONBALL_OBJ))
 }
 
 struct BakedAtlasTextures {
@@ -264,12 +269,24 @@ fn baked_celoche_torpedo_textures() -> &'static BakedAtlasTextures {
     })
 }
 
+fn baked_hoodlum_cannonball_textures() -> &'static BakedAtlasTextures {
+    static CACHE: OnceLock<BakedAtlasTextures> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let td0 = TextureData::from_images(vec![decode_rgba_png(HOODLUM_CANNONBALL_ALBEDO_PNG)])
+            .expect("hoodlum_cannonball albedo atlas");
+        let td1 = TextureData::from_images(vec![decode_rgba_png(HOODLUM_CANNONBALL_PBR_PNG)])
+            .expect("hoodlum_cannonball pbr atlas");
+        BakedAtlasTextures { albedo_emissive_mips: td0.mips, normal_pbr_mips: td1.mips }
+    })
+}
+
 pub(crate) fn prewarm() {
     let _ = parsed_razoff_harpoon();
     let _ = parsed_celoche_torpedo();
     let _ = parsed_hoodlum_cannonball();
     let _ = baked_ordnance_textures();
     let _ = baked_celoche_torpedo_textures();
+    let _ = baked_hoodlum_cannonball_textures();
 }
 
 fn get_or_register_atlas_material(
@@ -366,6 +383,17 @@ fn get_or_register_celoche_torpedo_material(scene: &mut LevelSceneData) -> usize
         CELOCHE_TORPEDO_PBR_TEX_PATH,
         baked_celoche_torpedo_textures(),
         2.35,
+        1.24,
+    )
+}
+
+fn get_or_register_hoodlum_cannonball_material(scene: &mut LevelSceneData) -> usize {
+    get_or_register_atlas_material(
+        scene,
+        HOODLUM_CANNONBALL_ALBEDO_TEX_PATH,
+        HOODLUM_CANNONBALL_PBR_TEX_PATH,
+        baked_hoodlum_cannonball_textures(),
+        2.00,
         1.24,
     )
 }
@@ -562,49 +590,39 @@ pub(super) fn try_build_hoodlum_cannonball_rework(
     if sz.x < 3.6 || sz.x > 6.0 || (sz.x - sz.y).abs() > 0.6 || (sz.x - sz.z).abs() > 0.6 {
         return None;
     }
-    let material = get_or_register_ordnance_material(scene);
-    Some(build_sculta_mesh(parsed_hoodlum_cannonball(), material, |part, p, fn_tri| {
-        match part {
-            "cb_shell" => {
-                let len = p.length().max(1e-4);
-                let u = ping_pong((p.y.atan2(p.x) + PI) / PI);
-                let v = ((p.z / len).acos() / PI).clamp(0.0, 1.0);
-                remap_tile(u, v, TILE_CB_SHELL)
-            }
-            "cb_bands" => {
-                // Map along whichever strap plane this face belongs to so twin baked rivet rows stay crisp!
-                let (u, v) = if p.z.abs() < 0.25 {
-                    let ang = p.y.atan2(p.x);
-                    (ping_pong((ang + PI) / TAU * 6.0), ((p.z + 0.22) / 0.44).clamp(0.0, 1.0))
-                } else if p.y.abs() < 0.25 {
-                    let ang = p.z.atan2(p.x);
-                    (ping_pong((ang + PI) / TAU * 6.0), ((p.y + 0.22) / 0.44).clamp(0.0, 1.0))
-                } else {
-                    let ang = p.z.atan2(p.y);
-                    (ping_pong((ang + PI) / TAU * 6.0), ((p.x + 0.22) / 0.44).clamp(0.0, 1.0))
-                };
-                remap_tile(u, v, TILE_IRON_BAND)
-            }
-            "cb_collar" | "cb_lug_l" | "cb_lug_r" => {
-                let ang = p.y.atan2(p.x);
-                let u = ping_pong((ang + PI) / PI * 2.0);
-                let v = ping_pong((p.z - 1.98) * 2.0);
-                remap_tile(u, v, TILE_BRASS)
-            }
-            "cb_fuse" => {
-                let u = ping_pong((p.z - 2.24) * 5.0);
-                let v = ping_pong((p.x + p.y) * 4.5);
-                remap_tile(u, v, TILE_ROPE)
-            }
-            "cb_ember" => {
-                let d = p - Vec3::new(0.37, 0.08, 2.49);
-                let u = (0.5 + d.x / 0.22).clamp(0.0, 1.0);
-                let v = (0.5 - d.z / 0.22).clamp(0.0, 1.0);
-                remap_tile(u, v, TILE_EMBER)
-            }
-            _ => triplanar_uv(p, fn_tri, 0.45, TILE_IRON_BAND),
+    let material = get_or_register_hoodlum_cannonball_material(scene);
+    let parsed = parsed_hoodlum_cannonball();
+    let total_tris = parsed.tris.len();
+    let mut vertices = Vec::with_capacity(total_tris);
+    let mut normals = Vec::with_capacity(total_tris);
+    let mut corners = Vec::with_capacity(total_tris * 3);
+    let mut vert_map: HashMap<(usize, usize), u32> = HashMap::with_capacity(total_tris);
+
+    for &tri in &parsed.tris {
+        for &(vi, ti, ni) in &tri {
+            let out_idx = *vert_map.entry((vi, ni)).or_insert_with(|| {
+                let idx = vertices.len() as u32;
+                vertices.push(parsed.positions[vi]);
+                normals.push(parsed.normals[ni]);
+                idx
+            });
+            corners.push((out_idx, parsed.uvs[ti]));
         }
-    }))
+    }
+
+    Some(ReworkedCharacterMesh {
+        vertices,
+        normals,
+        weights: Vec::new(),
+        parts: vec![ReworkedCharPart {
+            material,
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.0; 4],
+            unlit_additive: false,
+            corners,
+            is_liquid_glass: false,
+        }],
+    })
 }
 
 #[cfg(test)]
@@ -619,14 +637,15 @@ mod tests {
         let c = parsed_hoodlum_cannonball();
         let ht: usize = h.parts.iter().map(|p| p.tris.len()).sum();
         let tt = t.tris.len();
-        let ct: usize = c.parts.iter().map(|p| p.tris.len()).sum();
+        let ct = c.tris.len();
         assert!((800..=1400).contains(&ht), "harpoon tris={ht}");
         assert!((1600..=3400).contains(&tt), "torpedo tris={tt}");
-        assert!((1600..=2800).contains(&ct), "cannonball tris={ct}");
+        assert!((1800..=3600).contains(&ct), "cannonball tris={ct}");
 
         for (label, tex) in [
             ("boss_ordnance", baked_ordnance_textures()),
             ("celoche_torpedo", baked_celoche_torpedo_textures()),
+            ("hoodlum_cannonball", baked_hoodlum_cannonball_textures()),
         ] {
             assert!(!tex.albedo_emissive_mips.is_empty(), "{label} albedo mips");
             assert!(!tex.normal_pbr_mips.is_empty(), "{label} pbr mips");
@@ -635,6 +654,16 @@ mod tests {
                 (ATLAS_SIZE * ATLAS_SIZE * 4) as usize,
                 "{label} albedo size"
             );
+            let pbr = &tex.normal_pbr_mips[0];
+            for ch in 0..4 {
+                let mut lo = 255u8;
+                let mut hi = 0u8;
+                for px in pbr.chunks_exact(4) {
+                    lo = lo.min(px[ch]);
+                    hi = hi.max(px[ch]);
+                }
+                assert!(hi.saturating_sub(lo) >= 40, "{label} pbr ch {ch} flat: {lo}..{hi}");
+            }
         }
     }
 
@@ -794,7 +823,7 @@ mod tests {
         for (lvl_name, expected_tex) in [
             ("Swamp_50", ORDNANCE_ALBEDO_TEX_PATH),
             ("moor_19", CELOCHE_TORPEDO_ALBEDO_TEX_PATH),
-            ("Sea_10", ORDNANCE_ALBEDO_TEX_PATH),
+            ("Sea_10", HOODLUM_CANNONBALL_ALBEDO_TEX_PATH),
         ] {
             let lvl = r3_data::level::Level::load(&dir, lvl_name).expect(lvl_name);
             let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");

@@ -16,6 +16,7 @@ pub mod ao;
 pub mod gi_probes;
 pub mod pipeline_cache;
 pub mod black_lum;
+pub mod boss_machines;
 pub mod boss_ordnance;
 pub mod boss_props;
 pub mod bouncy_mushroom;
@@ -25,8 +26,10 @@ pub mod char_pbr_allies;
 pub mod char_pbr_bosses;
 pub mod char_pbr_hoodlums;
 pub mod characters;
+pub mod critter_props;
 pub mod effects;
 pub mod enemy_gear;
+pub mod enemy_gear_pack2;
 pub mod environment;
 pub mod cloth;
 pub mod crystal;
@@ -41,6 +44,7 @@ pub mod foliage;
 pub mod fur;
 pub mod gems;
 pub mod godrays;
+pub mod gunships;
 pub mod hero_pbr;
 pub mod hero_rayman;
 pub mod hero_subdiv;
@@ -73,6 +77,7 @@ pub mod switchball;
 pub mod teensie_cage;
 pub mod teensie_crown;
 pub mod tribelle;
+pub mod vfx_props;
 pub mod vortex_screw;
 pub mod level;
 pub mod post;
@@ -1920,11 +1925,14 @@ pub fn spawn_asset_prewarm() {
                     rocket::prewarm();
                     factory_oil_lamp::prewarm();
                     teensie_cage::prewarm();
+                    vfx_props::prewarm();
                 });
                 s.spawn(|| {
                     hoodlum_weapons::prewarm();
                     enemy_gear::prewarm();
+                    enemy_gear_pack2::prewarm();
                     boss_props::prewarm();
+                    boss_machines::prewarm();
                     boss_ordnance::prewarm();
                     industrial_props::prewarm();
                     razoff_ball::prewarm();
@@ -1934,6 +1942,7 @@ pub fn spawn_asset_prewarm() {
                     tribelle::prewarm();
                     black_lum::prewarm();
                     bouncy_mushroom::prewarm();
+                    critter_props::prewarm();
                 });
                 s.spawn(|| {
                     plum::prewarm();
@@ -1943,10 +1952,11 @@ pub fn spawn_asset_prewarm() {
                     vortex_screw::prewarm();
                     action_props::prewarm();
                     piggy_bank::prewarm();
+                    gunships::prewarm();
                 });
             });
             log::info!(
-                "Asset pre-warm: 21 remastered prop caches ready in {} ms",
+                "Asset pre-warm: 26 remastered prop caches ready in {} ms",
                 t0.elapsed().as_millis()
             );
         });

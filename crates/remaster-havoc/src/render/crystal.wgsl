@@ -105,6 +105,29 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
             norm = select(vec3<f32>(0.0), wn * inverseSqrt(wn2), wn2 > 1e-8);
         }
     }
+    // Bay #33 Hoodmonger Blunderbuss Doppler Mach Cone (`water2.x == 6.0 && crystal.x in (-2.25..-1.5)`):
+    // Displace 4 fast-streaking, expanding, quick-fading shock rings physically outward along the
+    // smooth analytical world-space normal as they sweep backward behind the incandescent plasma nose!
+    if (material.water2.x >= 5.5 && material.water2.x < 6.5 && material.crystal.x < -1.5 && material.crystal.x > -2.25) {
+        let n_len2 = dot(norm, norm);
+        if (n_len2 > 1e-6) {
+            let n_dir = norm * inverseSqrt(n_len2);
+            let t = camera.time.x;
+            let ax = clamp(v.uv0.x, 0.0, 1.0);
+            var ring_bulge = 0.0;
+            for (var ri = 0; ri < 4; ri = ri + 1) {
+                let p = fract(t * 3.10 + f32(ri) * 0.25);
+                let center = mix(0.07, 0.86, p);
+                let d = ax - center;
+                let w = select(mix(0.016, 0.030, p), mix(0.042, 0.074, p), d > 0.0);
+                let prof = exp(-(d * d) / max(w * w, 1e-5));
+                let life = smoothstep(0.0, 0.10, p) * pow(1.0 - p, 1.95);
+                ring_bulge += prof * life;
+            }
+            let end_damp = smoothstep(0.0, 0.05, ax) * (1.0 - smoothstep(0.80, 0.96, ax));
+            pos += n_dir * (ring_bulge * end_damp * 0.105);
+        }
+    }
     out.clip = camera.view_proj * vec4<f32>(pos, 1.0);
     out.color = v.color;
     out.uv0 = v.uv0;
@@ -1365,6 +1388,556 @@ fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f
     return vec4<f32>(rgb, 1.0);
 }
 
+// =============================================================================
+// Mode 1B (`water2.x == 1.0 && water2.z < -0.5`) — Clear Glacial Ice Block
+// (Bay #58 Ice-Block Globox): IOR 1.31 optical refraction of Globox + Stage-1
+// enclosed 3D air bubbles, chiseled bevel glints, subtle glacial frost & melt!
+// =============================================================================
+fn shade_glacial_ice(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+    let ior = clamp(material.crystal.x, 1.24, 1.42);
+    let clarity = clamp(material.crystal.y, 0.50, 0.96);
+    let spec_strength = material.crystal.w;
+
+    // Preserve crisp chiseled bevel edges while keeping broad face windows silky smooth
+    let crease = 1.0 - clamp(dot(n_geo, n_smooth), 0.0, 1.0);
+    let edge_bevel = smoothstep(0.06, 0.34, crease);
+    let base_n = normalize(mix(n_smooth, n_geo, 0.14 + 0.32 * edge_bevel));
+
+    // Gentle glacial melt-flow surface ripples (very subtle so Globox stays razor-clear!)
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(base_n.z) > 0.92);
+    let t_ax = normalize(cross(up_ref, base_n));
+    let b_ax = normalize(cross(base_n, t_ax));
+    let wp = in.world * 1.65;
+    let melt_x = sin(wp.x * 1.7 + wp.z * 2.1 + cos(wp.y * 1.5) * 0.6)
+               + 0.45 * sin(wp.y * 3.8 - wp.z * 3.1);
+    let melt_y = cos(wp.y * 1.9 - wp.z * 1.8 + sin(wp.x * 1.6) * 0.6)
+               + 0.45 * cos(wp.x * 3.5 + wp.z * 2.9);
+    let dist_fade = clamp(1.0 - smoothstep(26.0, 85.0, dist), 0.25, 1.0);
+    var normal = normalize(base_n + (t_ax * melt_x + b_ax * melt_y) * (0.022 * dist_fade));
+    if (dot(normal, view) < 0.06) {
+        normal = normalize(mix(base_n, normal, 0.35));
+    }
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+
+    // Physical ice Fresnel (`IOR = 1.31` -> F0 ~ 0.018 at normal incidence -> crystal-clear center!)
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(om, 4.4), f0, 0.86);
+
+    // Genuine screen-space optical refraction (refracts Globox AND all 38 Stage-1 air bubbles!)
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let refr_dir = refract(-view, normal, 1.0 / ior);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let angle_w = 0.52 + 1.25 * pow(om, 1.40) + 0.50 * edge_bevel;
+    let dist_scale = clamp(0.095 / clamp(dist * 0.095, 0.35, 3.6), 0.008, 0.056);
+    let offset = bend_screen * dist_scale * angle_w;
+    // Real glacial ice has high Abbe number (~70): crisp optical refraction with minimal rainbow fringe!
+    let disp = 0.025 + 0.045 * pow(om, 1.45) + 0.035 * edge_bevel;
+
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    var refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Delicate subsurface frost near beveled edges/corners + hairline micro-cracks (keeps center ultra-clear!)
+    let crack_v = abs(sin(wp.x * 4.4 + sin(wp.y * 3.1 + wp.z * 2.7) * 1.6));
+    let hairline = (1.0 - smoothstep(0.0, 0.032, crack_v)) * (0.20 + 0.80 * pow(om, 1.5)) * edge_bevel;
+    let corner_frost = clamp((edge_bevel * 0.42 + pow(om, 3.4) * 0.36) * (0.65 + 0.35 * sin(wp.x * 3.2 - wp.y * 2.8 + wp.z * 3.6)), 0.0, 0.48);
+    if (corner_frost > 0.10) {
+        let br = pass_data.screen.zw * (2.2 * corner_frost);
+        let b1 = textureSampleLevel(scene_bg, linear_clamp, clamp(uv_g + vec2<f32>(br.x, br.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+        let b2 = textureSampleLevel(scene_bg, linear_clamp, clamp(uv_g - vec2<f32>(br.x, br.y), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb;
+        refracted_bg = mix(refracted_bg, (refracted_bg + b1 + b2) * (1.0 / 3.0), corner_frost * 0.55);
+    }
+
+    // Glacial ice Beer-Lambert absorption: water-clear in center, luminous glacier-aqua along thick edges
+    let ice_sigma = vec3<f32>(0.42, 0.12, 0.03);
+    let path_depth = mix(0.14, 1.15, pow(om, 1.45)) + edge_bevel * 0.22;
+    let beer = exp(-ice_sigma * path_depth);
+    let transmitted = refracted_bg * mix(vec3<f32>(1.0), beer, clamp(1.0 - clarity * 0.45, 0.35, 0.85));
+
+    // Subtle frosted subsurface ice glow strictly along chiseled corners & grazing silhouette
+    let frost_col = vec3<f32>(0.76, 0.93, 1.0) * max(in.color.rgb, vec3<f32>(0.55));
+    let ice_body = mix(transmitted, frost_col, corner_frost * 0.34);
+
+    // Crisp sky/studio reflection + icy Fresnel cyan rim + pinpoint bevel crystal glints
+    let refl = reflect(-view, normal);
+    let sky_base = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.22, 0.34, 0.50));
+    let env_raw = studio_env(refl, sky_base);
+    let env_ice = pow(max(env_raw, vec3<f32>(0.0)), vec3<f32>(1.35)) * vec3<f32>(0.84, 0.96, 1.06);
+
+    let key_dir = normalize(vec3<f32>(0.36, -0.26, 0.90));
+    let cam_k1 = normalize(view + pass_data.view_up.xyz * 0.52 + pass_data.view_right.xyz * 0.36);
+    let cam_k2 = normalize(view + pass_data.view_up.xyz * 0.32 - pass_data.view_right.xyz * 0.46);
+    let h_key = normalize(key_dir + view);
+    let h_c1 = normalize(cam_k1 + view);
+    let h_c2 = normalize(cam_k2 + view);
+    let spec_sharp = pow(max(dot(normal, h_key), 0.0), 320.0) * 2.6
+                   + pow(max(dot(normal, h_c1), 0.0), 210.0) * 1.45
+                   + pow(max(dot(normal, h_c2), 0.0), 150.0) * 0.85;
+    let bevel_glint = edge_bevel * (0.20 + 0.58 * pow(max(dot(n_smooth, h_c1), 0.0), 10.0));
+    let ice_rim = vec3<f32>(0.54, 0.88, 1.0) * (pow(om, 2.75) * 0.52 + edge_bevel * 0.14);
+    let fracture_glint = vec3<f32>(0.88, 0.97, 1.0) * (hairline * 0.48);
+    let spec = vec3<f32>(0.92, 0.98, 1.0) * (spec_sharp + bevel_glint) * spec_strength + ice_rim + fracture_glint;
+
+    let refl_mix = clamp(fresnel * 0.44 + pow(om, 3.8) * 0.24, 0.02, 0.62);
+    var rgb = mix(ice_body, env_ice, refl_mix) + spec;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
+// =============================================================================
+// Mode 2B (`water2.x == 2.0 && crystal.y in (-1.5..-0.5)`) — Enclosed 3D Trapped
+// Air Bubbles inside Ice (Stage 1 non-glass pass, refracted by Stage 2 IceOuter!)
+// Physically models air-in-ice Total Internal Reflection (silvery mercury rim +
+// clear refracted center + pinpoint crystalline bubble highlight!).
+// =============================================================================
+fn shade_ice_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let normal = n_smooth;
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+
+    // Air pocket inside glacial ice (n_ice/n_air = 1.31): inverse lens refraction
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let bend = normal - view * ndv;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(0.055 / clamp(dist * 0.12, 0.40, 3.2), 0.006, 0.036);
+    let uv_refr = clamp(screen_uv - bend_screen * dist_scale * (0.4 + 0.9 * om), vec2<f32>(0.002), vec2<f32>(0.998));
+    let bg = textureSampleLevel(scene_bg, linear_clamp, uv_refr, 0.0).rgb;
+
+    // Total internal reflection (TIR) band around bubble rim -> bright silvery-white ice-air interface!
+    let tir_ring = smoothstep(0.68, 0.22, ndv);
+    let core_tint = bg * vec3<f32>(0.88, 0.96, 1.04) + vec3<f32>(0.06, 0.11, 0.16);
+    let silver_wall = vec3<f32>(0.82, 0.95, 1.04) * max(in.color.rgb, vec3<f32>(0.62));
+
+    // Crisp dual pinpoint crescent specular glints on each tiny frozen air sphere
+    let key_dir = normalize(view + pass_data.view_up.xyz * 0.56 + pass_data.view_right.xyz * 0.40);
+    let fill_dir = normalize(view - pass_data.view_up.xyz * 0.35 - pass_data.view_right.xyz * 0.52);
+    let h_key = normalize(key_dir + view);
+    let h_fill = normalize(fill_dir + view);
+    let spec = vec3<f32>(1.0, 0.99, 1.0) * (
+        pow(max(dot(normal, h_key), 0.0), 160.0) * 2.4
+        + pow(max(dot(normal, h_fill), 0.0), 80.0) * 0.75
+    );
+
+    var rgb = mix(core_tint, silver_wall, clamp(tir_ring * 0.76, 0.0, 0.84)) + spec;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world));
+    return vec4<f32>(rgb, 1.0);
+}
+
+// =============================================================================
+// Mode 2C (`water2.x == 2.0 && crystal.y <= -1.5`) — Blunderbuss Incandescent
+// Plasma Core (Bay #33 Stage 1 inner slug, refracted by Stage 2 DopplerCone!)
+// =============================================================================
+fn shade_plasma_core(in: VertexOut, view: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
+
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let axial = clamp(in.uv0.x, 0.0, 1.0); // 0 = supersonic nose, 1 = tail tip
+
+    // Swirling superheated plasma filaments streaking backward at high velocity
+    let swirl = 0.5 + 0.5 * sin(in.uv0.y * 18.85 + axial * 12.0 - t * 18.0 + sin(axial * 9.0 - t * 11.0) * 1.4);
+    let pulse = 0.86 + 0.14 * sin(t * 22.0 - axial * 14.0);
+
+    // Doppler-tinted incandescent core: blue-white leading hot-spot -> solar gold -> fiery crimson tail
+    let nose_col = vec3<f32>(0.78, 0.96, 1.45);
+    let hot_col = vec3<f32>(1.55, 1.38, 0.85);
+    let amber_col = vec3<f32>(1.45, 0.56, 0.10);
+    let tail_col = vec3<f32>(0.95, 0.18, 0.04);
+
+    let axial_tint = select(
+        mix(hot_col, amber_col, smoothstep(0.24, 0.72, axial)),
+        mix(nose_col, hot_col, smoothstep(0.0, 0.24, axial)),
+        axial < 0.24,
+    );
+    let body_col = mix(axial_tint, tail_col, smoothstep(0.65, 1.0, axial));
+    let core_heat = pow(ndv, 1.35) * (1.0 - smoothstep(0.70, 1.0, axial) * 0.55);
+    let filament = (0.45 + 0.55 * swirl) * pow(1.0 - ndv, 1.45) * (1.0 - axial * 0.35);
+
+    let mask = clamp((pow(ndv, 0.55) * 0.90 + filament * 0.45) * (1.0 - smoothstep(0.84, 1.0, axial)), 0.0, 1.0);
+    let emission = (body_col * (0.95 + 0.85 * core_heat) + vec3<f32>(1.65, 1.52, 1.25) * pow(core_heat, 2.2) + amber_col * filament * 0.85) * pulse;
+    var rgb = mix(raw_bg, raw_bg * 0.32 + emission, mask);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * mask * 0.35);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Stage 1 compact softly-feathered incandescent plasma nose aura (`crystal.y in (-2.5..-2.05)`),
+// rendered BEFORE Stage 2's Doppler Mach cone so the Mach cone refracts cleanly over it with ZERO seam!
+fn shade_plasma_nose_aura(in: VertexOut, view: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let edge_soft = pow(ndv, 1.75);
+    let pulse = 0.90 + 0.10 * sin(t * 22.0);
+    let core_glow = mix(vec3<f32>(0.65, 0.96, 1.55), vec3<f32>(1.65, 1.48, 1.08), pow(ndv, 0.75)) * (edge_soft * 1.05 * pulse);
+    var rgb = raw_bg + core_glow;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * edge_soft * 0.25);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// =============================================================================
+// Mode 6B (`water2.x == 6.0 && crystal.x < -1.5`) — Hoodmonger Blunderbuss
+// Smoothly Fading Doppler Mach Cone & 4 Fast-Streaking Expanding Shock Rings (Bay #33)
+// =============================================================================
+fn shade_doppler_shot(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
+
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+    let axial = clamp(in.uv0.x, 0.0, 1.0);
+    let phi = in.uv0.y * 6.2831853;
+
+    // Physical Doppler shift palette:
+    // Blueshifted compressed bow shock (electric cyan-white) -> solar gold -> redshifted ember wake!
+    let blue_shift = vec3<f32>(0.38, 0.92, 1.85);
+    let mid_gold = vec3<f32>(1.65, 1.15, 0.40);
+    let red_shift = vec3<f32>(1.55, 0.36, 0.06);
+    let prism_irid = bubble_iridescence(480.0 + om * 360.0 + axial * 220.0 - t * 150.0);
+
+    let refr_dir = refract(-view, n_smooth, 1.0 / 1.46);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(0.17 / clamp(dist * 0.085, 0.35, 3.6), 0.012, 0.098);
+
+    // 1. Sleek translucent aerodynamic Mach bow-shock cone:
+    // Smoothly dissolves BOTH opacity AND refraction to EXACT 0.0 well before the trailing end (`axial = 0.86`),
+    // plus softens grazing silhouette edges so there is ZERO clear-cut circular rear edge!
+    let tail_t = 1.0 - smoothstep(0.10, 0.84, axial);
+    let cone_tail = pow(tail_t, 2.25);
+    let grazing_soft = mix(smoothstep(0.0, 0.28, ndv), 1.0, smoothstep(0.24, 0.03, axial));
+    let cone_fade = cone_tail * grazing_soft;
+    let cone_col = select(
+        mix(mid_gold, red_shift, smoothstep(0.28, 0.78, axial)),
+        mix(blue_shift, mid_gold, smoothstep(0.02, 0.28, axial)),
+        axial < 0.28,
+    );
+
+    // 2. 4 Fast-Streaking, Growing, Quick-Fading Doppler Shock Rings behind the bullet!
+    // Each ring spawns tight behind the hot nose (p = 0), rapidly expands outward along the flaring
+    // cone (`speed = 3.10 Hz` -> ~0.32s snappy pulse), trails a sleek luminous wake, and fades quickly!
+    var ring_crest_sum = 0.0;
+    var ring_streak_sum = 0.0;
+    var ring_lens_sum = 0.0;
+    var ring_slope_sum = 0.0;
+    var ring_glow_rgb = vec3<f32>(0.0);
+    let ring_end_guard = smoothstep(0.01, 0.06, axial) * (1.0 - smoothstep(0.82, 0.96, axial));
+    let az_shimmer = 0.92 + 0.08 * sin(phi * 6.0 - t * 16.0 + axial * 10.0);
+
+    for (var ri = 0; ri < 4; ri = ri + 1) {
+        let p = fract(t * 3.10 + f32(ri) * 0.25);
+        let center = mix(0.07, 0.86, p);
+        let d = axial - center;
+        // Quick birth right behind nose, fast snappy fade-out before reaching rear end!
+        let life = smoothstep(0.0, 0.10, p) * pow(1.0 - p, 1.95);
+
+        // Razor-smooth leading shock crest + quick sleek aerodynamic motion streak behind the ring
+        let w_front = mix(0.012, 0.022, p);
+        let w_back = mix(0.036, 0.066, p);
+        let w_eff = select(w_front, w_back, d > 0.0);
+        let prof = exp(-(d * d) / max(w_eff * w_eff, 1e-5)) * life;
+        let crest = exp(-(d * d) / max(w_front * w_front * 0.72, 1e-5)) * life;
+        let streak = select(0.0, exp(-d / max(w_back * 1.05, 1e-4)) * smoothstep(0.0, 0.010, d), d > 0.0) * life * 0.65;
+
+        // Ring Doppler hue shifts rapidly from electric cyan-white at birth -> gold -> fading amber-red
+        let r_col = select(
+            mix(mid_gold, red_shift, smoothstep(0.36, 0.86, p)),
+            mix(blue_shift, mid_gold, smoothstep(0.04, 0.36, p)),
+            p < 0.36,
+        );
+        let rim_ring = 0.30 + 1.05 * pow(om, 1.45);
+        ring_glow_rgb += (r_col * (crest * (1.25 + 1.30 * rim_ring) + streak * (0.38 + 0.55 * rim_ring))
+                        + mix(vec3<f32>(1.08, 1.04, 1.0), prism_irid, 0.45) * (crest * pow(om, 2.2) * 1.28)) * az_shimmer;
+        ring_crest_sum += crest;
+        ring_streak_sum += streak;
+        ring_lens_sum += prof;
+        ring_slope_sum += clamp(-d / max(w_eff, 1e-4), -2.0, 2.0) * prof;
+    }
+    ring_crest_sum *= ring_end_guard;
+    ring_streak_sum *= ring_end_guard;
+    ring_lens_sum *= ring_end_guard;
+    ring_glow_rgb *= ring_end_guard * (0.26 + 0.74 * smoothstep(0.0, 0.14, ndv));
+
+    // Smooth curved optical screen-space lensing (modulated strictly by cone_fade + ring_lens_sum -> EXACT 0 at tail!)
+    let cone_rim = pow(om, 1.95);
+    let total_lens = cone_fade * (0.18 + 0.88 * cone_rim) + ring_lens_sum * (0.95 + 1.45 * pow(om, 1.15));
+    let wave_nudge = vec2<f32>(pass_data.view_right.y, -pass_data.view_up.y) * (ring_slope_sum * 0.015);
+    let offset = bend_screen * (dist_scale * total_lens) + wave_nudge;
+    let disp = clamp(material.crystal.y, 0.25, 1.0) * (0.32 + 0.55 * cone_rim + 0.48 * clamp(ring_crest_sum, 0.0, 1.0));
+
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Sleek translucent fading bow-shock sheath + punchy fast-streaking Doppler shock rings!
+    let bow_hot = exp(-axial * axial * 34.0) * 1.10;
+    let cone_glow = (cone_col * (cone_rim * 0.34 + 0.08)
+                   + vec3<f32>(0.82, 0.96, 1.48) * bow_hot
+                   + prism_irid * (pow(om, 3.2) * 0.20)) * cone_fade;
+    let blend_w = clamp(cone_fade * (0.14 + 0.52 * cone_rim) + clamp(ring_crest_sum * 0.85 + ring_streak_sum * 0.42, 0.0, 0.92), 0.0, 0.92);
+
+    let tint_col = mix(cone_col, mix(blue_shift, mid_gold, 0.5), clamp(ring_crest_sum, 0.0, 1.0));
+    let body = refracted_bg * mix(vec3<f32>(1.0), mix(vec3<f32>(1.0), tint_col, 0.08), blend_w);
+    var rgb = mix(raw_bg, body, blend_w) + cone_glow + ring_glow_rgb;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * blend_w * 0.25);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// =============================================================================
+// Mode 2D (`water2.x == 2.0 && crystal.y < -2.5`) — Knaaren Shadow Spirit Body
+// (Stage 1 non-glass pass, `depth_write = true`, `cull = true`):
+// Clean outward front-face-only spectral ghost body (ZERO backface tangles or
+// internal limb clipping!), 100% solid crisp glowing emerald eyes with ZERO
+// horizontal background lines/stripes, and luminous blue head plumes!
+// =============================================================================
+fn shade_ghost_spirit(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let tex_s = textureSample(tex0, samp0, in.uv0);
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+
+    let tex_rgb = tex_s.rgb;
+    let tex_luma = max(tex_rgb.r, max(tex_rgb.g, tex_rgb.b));
+
+    // Exact eye & pupil mask: strictly gated to the bottom-left eye quadrant of `evilshadow.gf`
+    // (`u < 0.23 && v > 0.72`) so golden-yellow robe cloth NEVER accidentally triggers green eye glow!
+    // Eyes are rendered 100% crisp, smooth, opaque & un-distorted (ZERO horizontal lines bleeding through!).
+    let in_eye_uv = (1.0 - smoothstep(0.21, 0.24, in.uv0.x)) * smoothstep(0.72, 0.75, in.uv0.y);
+    let iris_chroma = smoothstep(0.28, 0.56, tex_rgb.g) * (1.0 - smoothstep(0.22, 0.42, tex_rgb.b)) * in_eye_uv;
+    let is_eye_solid = in_eye_uv;
+    let is_plume = smoothstep(0.12, 0.32, tex_rgb.b - tex_rgb.r) * smoothstep(0.24, 0.52, tex_rgb.b);
+
+    // Subtle spectral refraction strictly on the semi-transparent ectoplasmic body (ZERO on eyes!)
+    let body_refr_gate = (1.0 - is_eye_solid) * (1.0 - is_plume * 0.78);
+    let w_a = sin(in.world.z * 3.2 - t * 3.4 + in.world.x * 2.0);
+    let w_b = cos(in.world.y * 3.0 + in.world.x * 2.4 - t * 2.7);
+    let refr_dir = refract(-view, n_smooth, 1.0 / 1.24);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(0.095 / clamp(dist * 0.09, 0.38, 3.6), 0.006, 0.052);
+    let body_vis = clamp(smoothstep(0.03, 0.24, tex_luma) * (0.45 + 0.55 * pow(om, 0.90)), 0.0, 1.0);
+    let g_off = (bend_screen * dist_scale * (0.38 + 0.80 * om) + vec2<f32>(w_a, w_b) * 0.0028) * body_vis * body_refr_gate;
+    let disp = clamp(material.crystal.z, 0.30, 1.0) * (0.32 + 0.52 * om) * body_refr_gate;
+    let refr_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + g_off * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + g_off, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + g_off * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b,
+    );
+
+    let ghost_irid = bubble_iridescence(430.0 + om * 340.0 + in.world.z * 52.0 - t * 68.0);
+    let fresnel_rim = pow(om, 2.25);
+    let shimmer = 0.90 + 0.10 * sin(in.world.z * 4.6 - t * 4.0 + w_a * 1.1);
+    let spectral_rim = mix(vec3<f32>(0.44, 0.92, 1.18), ghost_irid, 0.50) * (fresnel_rim * 0.68 * smoothstep(0.04, 0.28, tex_luma));
+
+    // Ethereal translucent bone/shroud body + luminous sapphire-cyan head plumes
+    let ghost_body_tint = tex_rgb * mix(vec3<f32>(0.98, 1.00, 1.06), vec3<f32>(0.76, 1.04, 1.32), is_plume * 0.72) * shimmer;
+    let plume_glow = vec3<f32>(0.30, 0.80, 1.48) * (is_plume * (0.52 + 0.48 * fresnel_rim));
+    let ghost_alpha = clamp(smoothstep(0.02, 0.26, tex_luma) * (0.56 + 0.34 * pow(om, 1.15)) + is_plume * 0.32, 0.0, 0.92);
+    let refr_mix = mix(raw_bg, refr_bg, clamp(body_vis * 0.82 * body_refr_gate, 0.0, 0.88));
+    let ghost_rgb = mix(refr_mix, refr_mix * 0.36 + ghost_body_tint * 1.15, ghost_alpha) + spectral_rim + plume_glow;
+
+    // 100% solid, razor-smooth glowing emerald-chartreuse eyes + glossy dark pupils (ZERO stripes/refraction!)
+    let eye_key = normalize(view + pass_data.view_up.xyz * 0.52 + pass_data.view_right.xyz * 0.38);
+    let eye_spec = pow(max(dot(n_smooth, normalize(eye_key + view)), 0.0), 140.0) * 1.35;
+    let eye_pulse = 1.0 + 0.12 * sin(t * 5.8);
+    let iris_glow = mix(vec3<f32>(0.55, 1.15, 0.12), vec3<f32>(1.28, 1.92, 0.24), smoothstep(0.20, 0.88, ndv)) * eye_pulse;
+    let dark_pupil = tex_rgb * 0.55 + vec3<f32>(0.02, 0.04, 0.02);
+    let eye_rgb = mix(dark_pupil, iris_glow, iris_chroma) + vec3<f32>(0.95, 1.0, 0.88) * eye_spec + vec3<f32>(0.45, 0.95, 0.18) * (fresnel_rim * 0.35 * iris_chroma);
+
+    var rgb = mix(ghost_rgb, eye_rgb, is_eye_solid);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * max(ghost_alpha, is_eye_solid) * 0.45);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Smooth 3D value noise & 3-octave turbulent FBM for true 3D volumetric ghostly ectoplasm!
+fn ghost_hash3(p: vec3<f32>) -> f32 {
+    let q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    let q2 = q + dot(q, q.yxz + vec3<f32>(33.33));
+    return fract((q2.x + q2.y) * q2.z);
+}
+
+fn ghost_noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec3<f32>(3.0) - 2.0 * f);
+    let n000 = ghost_hash3(i + vec3<f32>(0.0, 0.0, 0.0));
+    let n100 = ghost_hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = ghost_hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = ghost_hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = ghost_hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = ghost_hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = ghost_hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = ghost_hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    return mix(mix(nx00, nx10, u.y), mix(nx01, nx11, u.y), u.z);
+}
+
+fn ghost_fbm3(p: vec3<f32>) -> f32 {
+    var sum = 0.0;
+    var amp = 0.54;
+    var q = p;
+    for (var o = 0; o < 3; o = o + 1) {
+        sum += ghost_noise3(q) * amp;
+        q = q * 2.08 + vec3<f32>(17.3, -9.1, 23.7);
+        amp *= 0.48;
+    }
+    return sum;
+}
+
+// =============================================================================
+// Mode 6C (`water2.x == 6.0 && crystal.x in [-1.5..-0.5)`) — Knaaren Shadow
+// Spirit True 3D Volumetric Raymarched Ghostly Trail (Stage 2 glass pass,
+// `depth_write = false`, `cull = true` on closed convex bounding sphere!)
+// ZERO 2D cards, ZERO polygon seams, true 3D volume from EVERY camera angle!
+// =============================================================================
+fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
+
+    // Exact, seam-free, scale-invariant reconstruction of the bounding sphere's orthonormal
+    // local 3D frame `(x_w, y_w, z_w)` from unit-sphere coordinates `uv0 = (d.x, d.y)` + `n_w`!
+    let e1 = dpdx(in.world);
+    let e2 = dpdy(in.world);
+    let du = vec2<f32>(dpdx(in.uv0.x), dpdy(in.uv0.x));
+    let dv = vec2<f32>(dpdx(in.uv0.y), dpdy(in.uv0.y));
+    let n_c = cross(e1, e2);
+    let denom = dot(n_c, n_w);
+    if (abs(denom) < 1e-9) {
+        return vec4<f32>(raw_bg, 1.0);
+    }
+    let inv_den = 1.0 / denom;
+    let c2 = cross(e2, n_w);
+    let c1 = cross(n_w, e1);
+    let grad_u = (c2 * du.x + c1 * du.y) * inv_den;
+    let grad_v = (c2 * dv.x + c1 * dv.y) * inv_den;
+    let u = clamp(in.uv0.x, -1.0, 1.0);
+    let v = clamp(in.uv0.y, -1.0, 1.0);
+    let g_sum = dot(grad_u, grad_u) + dot(grad_v, grad_v);
+    let r_eff = sqrt(clamp((2.0 - u * u - v * v) / max(g_sum, 1e-7), 0.10, 16.0));
+
+    let x_raw = grad_u * r_eff + n_w * u;
+    let y_raw = grad_v * r_eff + n_w * v;
+    let x_w = normalize(x_raw);
+    let y_w = normalize(y_raw - x_w * dot(y_raw, x_w));
+    let z_w = normalize(cross(x_w, y_w));
+
+    // Exact local unit-sphere entry coordinate `ro` and ray direction `rd` entering the volume
+    let ro = vec3<f32>(dot(n_w, x_w), dot(n_w, y_w), dot(n_w, z_w));
+    let ray_w = -view;
+    let rd = normalize(vec3<f32>(dot(ray_w, x_w), dot(ray_w, y_w), dot(ray_w, z_w)));
+    let t_exit = max(-2.0 * dot(ro, rd), 0.0);
+    if (t_exit <= 0.005) {
+        return vec4<f32>(raw_bg, 1.0);
+    }
+
+    // 16-step jittered 3D volumetric raymarch through animated turbulent FBM ectoplasmic wisps!
+    let ign = fract(52.9829189 * fract(dot(in.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let n_steps = 16;
+    let dt = t_exit / f32(n_steps);
+
+    var trans = 1.0;
+    var accum_rgb = vec3<f32>(0.0);
+    var refr_acc = vec2<f32>(0.0);
+
+    let col_gold = vec3<f32>(1.08, 0.82, 0.36);
+    let col_cyan = vec3<f32>(0.24, 0.92, 1.28);
+    let col_violet = vec3<f32>(0.64, 0.34, 1.26);
+
+    for (var si = 0; si < n_steps; si = si + 1) {
+        let step_t = (f32(si) + ign) * dt;
+        let q = ro + rd * step_t;
+        let r_sph = length(q);
+        // Smooth 3D spherical volume boundary guard -> density GUARANTEED 0.0 well inside sphere!
+        let sph_guard = smoothstep(0.98, 0.74, r_sph);
+        if (sph_guard <= 0.001) {
+            continue;
+        }
+
+        // Axial trail coordinate `s`: 0 = emerging out of spirit's back (-Y), 1 = wispy trailing tip (+Y)
+        let s = clamp((q.y + 0.88) / 1.76, 0.0, 1.0);
+        let axial_env = smoothstep(0.0, 0.16, s) * pow(1.0 - smoothstep(0.32, 0.97, s), 1.25);
+
+        // Undulating 3D ghostly plume spine curving organically in X and drooping gently in Z
+        let cx = sin(s * 5.6 - t * 3.1) * 0.16 * s;
+        let cz = -0.16 * s * s + cos(s * 4.4 - t * 2.6) * 0.10 * s;
+        let rad_profile = mix(0.56, 0.30, pow(s, 0.80));
+        let d_perp = length(vec2<f32>(q.x - cx, (q.z - cz) * 0.85)) / max(rad_profile, 0.08);
+        let radial_env = pow(clamp(1.0 - d_perp, 0.0, 1.0), 1.35);
+
+        // High-contrast 3D curl-warped turbulent ectoplasmic wisps & swirling tendrils scrolling backward!
+        let flow_p = vec3<f32>(q.x * 3.2, q.y * 2.4 - t * 2.1, q.z * 3.0);
+        let w1 = ghost_fbm3(flow_p);
+        let warp = vec3<f32>(w1 - 0.5, sin(s * 6.5 - t * 3.4) * 0.28, ghost_fbm3(flow_p + vec3<f32>(7.1, 3.3, 11.9)) - 0.5);
+        let w2 = ghost_fbm3(flow_p * 1.95 + warp * 1.65 - vec3<f32>(0.0, t * 1.55, 0.0));
+        let wisp = pow(smoothstep(0.30, 0.78, w1 * 0.45 + w2 * 0.55), 1.25);
+
+        let dens = sph_guard * axial_env * radial_env * (0.14 + 1.45 * wisp);
+        if (dens > 0.002) {
+            // Sculptural spectral vapor scatter: warm tarnished-gold near back -> eerie ghostly cyan & amethyst curls!
+            let irid = bubble_iridescence(440.0 + s * 340.0 + w2 * 260.0 - t * 75.0);
+            let tail_col = mix(col_cyan, mix(col_violet, irid * 1.15, 0.44), smoothstep(0.38, 0.92, s));
+            let scatter_col = mix(col_gold, tail_col, smoothstep(0.08, 0.52, s));
+            let core_boost = 0.58 + 0.95 * radial_env * wisp;
+            let step_alpha = 1.0 - exp(-dens * dt * 2.60);
+            accum_rgb += scatter_col * (core_boost * step_alpha * trans * 1.18);
+            refr_acc += vec2<f32>(warp.x, warp.z) * (step_alpha * trans);
+            trans *= (1.0 - step_alpha);
+            if (trans < 0.03) {
+                break;
+            }
+        }
+    }
+
+    let opacity = clamp(1.0 - trans, 0.0, 0.90);
+    // Subtle volumetric refraction & chromatic prism dispersion through the thick ectoplasm core!
+    let dist_scale = clamp(0.085 / clamp(dist * 0.09, 0.40, 3.6), 0.005, 0.042);
+    let r_off = refr_acc * (dist_scale * 0.95);
+    let disp = clamp(material.crystal.y, 0.25, 1.0) * 0.55;
+    let refr_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + r_off * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + r_off, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + r_off * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b,
+    );
+
+    let bg_tinted = mix(raw_bg, refr_bg * vec3<f32>(0.90, 0.97, 1.06), opacity * 0.85);
+    var rgb = bg_tinted * (1.0 - opacity * 0.28) + accum_rgb;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * opacity * 0.35);
+    return vec4<f32>(rgb, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -1389,6 +1962,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         return shade_rune_shield(in, view, dist, n_smooth);
     }
     if (material.water2.x >= 5.5) {
+        if (material.crystal.x < -1.5) {
+            return shade_doppler_shot(in, view, dist, n_smooth);
+        }
+        if (material.crystal.x < -0.5) {
+            return shade_ghost_volumetric_trail(in, view, dist, n_smooth);
+        }
         return shade_shockwave(in, view, dist, n_smooth);
     }
     if (material.water2.x >= 4.5) {
@@ -1401,9 +1980,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         return shade_gold(in, view, n_geo, n_smooth);
     }
     if (material.water2.x >= 1.5) {
+        if (material.crystal.y < -2.5) {
+            return shade_ghost_spirit(in, view, dist, n_smooth);
+        }
+        if (material.crystal.y < -2.05) {
+            return shade_plasma_nose_aura(in, view, n_smooth);
+        }
+        if (material.crystal.y <= -1.5) {
+            return shade_plasma_core(in, view, n_smooth);
+        }
+        if (material.crystal.y < -0.5) {
+            return shade_ice_bubble(in, view, dist, n_smooth);
+        }
         return shade_bubble(in, view, dist, n_smooth);
     }
     if (material.water2.x >= 0.5) {
+        if (material.water2.z < -0.5) {
+            return shade_glacial_ice(in, view, dist, n_geo, n_smooth);
+        }
         return shade_glass(in, view, dist, n_smooth);
     }
     return shade_crystal(in, view, dist, n_geo, n_smooth);

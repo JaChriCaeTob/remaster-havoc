@@ -359,8 +359,15 @@ pub struct CharacterSceneData {
     /// copies made during play.
     templates: HashSet<NodeId>,
     lighting: Lighting,
-    /// Precomputed world-space culling sphere radius per character model.
+    /// Precomputed unclamped world-space mesh bounding radius per character model
+    /// (with a small animation margin; kept unclamped so large airships, columns,
+    /// and bosses like `NIN_m_Dirigeable` / `XAP_Celoche` / `Reflux` never clip).
     model_radii: Vec<f32>,
+    /// Maximum local-space channel translation offset across a model's regular
+    /// (non-`StartCine`) states, so actors whose animations translate far away
+    /// from their root origin (e.g. `Dirigible`, `Tower_40` Reflux, `moor_19`
+    /// Celoche) are never falsely pre-culled before posing.
+    model_anim_reach: Vec<f32>,
     /// True when a character model has zero camera-dependent meshes (billboards,
     /// volumetric Lums, liquid-in-glass slosh, or Rayman wetness) so its posed
     /// vertices & tessellation triangles can be safely cached across static frames.
@@ -1318,6 +1325,77 @@ impl CharacterSceneData {
                     "charact/rayhands_grappin.gf" if bones.is_empty() => {
                         return super::powerup_gear::try_build_lockjaw_cutscene_rework(*at, mesh, &bones, &characters, scene);
                     }
+                    // Sprint-24 Shaders, VFX, Glacial Ice, Animated Ship Flag, Snowball & Creature Fixes
+                    "sfx/cag_projectil_ad.gf" => {
+                        return super::vfx_props::try_build_cag_projectile_rework(mesh, &bones, scene);
+                    }
+                    "sfx/cag_projectil2_ad.gf" => {
+                        return super::vfx_props::try_build_cag_projectile_orb_rework(mesh, &bones, scene);
+                    }
+                    "mountain/mo_flag02.gf" => {
+                        return super::vfx_props::try_build_ship_flag_rework(mesh, &parts, &bones, scene);
+                    }
+                    "charact/iceglob.gf" => {
+                        return super::vfx_props::try_build_ice_block_rework(mesh, &bones, scene);
+                    }
+                    "charact/mouse_body.gf" => {
+                        return super::vfx_props::try_build_mansion_mouse_rework(&verts, &weights, &parts, &bones, scene);
+                    }
+                    "charact/flab_body.gf" if bones.is_empty() && parts.len() == 2 => {
+                        return super::vfx_props::try_build_flabar_untextured_fix(&verts, &weights, &parts, &bones, scene);
+                    }
+                    "" if bones.is_empty() && parts.len() == 1 && verts.len() == 9 => {
+                        return super::vfx_props::try_build_flabar_untextured_fix(&verts, &weights, &parts, &bones, scene);
+                    }
+                    "charact/evilshadow.gf" => {
+                        return super::vfx_props::try_build_evil_shadow_rework(&verts, &weights, &parts, &bones, scene);
+                    }
+                    "mountain/snowball.gf" => {
+                        return super::vfx_props::try_build_snowball_rework(mesh, &parts, &bones, scene);
+                    }
+                    // Sprint-24 Rigged Enemy Gear Pack 2 (Leptys L15 Sniper, Hoodstyler 7-Bone Gear, Heckler 4-Bone Armor/Cannon/Crane)
+                    "charact/cagsniperl15.gf" if bones.len() == 13 => {
+                        return super::enemy_gear_pack2::try_build_sniper_lept15_rework(mesh, &verts, &weights, &parts, &bones, scene);
+                    }
+                    "charact/cagoustic01.gf" if bones.len() == 7 => {
+                        return super::enemy_gear_pack2::try_build_hoodstyler_gear_rework(mesh, &bones, scene);
+                    }
+                    "charact/hrolkhelmet.gf" if bones.len() == 4 => {
+                        return super::enemy_gear_pack2::try_build_heckler_gear_rework(mesh, &bones, scene);
+                    }
+                    // Sprint-24 Critters, Fairies, Piranhas & Swamp Bramble Pack
+                    "charact/ronce_morph.gf" if bones.len() == 7 => {
+                        return super::critter_props::try_build_swamp_bramble_rework(mesh, &bones, scene);
+                    }
+                    "charact/fairylum.gf" if bones.len() == 6 => {
+                        return super::critter_props::try_build_fairy_lum_rework(mesh, &bones, scene);
+                    }
+                    "charact/luisanes.gf" if bones.is_empty() => {
+                        return super::critter_props::try_build_luisane_butterfly_rework(mesh, &bones, scene);
+                    }
+                    "charact/piranha.gf" if bones.len() == 4 => {
+                        return super::critter_props::try_build_swamp_piranha_rework(mesh, &bones, scene);
+                    }
+                    "charact/piranhapeti.gf" if bones.len() == 15 => {
+                        return super::critter_props::try_build_mini_piranha_swarm_rework(mesh, &bones, scene);
+                    }
+                    "charact/francesco.gf" if bones.len() == 6 => {
+                        return super::critter_props::try_build_francesco_rework(mesh, &bones, scene);
+                    }
+                    // Sprint-24 Vehicles & Gunships Pack (Armaguiddon Shuttle + 14-Bone Razorfly Armored Ship)
+                    "charact/razorfly01.gf" | "charact/shuttle01.gf" if bones.is_empty() => {
+                        return super::gunships::try_build_armaguiddon_shuttle_rework(mesh, &verts, &parts, &bones, scene);
+                    }
+                    "charact/razorfly02.gf" | "charact/razorfly01.gf" if bones.len() == 14 => {
+                        return super::gunships::try_build_razorfly_ship_rework(mesh, &bones, scene);
+                    }
+                    // Sprint-24 Boss Mechanical Contraptions Pack (Horrible Machine Boss Fly + Master Kaag Gantry)
+                    "charact/bossfly_body.gf" if bones.len() == 11 => {
+                        return super::boss_machines::try_build_horrible_machine_rework(mesh, &bones, scene);
+                    }
+                    "charact/masterportic.gf" if bones.len() == 7 => {
+                        return super::boss_machines::try_build_master_kaag_gantry_rework(mesh, &bones, scene);
+                    }
                     _ => {}
                 }
                 None
@@ -1664,8 +1742,42 @@ impl CharacterSceneData {
                         }
                     }
                 }
-                // Generous animation reach margin while keeping tiny props/gems tightly cullable.
-                (max_r + 5.5).clamp(6.0, 28.0)
+                // Generous animation reach margin while keeping tiny props/gems tightly cullable,
+                // without clamping huge bosses/airships/columns below their true mesh radius.
+                (max_r + 5.5).max(6.0)
+            })
+            .collect();
+        let mut anim_reach_cache: HashMap<(usize, u16), f32> = HashMap::new();
+        let mut reach_pose = Pose::default();
+        let mut reach_scratch = PoseScratch::default();
+        let model_anim_reach: Vec<f32> = characters_list
+            .iter()
+            .map(|c| {
+                let Some(bank) = characters.banks.get(c.bank) else { return 0.0 };
+                let mut max_off = 0.0f32;
+                for st in c.states.values() {
+                    let Some(anim) = st.animation else { continue };
+                    let off = *anim_reach_cache.entry((c.bank, anim)).or_insert_with(|| {
+                        let frames = bank.frames(anim as usize).unwrap_or(1);
+                        let last = frames.saturating_sub(1) as f32;
+                        let mut best = 0.0f32;
+                        for f in [0.0, last * 0.5, last] {
+                            if bank.pose_with_into(anim as usize, f, &[], None, &mut reach_pose, &mut reach_scratch).is_ok() {
+                                for ch in &reach_pose.channels {
+                                    if ch.object.is_some() {
+                                        let p = Vec3::new(ch.world[3][0], ch.world[3][1], ch.world[3][2]);
+                                        if p.is_finite() {
+                                            best = best.max(p.length());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        best
+                    });
+                    max_off = max_off.max(off);
+                }
+                max_off
             })
             .collect();
         let model_cacheable: Vec<bool> = characters_list
@@ -1698,6 +1810,7 @@ impl CharacterSceneData {
             templates,
             lighting: Lighting::default(),
             model_radii,
+            model_anim_reach,
             model_cacheable,
             lum_sphere_inner: Some(UnitSphere::icosphere(1)),
         }
@@ -1995,6 +2108,7 @@ impl CharacterSceneData {
             ch.object_tables = new_tables;
             self.characters.push(ch);
             self.model_radii.push(donor.model_radii.get(i).copied().unwrap_or(16.0));
+            self.model_anim_reach.push(donor.model_anim_reach.get(i).copied().unwrap_or(0.0));
             self.model_cacheable.push(donor.model_cacheable.get(i).copied().unwrap_or(false));
             out_indices.push(model_idx);
         }
@@ -2093,6 +2207,223 @@ impl CharacterSceneData {
             }
         }
         (builtin, external, best_hash)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dump_runtime_reference(
+        &self,
+        rt: &CharacterRuntime,
+        scene: &LevelSceneData,
+        out_dir: &std::path::Path,
+        tag: &str,
+    ) {
+        use std::fmt::Write as _;
+        let l_idx_of = |mat: Option<&super::level::MaterialData>, layer: usize| -> usize {
+            mat.and_then(|m| m.layers.get(layer)).map_or(0, |l| l.texture)
+        };
+        let save_rgba_png_u8 = |path: &std::path::Path, w: u32, h: u32, rgba: &[u8]| {
+            if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+                return;
+            }
+            if let Ok(file) = std::fs::File::create(path) {
+                let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                if let Ok(mut writer) = enc.write_header() {
+                    let _ = writer.write_image_data(&rgba[..(w * h * 4) as usize]);
+                }
+            }
+        };
+        let _ = std::fs::create_dir_all(out_dir);
+        let Some(model_idx) = rt.model else { return };
+        let Some(model) = self.characters.get(model_idx) else { return };
+        let Some(st) = rt.state.and_then(|p| model.states.get(&p)) else { return };
+        let Some(anim) = st.animation else { return };
+        let Some(bank) = self.banks.get(model.bank) else { return };
+        let Ok(pose) = bank.pose(anim as usize, rt.frame) else { return };
+
+        let mut report = String::new();
+        let _ = writeln!(report, "=== {tag} (model_idx={model_idx}, total_objects={}, pose_channels={}) ===", model.objects.len(), pose.channels.len());
+        let mut dumped_tex: HashSet<usize> = HashSet::new();
+        let mut seen_slots: HashSet<u16> = HashSet::new();
+
+        for c in &pose.channels {
+            if rt.hidden_channels.as_ref().is_some_and(|h| h.contains(&c.id)) {
+                continue;
+            }
+            let Some(mut obj) = c.object else { continue };
+            if let Some(&(_, rep)) = rt
+                .object_swaps
+                .as_deref()
+                .map_or(&[][..], |v| v.as_slice())
+                .iter()
+                .find(|&&(from, _)| from == obj)
+            {
+                obj = rep;
+            }
+            if !seen_slots.insert(obj) {
+                continue;
+            }
+            let Some(entry) = model.objects.get(obj as usize).copied().flatten() else { continue };
+            let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
+            let tris: usize = mesh.parts.iter().map(|p| p.corners.len() / 3).sum();
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for &v in &mesh.vertices {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let _ = writeln!(
+                report,
+                "SLOT {obj:3} (ch={:2}, parent={:?}) | ptr=0x{:x} | hash=0x{:08x} | verts={} tris={} | bones={} | look_at={} | rework={} refined={} | lo=({:.3},{:.3},{:.3}) hi=({:.3},{:.3},{:.3})",
+                c.id,
+                c.parent,
+                entry.mesh.offset,
+                mesh.content_hash,
+                mesh.vertices.len(),
+                tris,
+                mesh.bones.len(),
+                mesh.look_at,
+                mesh.rework.is_some(),
+                mesh.refined.is_some(),
+                lo.x, lo.y, lo.z, hi.x, hi.y, hi.z
+            );
+            // Per-bone vertex bounding boxes
+            if !mesh.bones.is_empty() {
+                let mut b_lo = vec![Vec3::splat(f32::INFINITY); mesh.bones.len()];
+                let mut b_hi = vec![Vec3::splat(f32::NEG_INFINITY); mesh.bones.len()];
+                let mut b_cnt = vec![0usize; mesh.bones.len()];
+                for (vi, ws) in mesh.weights.iter().enumerate() {
+                    let p = mesh.vertices[vi];
+                    for &(bi, w) in ws {
+                        if w > 0.15 && (bi as usize) < mesh.bones.len() {
+                            b_lo[bi as usize] = b_lo[bi as usize].min(p);
+                            b_hi[bi as usize] = b_hi[bi as usize].max(p);
+                            b_cnt[bi as usize] += 1;
+                        }
+                    }
+                }
+                for bi in 0..mesh.bones.len() {
+                    if b_cnt[bi] > 0 {
+                        let _ = writeln!(
+                            report,
+                            "    bone[{bi:2}]: verts={:4} lo=({:+.3},{:+.3},{:+.3}) hi=({:+.3},{:+.3},{:+.3})",
+                            b_cnt[bi], b_lo[bi].x, b_lo[bi].y, b_lo[bi].z, b_hi[bi].x, b_hi[bi].y, b_hi[bi].z
+                        );
+                    }
+                }
+            }
+            for (pi, part) in mesh.parts.iter().enumerate() {
+                let mat = scene.materials.get(part.material);
+                let tex0 = mat
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map(|t| (l_idx_of(mat, 0), t.path.as_str(), t.data.width, t.data.height, t.transparent));
+                let tex1 = mat
+                    .and_then(|m| m.layers.get(1))
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map(|t| (l_idx_of(mat, 1), t.path.as_str(), t.data.width, t.data.height, t.transparent));
+                let anim_n = mat.map_or(0, |m| m.animation.len());
+                let additive = mat.is_some_and(|m| m.additive);
+                let cull = mat.is_none_or(|m| m.cull);
+                let modern_kind = mat.and_then(|m| m.modern.as_ref()).map(|k| format!("{k:?}"));
+                let mod_mat_kind = part
+                    .modern_material
+                    .and_then(|mi| scene.materials.get(mi))
+                    .and_then(|m| m.modern.as_ref())
+                    .map(|k| format!("{k:?}"));
+                let _ = writeln!(
+                    report,
+                    "  part[{pi}]: tris={:4} mat={} mod_mat={:?} additive={} cull={} unlit_add={} anim_frames={} tex0={:?} tex1={:?} modern={:?} mod_mat_kind={:?}",
+                    part.corners.len() / 3,
+                    part.material,
+                    part.modern_material,
+                    additive,
+                    cull,
+                    part.unlit_additive,
+                    anim_n,
+                    tex0,
+                    tex1,
+                    modern_kind,
+                    mod_mat_kind
+                );
+                // Dump original tex0 + animation frames as PNGs
+                if let Some(m) = mat {
+                    let mut tex_ids: Vec<(usize, String)> = Vec::new();
+                    for l in &m.layers {
+                        if let Some(ts) = scene.textures.get(l.texture) {
+                            tex_ids.push((l.texture, ts.path.clone()));
+                        }
+                    }
+                    for (fi, &(ti, _dur)) in m.animation.iter().enumerate() {
+                        if let Some(ts) = scene.textures.get(ti) {
+                            tex_ids.push((ti, format!("{}_frame{:02}", ts.path, fi)));
+                        }
+                    }
+                    for (tid, tname) in tex_ids {
+                        if dumped_tex.insert(tid) {
+                            if let Some(ts) = scene.textures.get(tid) {
+                                if let Some(mip0) = ts.data.mips.first() {
+                                    let clean: String = tname
+                                        .chars()
+                                        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+                                        .collect();
+                                    let p = out_dir.join(format!("{tag}_tex_{clean}.png"));
+                                    save_rgba_png_u8(&p, ts.data.width, ts.data.height, mip0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Export exact original 2003 OBJ + bone weights for Blender reference!
+            let obj_path = out_dir.join(format!("{tag}_slot{obj:03}_mesh.obj"));
+            let mut obj_s = String::new();
+            let _ = writeln!(obj_s, "# {tag} slot {obj} verts={} tris={} bones={}", mesh.vertices.len(), tris, mesh.bones.len());
+            for (vi, v) in mesh.vertices.iter().enumerate() {
+                let _ = writeln!(obj_s, "v {:.6} {:.6} {:.6}", v.x, v.y, v.z);
+                if let Some(ws) = mesh.weights.get(vi) {
+                    if !ws.is_empty() {
+                        let _ = write!(obj_s, "# bw {vi}");
+                        for &(bi, w) in ws {
+                            let _ = write!(obj_s, " {bi}:{w:.4}");
+                        }
+                        let _ = writeln!(obj_s);
+                    }
+                }
+            }
+            for n in &mesh.normals {
+                let _ = writeln!(obj_s, "vn {:.6} {:.6} {:.6}", n.x, n.y, n.z);
+            }
+            let mut vt_idx = 1usize;
+            for (pi, part) in mesh.parts.iter().enumerate() {
+                let tpath = scene
+                    .materials
+                    .get(part.material)
+                    .and_then(|m| m.layers.first())
+                    .and_then(|l| scene.textures.get(l.texture))
+                    .map_or("unknown", |t| t.path.as_str());
+                let _ = writeln!(obj_s, "g part_{pi}_{}", tpath.replace(['/', '.'], "_"));
+                for tri in part.corners.chunks_exact(3) {
+                    for &(_, uv0, _) in tri {
+                        let _ = writeln!(obj_s, "vt {:.6} {:.6}", uv0[0], 1.0 - uv0[1]);
+                    }
+                    let i0 = tri[0].0 as usize + 1;
+                    let i1 = tri[1].0 as usize + 1;
+                    let i2 = tri[2].0 as usize + 1;
+                    let _ = writeln!(
+                        obj_s,
+                        "f {i0}/{}/{i0} {i1}/{}/{i1} {i2}/{}/{i2}",
+                        vt_idx,
+                        vt_idx + 1,
+                        vt_idx + 2
+                    );
+                    vt_idx += 3;
+                }
+            }
+            let _ = std::fs::write(obj_path, obj_s);
+        }
+        let _ = std::fs::write(out_dir.join(format!("{tag}_info.txt")), report);
     }
 
     /// Advances the animations by `dt` seconds, for when no simulation does.
@@ -2258,21 +2589,42 @@ impl CharacterSceneData {
             let character = rt.transform.unwrap_or_else(|| Mat4::from_cols_array_2d(&model.transform));
             let char_pos = character.w_axis.truncate();
             let char_dist_sq = char_pos.distance_squared(eye);
-            let cull_r = self.model_radii.get(model_idx).copied().unwrap_or(16.0);
+            let char_scale = character
+                .x_axis
+                .truncate()
+                .length_squared()
+                .max(character.y_axis.truncate().length_squared())
+                .max(character.z_axis.truncate().length_squared())
+                .sqrt()
+                .max(1.0);
+            let mesh_r = self.model_radii.get(model_idx).copied().unwrap_or(16.0);
+            let anim_reach = self.model_anim_reach.get(model_idx).copied().unwrap_or(0.0);
+            let is_cine = rt.cine_anim.is_some();
+            // Cutscene tracks (`rt.cine_anim`) anchor `actor.transform` at `ref_transform`
+            // while animating channels up to 300+ units away (e.g. `intro_15` `cine_intro15_03b`
+            // places the Hoodlum airship & crew ~91u from the Fairy Council door `ref_transform`,
+            // directly in front of the camera while `ref_transform` sits behind the camera!).
+            // Large non-cutscene state offsets (e.g. `Tower_40` Reflux, `moor_19` Celoche,
+            // `NIN_m_Dirigeable`) also shift far from `char_pos` and must be evaluated after posing.
+            let has_large_anim_offset = is_cine || anim_reach * char_scale > 8.0;
+            let pre_cull_r = (mesh_r + anim_reach) * char_scale;
             let force_pose = force_pose_rts.is_some_and(|s| s.contains(&rt_idx));
             let tagged_rt = force_pose.then_some(rt_idx as u32);
             // Skip skeletal posing, CPU skinning, and GPU uploads for distant characters
             // sitting inside culled sectors or completely behind both main and reflection frustums
-            // (keeps all nearby actors within 20u for close point-light & sun shadows, and keeps
-            // Secret Finder targets posed behind walls in adjacent sectors for X-ray outlines).
-            if char_dist_sq > 20.0 * 20.0 {
+            // (keeps all nearby actors within 20u for close point-light & sun shadows, keeps
+            // Secret Finder targets posed behind walls in adjacent sectors for X-ray outlines,
+            // and never pre-culls `StartCine` tracks on their un-animated `ref_transform`).
+            if !is_cine && char_dist_sq > 20.0 * 20.0 {
                 if let Some((main_f, refl_f)) = cull_frustums {
-                    if !main_f.intersects_sphere(char_pos, cull_r) && !refl_f.is_some_and(|rf| rf.intersects_sphere(char_pos, cull_r)) {
+                    if !main_f.intersects_sphere(char_pos, pre_cull_r)
+                        && !refl_f.is_some_and(|rf| rf.intersects_sphere(char_pos, pre_cull_r))
+                    {
                         continue;
                     }
                 }
             }
-            if !force_pose && char_dist_sq > 45.0 * 45.0 {
+            if !force_pose && !has_large_anim_offset && char_dist_sq > 45.0 * 45.0 {
                 if let Some((env, vis)) = visibility {
                     if !env.is_point_visible_fast(vis, char_pos) {
                         continue;
@@ -2280,9 +2632,11 @@ impl CharacterSceneData {
                 }
             }
             let char_dist = char_dist_sq.sqrt();
-            let rework_lod_dist = (cull_r * 7.5).clamp(64.0, 160.0);
-            let use_rework_lod = modern && updated_models && char_dist < rework_lod_dist;
+            let rework_lod_dist = (mesh_r.clamp(6.0, 28.0) * 7.5).clamp(64.0, 160.0);
+            let mut eff_dist = char_dist;
+            let mut use_rework_lod = modern && updated_models && eff_dist < rework_lod_dist;
             let can_cache = pose_cache.is_some()
+                && !has_large_anim_offset
                 && self.model_cacheable.get(model_idx).copied().unwrap_or(false)
                 && rt.hidden_channels.is_none()
                 && rt.channel_overrides.is_none()
@@ -2385,11 +2739,6 @@ impl CharacterSceneData {
                     continue;
                 }
             }
-            let mut lit = self.lighting.at(char_pos);
-            if let Some((ambient, direction, color)) = rt.internal_light {
-                lit.add_own_light(ambient, direction, color);
-            }
-            let lit_gpu = gpu_skin.is_some().then(|| lit.pack_gpu());
             r3_sim::apply_channel_overrides_into(character, &scratch.pose, rt.channel_overrides.as_deref(), &mut scratch.channel_worlds);
             solve_matuvu_leg_ik(&scratch.pose, &mut scratch.channel_worlds);
             let (objects, morph_targets) = rt
@@ -2397,6 +2746,81 @@ impl CharacterSceneData {
                 .and_then(|p| model.object_tables.get(&p))
                 .map(|t| (&t.objects, &t.morph_targets))
                 .unwrap_or((&model.objects, &model.morph_targets));
+            let mut eff_pos = char_pos;
+            if has_large_anim_offset {
+                // Compute true posed world bounds across active object channels (fallback to all
+                // channels) so cutscene actors and large-offset animations use accurate frustum
+                // culling, close-up reworked/tessellation LOD distances, and local sector lighting!
+                let mut p_lo = Vec3::splat(f32::INFINITY);
+                let mut p_hi = Vec3::splat(f32::NEG_INFINITY);
+                for (ci, channel) in scratch.pose.channels.iter().enumerate() {
+                    if channel.object.is_none()
+                        || rt.hidden_channels.as_deref().is_some_and(|h| h.contains(&channel.id))
+                    {
+                        continue;
+                    }
+                    let wp = scratch.channel_worlds[ci].w_axis.truncate();
+                    if wp.is_finite() {
+                        p_lo = p_lo.min(wp);
+                        p_hi = p_hi.max(wp);
+                    }
+                }
+                for &(mesh_ci, _, link) in &scratch.pose.bone_links {
+                    let Some(mch) = scratch.pose.channels.get(mesh_ci) else { continue };
+                    if mch.object.is_none()
+                        || rt.hidden_channels.as_deref().is_some_and(|h| h.contains(&mch.id))
+                    {
+                        continue;
+                    }
+                    if let Some(wm) = scratch.channel_worlds.get(link) {
+                        let wp = wm.w_axis.truncate();
+                        if wp.is_finite() {
+                            p_lo = p_lo.min(wp);
+                            p_hi = p_hi.max(wp);
+                        }
+                    }
+                }
+                if !p_lo.x.is_finite() {
+                    for wm in &scratch.channel_worlds {
+                        let wp = wm.w_axis.truncate();
+                        if wp.is_finite() {
+                            p_lo = p_lo.min(wp);
+                            p_hi = p_hi.max(wp);
+                        }
+                    }
+                }
+                if p_lo.x.is_finite() {
+                    let posed_pos = (p_lo + p_hi) * 0.5;
+                    let posed_r = (p_hi - p_lo).length() * 0.5 + mesh_r * char_scale;
+                    let posed_dist_sq = posed_pos.distance_squared(eye);
+                    if posed_dist_sq > 20.0 * 20.0 {
+                        if let Some((main_f, refl_f)) = cull_frustums {
+                            if !main_f.intersects_sphere(posed_pos, posed_r)
+                                && !refl_f.is_some_and(|rf| rf.intersects_sphere(posed_pos, posed_r))
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    if !force_pose && !is_cine && posed_dist_sq > 45.0 * 45.0 {
+                        if let Some((env, vis)) = visibility {
+                            if !env.is_point_visible_fast(vis, posed_pos) {
+                                continue;
+                            }
+                        }
+                    }
+                    if is_cine || posed_pos.distance_squared(char_pos) > 4.0 * 4.0 {
+                        eff_pos = posed_pos;
+                    }
+                    eff_dist = posed_dist_sq.sqrt();
+                    use_rework_lod = modern && updated_models && eff_dist < rework_lod_dist;
+                }
+            }
+            let mut lit = self.lighting.at(eff_pos);
+            if let Some((ambient, direction, color)) = rt.internal_light {
+                lit.add_own_light(ambient, direction, color);
+            }
+            let lit_gpu = gpu_skin.is_some().then(|| lit.pack_gpu());
             for (ci, channel) in scratch.pose.channels.iter().enumerate() {
                 if rt.hidden_channels.as_deref().is_some_and(|h| h.contains(&channel.id)) {
                     continue;
@@ -2439,7 +2863,7 @@ impl CharacterSceneData {
                     .then_some(())
                     .and_then(|()| mesh.refined.as_ref());
                 // Use high-poly procedural gem/bubble meshes within 58u (compact base mesh beyond).
-                let use_modern_mesh = (use_rework.is_none() && use_refined.is_none() && modern && updated_models && char_dist < 58.0)
+                let use_modern_mesh = (use_rework.is_none() && use_refined.is_none() && modern && updated_models && eff_dist < 58.0)
                     .then_some(())
                     .and_then(|()| mesh.modern_mesh.as_ref());
                 let has_active_morph = !channel.morphs.is_empty()
@@ -2597,7 +3021,7 @@ impl CharacterSceneData {
                                 false,
                             ),
                         };
-                        let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, char_dist).min(max_subdiv);
+                        let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, eff_dist).min(max_subdiv);
                         if subdiv == 1 || !active_parts.iter().any(|p| p.smoothable) {
                             let bone_base = batch.bones.len() as u32;
                             let (bone_count, skin_flags) = if !is_skinned || active_weights_empty {
@@ -2923,7 +3347,7 @@ impl CharacterSceneData {
                         3u32,
                     ),
                 };
-                let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, char_dist).min(max_subdiv);
+                let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, eff_dist).min(max_subdiv);
                 let mut plain_lit_ready = false;
                 let mut plain_norm_ready = false;
                 if subdiv > 1 {
@@ -3088,14 +3512,14 @@ impl CharacterSceneData {
                             * (1.0 / 3.0);
                         let lum_center = raw_object.w_axis.truncate();
                         let r_base = half_r * scale;
-                        if r_base > 0.01 && char_dist < 55.0 {
+                        if r_base > 0.01 && eff_dist < 55.0 {
                             if let Some(inner) = self.lum_sphere_inner.as_ref() {
                                 emit_volumetric_lum_shells(
                                     lum_center,
                                     r_base,
                                     core_uv,
                                     eye,
-                                    char_dist,
+                                    eff_dist,
                                     inner,
                                     vertices,
                                     &mut center,
@@ -3915,5 +4339,237 @@ mod tests {
         assert!(size.x > 0.6 && size.y > 0.6 && size.z > 0.6, "Lum shells must span all 3 axes, got {size:?}");
         let top_lit = verts.iter().map(|v| v.to_vertex()).any(|v| v.position[2] > center_pt.z + 0.1 && v.color[0] > 0.8);
         assert!(top_lit, "top hemisphere facing overhead camera must glow brightly");
+    }
+
+    #[test]
+    fn intro_15_airship_cutscene_stays_visible_and_high_lod() {
+        use egui_wgpu::wgpu;
+
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("issue2_intro15_airship_test"),
+            required_features: optional_hdr,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        })) else {
+            return;
+        };
+
+        let shot_out = std::env::var_os("ISSUE2_SHOT_OUT").map(std::path::PathBuf::from);
+        let size = if shot_out.is_some() { (1280, 720) } else { (320, 180) };
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("issue2_intro15_target"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = super::super::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let level = Level::load(&dir, "intro_15").expect("load intro_15");
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).expect("intro_15 geo");
+        let modern = ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+            }
+        };
+        let chars = Characters::read(&level).expect("intro_15 chars");
+        let ai = Arc::new(r3_data::level::ai::Ai::read(&level).expect("intro_15 ai"));
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).expect("intro_15 sectors");
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        data.characters = CharacterSceneData::build(&level, chars.clone(), &mut data, &modern, &mut lookup);
+        data.environment = crate::render::environment::Environment::new(&sectors);
+        data.world = Some(r3_sim::World::new(&level, ai, &chars));
+        let has_rework_dirigible_tex = data
+            .textures
+            .iter()
+            .any(|t| t.path == "procedural/hoodlum_dirigible_albedo.gf");
+
+        let mut scene = crate::render::LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+        scene.set_updated_models(&device, &queue, &mut renderer, true);
+        renderer.cancel_era_transition();
+
+        // Advance past intro_15 opening cutscene cleanly, then trigger the Fairy Council
+        // door sequence (`FRG_SwitchSwap_01` -> `cine_intro15_03a` -> `cine_intro15_03b`).
+        if let Some(w) = scene.world_mut() {
+            for name in ["NIN_ODA_MultiCineTextLcher_I2", "NIN_m_MurfyIntro15_I1"] {
+                if let Some(aid) = w.find(name) {
+                    w.actors[aid].active = false;
+                }
+            }
+        }
+        let mut cam = crate::render::FlyCamera::new(Vec3::new(370.0, 80.0, 10.0), 0.0, 0.0);
+        for _ in 0..5 {
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+        }
+        if let Some(w) = scene.world_mut() {
+            w.end_cine("");
+            if let Some(ray) = w.main_actor {
+                w.actors[ray].set_position(Vec3::new(370.0, 80.0, 8.0));
+            }
+            if let Some(trig) = w.find("FRG_SwitchSwap_01") {
+                w.actors[trig].custom_bits |= 1u64 << 32;
+            }
+        }
+
+        // Step through `cine_intro15_03b` and verify the airship & crew are visible from
+        // the very beginning of the approach (`tick 5`) through close-up (`tick 110`), even
+        // while their cutscene `ref_transform` sits 44..82u BEHIND the camera at `(378.1, 87.4, 7.5)`.
+        let count_airship_region = |scene: &crate::render::LevelScene| -> (usize, u32, u32) {
+            let mut count = 0usize;
+            let mut total_tris = 0u32;
+            let mut max_draw_tris = 0u32;
+            for d in &scene.draws {
+                if d.dynamic
+                    && d.center.x > 275.0
+                    && d.center.x < 318.0
+                    && d.center.y > 45.0
+                    && d.center.y < 90.0
+                    && d.center.z > 10.0
+                    && d.center.z < 55.0
+                {
+                    let tris = (d.vertices.end - d.vertices.start) / 3;
+                    count += 1;
+                    total_tris += tris;
+                    max_draw_tris = max_draw_tris.max(tris);
+                }
+            }
+            (count, total_tris, max_draw_tris)
+        };
+        let mut early_03b_stats: Option<(usize, u32, u32)> = None;
+        let mut reached_03b = false;
+        let mut ticks_in_03b = 0usize;
+        for _ in 0..1400 {
+            if let Some(w) = scene.world() {
+                if let Some((eye, tgt, _)) = w.camera_view() {
+                    if eye.distance(tgt) > 0.1 {
+                        cam = crate::render::FlyCamera::looking_at_with_up(eye, tgt, w.camera_up());
+                    }
+                }
+            }
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+            if scene.world().is_some_and(|w| w.cine.is_playing("cine_intro15_03b")) {
+                ticks_in_03b += 1;
+                if ticks_in_03b == 5 {
+                    early_03b_stats = Some(count_airship_region(&scene));
+                }
+                if ticks_in_03b >= 110 {
+                    reached_03b = true;
+                    break;
+                }
+            }
+        }
+        assert!(reached_03b, "intro_15 must enter cine_intro15_03b after FRG_SwitchSwap_01");
+        let (early_draws, early_tris, early_max_tris) = early_03b_stats.expect("early cine_intro15_03b sample");
+        assert!(
+            early_draws >= 4 && early_max_tris >= 3_200,
+            "airship & crew must already be visible at start of cine_intro15_03b (draws={early_draws}, total_tris={early_tris}, max_draw_tris={early_max_tris})"
+        );
+        if let Some(w) = scene.world() {
+            if let Some((eye, tgt, _)) = w.camera_view() {
+                cam = crate::render::FlyCamera::looking_at_with_up(eye, tgt, w.camera_up());
+            }
+        }
+        // Final pose & render with the exact live `cine_intro15_03b` camera!
+        scene.update_characters(&device, &queue, 0.0, &cam, false);
+
+        let (airship_region_draws, airship_tris, max_single_draw_tris) = count_airship_region(&scene);
+        eprintln!(
+            "cine_intro15_03b cam=({:.1},{:.1},{:.1}) fwd=({:.2},{:.2},{:.2}) rework_dirigible_tex={} early=({},{},{}) mid=({},{},{})",
+            cam.position.x,
+            cam.position.y,
+            cam.position.z,
+            cam.forward().x,
+            cam.forward().y,
+            cam.forward().z,
+            has_rework_dirigible_tex,
+            early_draws,
+            early_tris,
+            early_max_tris,
+            airship_region_draws,
+            airship_tris,
+            max_single_draw_tris,
+        );
+
+        let mut u = crate::render::CameraUniform {
+            view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+            eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+            time: [2.0, 1.0, 0.0, 0.0],
+            fog_color: [0.0; 4],
+            fog: [0.0; 4],
+            background: [0.12, 0.16, 0.28, 1.0],
+            clip: [0.0; 4],
+            wind: crate::render::wind::WindUniform::CALM,
+            water_boxes: [[0.0; 4]; 4],
+            water_zs: [-1.0e9; 4],
+            water_mask_rect: [0.0; 4],
+        };
+        u.set_fog(scene.fog_at(cam.position));
+        let wi = crate::render::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+        let mut enc = device.create_command_encoder(&Default::default());
+        let pre = renderer.draw(
+            &device,
+            &queue,
+            &mut enc,
+            &view,
+            size,
+            &scene,
+            &u,
+            &wi,
+            crate::render::post::PostOverrides::default(),
+        );
+        queue.submit(pre.into_iter().chain([enc.finish()]));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(p) = shot_out {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            crate::capture::save_png(&device, &queue, &tex, &p).expect("save intro_15 airship shot");
+        }
+
+        assert!(
+            airship_region_draws >= 4,
+            "Hoodlum airship (`NIN_m_Dirigeable_I3`) and its 3 crew Hoodlums must NOT be frustum-culled during cine_intro15_03b (got {} draws, {} tris)",
+            airship_region_draws,
+            airship_tris,
+        );
+        assert!(
+            max_single_draw_tris >= 3_200,
+            "NIN_m_Dirigeable_I3 must render at full close-up reworked LOD (~4,042 tris) during cine_intro15_03b (got max draw {max_single_draw_tris} tris; total {airship_tris})",
+        );
     }
 }

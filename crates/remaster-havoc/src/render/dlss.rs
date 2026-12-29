@@ -1070,10 +1070,28 @@ mod vulkan_ngx {
     }
 
     fn discover_dlss_dir() -> Option<PathBuf> {
+        static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| discover_dlss_dir_uncached())
+            .clone()
+    }
+
+    fn discover_dlss_dir_uncached() -> Option<PathBuf> {
         let mut direct: Vec<PathBuf> = Vec::new();
         if let Ok(env_dir) = std::env::var("REMASTER_HAVOC_DLSS_DIR") {
             if !env_dir.trim().is_empty() {
                 direct.push(PathBuf::from(env_dir));
+            }
+        }
+        // Check persisted discovery cache first (0.05 ms vs ~800 ms recursive filesystem scan).
+        let cache_hint_path = ngx_cache_dir().join("dlss_dir.txt");
+        if let Ok(raw) = std::fs::read_to_string(&cache_hint_path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if has_dlss_so(&p) {
+                    return Some(p);
+                }
             }
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -1150,7 +1168,14 @@ mod vulkan_ngx {
                 }
             }
         }
-        best.map(|(dir, _)| dir)
+        let found = best.map(|(dir, _)| dir);
+        if let Some(ref dir) = found {
+            if let Some(parent) = cache_hint_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&cache_hint_path, dir.to_string_lossy().as_bytes());
+        }
+        found
     }
 
     fn ngx_cache_dir() -> PathBuf {
@@ -1355,6 +1380,11 @@ mod vulkan_ngx {
         _search_path: Vec<WChar>,
     }
 
+    // SAFETY: `NgxRuntime` exclusively owns its NGX parameter/feature pointers and cloned
+    // Vulkan device handle; it is constructed on the background `renderer-init` thread and
+    // moved once to the main render thread before any frame accesses or drops it.
+    unsafe impl Send for NgxRuntime {}
+
     impl NgxRuntime {
         pub fn init(device: &wgpu::Device) -> Option<Self> {
             let fns = match ngx_fns() {
@@ -1403,34 +1433,6 @@ mod vulkan_ngx {
                 },
             };
 
-            if let Some(get_reqs) = fns.get_feature_reqs {
-                let disc = NvsdkNgxFeatureDiscoveryInfo {
-                    sdk_version: NGX_SDK_VERSION,
-                    feature_id: NGX_FEATURE_SUPER_SAMPLING,
-                    identifier: NvsdkNgxApplicationIdentifier {
-                        identifier_type: NGX_IDENTIFIER_PROJECT_ID,
-                        project_desc: NvsdkNgxProjectIdDescription {
-                            project_id: PROJECT_ID.as_ptr(),
-                            engine_type: NGX_ENGINE_CUSTOM,
-                            engine_version: ENGINE_VERSION.as_ptr(),
-                        },
-                    },
-                    application_data_path: data_w.as_ptr(),
-                    feature_info: &common,
-                };
-                let mut req = NvsdkNgxFeatureRequirement {
-                    feature_supported: -1,
-                    min_hw_architecture: 0,
-                    min_os_version: [0; 255],
-                };
-                let rc = unsafe { get_reqs(raw_inst, raw_phys, &disc, &mut req) };
-                log::info!(
-                    "DLSS (Vulkan NGX): GetFeatureRequirements rc={rc:#x}, supported={:#x}, min_arch={}",
-                    req.feature_supported,
-                    req.min_hw_architecture
-                );
-            }
-
             let rc_init = unsafe {
                 (fns.init_project_id_ext)(
                     PROJECT_ID.as_ptr(),
@@ -1447,6 +1449,33 @@ mod vulkan_ngx {
                 )
             };
             if rc_init != NGX_SUCCESS {
+                if let Some(get_reqs) = fns.get_feature_reqs {
+                    let disc = NvsdkNgxFeatureDiscoveryInfo {
+                        sdk_version: NGX_SDK_VERSION,
+                        feature_id: NGX_FEATURE_SUPER_SAMPLING,
+                        identifier: NvsdkNgxApplicationIdentifier {
+                            identifier_type: NGX_IDENTIFIER_PROJECT_ID,
+                            project_desc: NvsdkNgxProjectIdDescription {
+                                project_id: PROJECT_ID.as_ptr(),
+                                engine_type: NGX_ENGINE_CUSTOM,
+                                engine_version: ENGINE_VERSION.as_ptr(),
+                            },
+                        },
+                        application_data_path: data_w.as_ptr(),
+                        feature_info: &common,
+                    };
+                    let mut req = NvsdkNgxFeatureRequirement {
+                        feature_supported: -1,
+                        min_hw_architecture: 0,
+                        min_os_version: [0; 255],
+                    };
+                    let rc = unsafe { get_reqs(raw_inst, raw_phys, &disc, &mut req) };
+                    log::info!(
+                        "DLSS (Vulkan NGX): GetFeatureRequirements rc={rc:#x}, supported={:#x}, min_arch={}",
+                        req.feature_supported,
+                        req.min_hw_architecture
+                    );
+                }
                 log::warn!("DLSS (Vulkan NGX): Init_ProjectID_Ext failed: {rc_init:#x}");
                 return None;
             }

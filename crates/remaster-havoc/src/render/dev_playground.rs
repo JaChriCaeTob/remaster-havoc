@@ -3262,6 +3262,15 @@ mod tests {
         };
         let (data, _cam) = build_dev_playground(&dir, &modern, &mesh_rework, &mut |_| dummy())
             .expect("build_dev_playground must succeed");
+        if std::env::var_os("DUMP_DEV_BAYS").is_some() {
+            for b in &data.dev_showcase {
+                eprintln!(
+                    "BAY #{:3} | R{} | {:34} | {:10} | {:24} | orig={:5} mod={:5} | sz={:.2}x{:.2}x{:.2} | {:?}",
+                    b.bay, b.row, b.title, b.donor_level, b.internal_name,
+                    b.orig_tris, b.modern_tris, b.size.x, b.size.y, b.size.z, b.status
+                );
+            }
+        }
         assert!(data.dev_showcase.len() >= 100, "expected full multi-row Rayman 3 model roster, got {}", data.dev_showcase.len());
         let upgraded_count = data.dev_showcase.iter().filter(|i| i.status == UpgradeStatus::BuiltIn).count();
         assert!(upgraded_count >= 25, "expected remastered props, weapons, vehicles, critters & Loop-subdiv PBR heroes upgraded, got {upgraded_count}");
@@ -3829,6 +3838,145 @@ mod tests {
             snap_suit("Vortex Tornado Fist", Vec3::new(-0.58, -1.25, 0.32), Vec3::new(0.0, 0.0, 0.02), true, true, "11_gear_vortex.png");
             snap_suit("Vortex Tornado Fist", Vec3::new(-0.58, -1.25, 0.32), Vec3::new(0.0, 0.0, 0.02), false, false, "11b_gear_vortex_classic.png");
             snap_suit("Throttle Copter Rotor", Vec3::new(-0.65, -2.25, 0.55), Vec3::new(0.0, 0.0, 0.10), true, true, "12_gear_rotor.png");
+        }
+    }
+
+    #[test]
+    fn sprint24_dump_reference_pack() {
+        let Some(out_root) = std::env::var_os("SPRINT24_DUMP_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
+            label: Some("sprint24_dump"),
+            required_features: optional_hdr,
+            required_limits: egui_wgpu::wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: egui_wgpu::wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        })) else {
+            return;
+        };
+        let size = (768u32, 576u32);
+        let fmt = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&egui_wgpu::wgpu::TextureDescriptor {
+            label: Some("sprint24_target"),
+            size: egui_wgpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: egui_wgpu::wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: egui_wgpu::wgpu::TextureUsages::RENDER_ATTACHMENT | egui_wgpu::wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = super::super::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let modern = ModernMaterials::load(Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup {
+                source: None,
+                images: Some(vec![Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+            }
+        };
+
+        let (data, _) = build_dev_playground(&dir, &modern, &MeshReworkIndex::default(), &mut lookup).expect("dev playground");
+        let target_bays: &[usize] = &[
+            33, 37, 38, 58, 66, 69, 73, 85, 86, 87, 89, 90, 91, 97, 99, 102, 103, 104, 105, 106, 107, 108, 111, 115,
+        ];
+        let ref_dir = out_root.join("ref");
+        let shot_dir = out_root.join("shots");
+        let _ = std::fs::create_dir_all(&ref_dir);
+        let _ = std::fs::create_dir_all(&shot_dir);
+
+        let dump_refs = std::env::var_os("SPRINT24_ONLY_SHOTS").is_none();
+        if dump_refs {
+            for &bnum in target_bays {
+                if let Some(item) = data.dev_showcase.iter().find(|b| b.bay == bnum) {
+                    if let Some(rt_idx) = item.runtime_index {
+                        let tag = format!("bay_{bnum:03}_{}", item.internal_name);
+                        data.characters.dump_runtime_reference(
+                            &data.dev_showcase_runtimes[rt_idx],
+                            &data,
+                            &ref_dir,
+                            &tag,
+                        );
+                    }
+                }
+            }
+        }
+
+        let bays_snap = data.dev_showcase.clone();
+        let mut scene = super::super::LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_character_ai(false);
+
+        let look_at = |eye: Vec3, tgt: Vec3| -> FlyCamera {
+            let d = (tgt - eye).normalize();
+            FlyCamera::new(eye, d.y.atan2(d.x), d.z.clamp(-0.99, 0.99).asin())
+        };
+        let filter_bays: Option<Vec<usize>> = std::env::var("SPRINT24_BAYS")
+            .ok()
+            .map(|s| s.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).collect());
+        let dt_val: f32 = std::env::var("SPRINT24_DT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+
+        for &bnum in target_bays {
+            if let Some(ref flt) = filter_bays {
+                if !flt.contains(&bnum) {
+                    continue;
+                }
+            }
+            let Some(bay) = bays_snap.iter().find(|b| b.bay == bnum) else { continue };
+            let c = look_at(bay.inspect_eye, bay.focus);
+            scene.set_modern(&device, &queue, &mut renderer, true);
+            scene.set_updated_models(&device, &queue, &mut renderer, true);
+            renderer.cancel_era_transition();
+            scene.update_characters(&device, &queue, dt_val, &c, false);
+            let mut u = super::super::CameraUniform {
+                view_proj: c.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                eye: [c.position.x, c.position.y, c.position.z, 1.0],
+                time: [1.5 + dt_val, 1.0, 0.0, 0.0],
+                fog_color: [0.0; 4],
+                fog: [0.0; 4],
+                background: [0.64, 0.75, 0.88, 1.0],
+                clip: [0.0; 4],
+                wind: super::super::wind::WindUniform::CALM,
+                water_boxes: [[0.0; 4]; 4],
+                water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
+            };
+            u.set_fog(scene.fog_at(c.position));
+            let wi = super::super::water::WaterInput { focus: c.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+            let mut enc = device.create_command_encoder(&Default::default());
+            let pre = renderer.draw(&device, &queue, &mut enc, &view, size, &scene, &u, &wi, super::super::post::PostOverrides::default());
+            queue.submit(pre.into_iter().chain([enc.finish()]));
+            let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+            let out_p = shot_dir.join(format!("bay_{bnum:03}_modern.png"));
+            crate::capture::save_png(&device, &queue, &tex, &out_p).expect("save sprint24 shot");
+            eprintln!("Captured bay #{bnum:03} ({}) -> {}", bay.title, out_p.display());
         }
     }
 }

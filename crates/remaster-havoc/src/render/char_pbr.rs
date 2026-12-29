@@ -65,8 +65,15 @@ pub enum MatKind {
     MetalBrassGold,
     /// Hand-hewn rough wood grain (Slapdash paddle, Hoodboom stilts, Grim Keeper shield).
     WoodHewn,
-    /// Organic semi-glossy chitin shell or fish scales (Crab, Turtle, Piranha, Bayou Fish, Water Bug).
+    /// Organic semi-glossy chitin shell or fish scales (Turtle, Piranha, Bayou Fish, Water Bug).
     ChitinShell,
+    /// Wet calcified crustacean carapace (Ninja Crab): micro-pitted speckled shell relief,
+    /// glossy wet clearcoat (`roughness 0.18..0.28`) on shell crests, matte `0.62` in joint
+    /// creases, and subtle marine pearlescent rim sheen.
+    CrabChitin,
+    /// Glossy overlapping bird/crow feather plumage (`Zozio`): directional V-barbed feather
+    /// micro-normals with matte under-plumage roughness (`0.84..0.90`) driving 3D shell feather fur.
+    FeatherPlumage,
     /// Directional shaggy fur normals (roughness ~0.90; drives roughness-masked 3D shell fur).
     FurCoat,
     /// Directional silky hair, dreadlock, mane or feather strands.
@@ -626,6 +633,39 @@ fn eval_surface_material(kind: MatKind, u: f32, v: f32, intensity: f32, base_lum
             (nx, ny, 0.09, rough, alb, 0.0)
         }
 
+        MatKind::CrabChitin => {
+            // Wet calcified crustacean crab carapace (Bay #89 Ninja Crab):
+            // micro-pitted speckled shell relief, glossy wet clearcoat (`roughness 0.18..0.28`)
+            // on raised shell crests, smoothly dropping to matte `0.58..0.64` in dark joint creases!
+            let (pit, dx1, dy1, cid) = voronoi_dome_grad(u * 112.0, v * 112.0, 0.84);
+            let (calc, dx2, dy2, cid2) = voronoi_dome_grad(u * 48.0 + 4.1, v * 48.0 + 9.7, 0.78);
+            let (mottle, dx3, dy3) = fbm2_grad(u * 24.0, v * 24.0);
+            let crest = smoothstep(0.16, 0.48, base_luma);
+            let nx = (dx1 * 0.11 + dx2 * 0.085 + dx3 * 0.045) * s * (0.40 + 0.60 * crest);
+            let ny = (dy1 * 0.11 + dy2 * 0.085 + dy3 * 0.045) * s * (0.40 + 0.60 * crest);
+            let rough = (0.62 - crest * 0.40 + (1.0 - pit) * 0.06 + (mottle - 0.5) * 0.05).clamp(0.18, 0.64);
+            // `metallic = 0.105` on shell crests triggers wet chitin clearcoat + marine rim sheen!
+            let met = 0.105 * crest;
+            let speckle = smoothstep(0.76, 0.96, cid2) * 0.06;
+            let alb = 0.945 + calc * 0.055 + pit * 0.030 + speckle + (cid - 0.5) * 0.025;
+            (nx, ny, met, rough, alb, 0.0)
+        }
+
+        MatKind::FeatherPlumage => {
+            // Glossy overlapping crow/bird plumage (Bay #97 Zozio):
+            // overlapping scalloped feather silhouettes + V-barbed rachis/barbule normals,
+            // with matte root roughness (`0.84..0.90`) driving 3D GPU shell feather-fur!
+            let row = (v * 52.0).floor() as i32;
+            let u_st = u * 44.0 + if (row & 1) == 0 { 0.0 } else { 0.5 };
+            let (plume, dx1, dy1, cid) = voronoi_dome_grad(u_st, v * 52.0, 0.36);
+            let (barb, dx2, dy2) = fbm2_grad(u * 180.0 + v * 48.0, v * 28.0);
+            let nx = (dx1 * 0.22 + dx2 * 0.18) * s;
+            let ny = (dy1 * 0.20 + dy2 * 0.09) * s;
+            let rough = (0.86 + (1.0 - plume) * 0.05 + (barb - 0.5) * 0.04).clamp(0.81, 0.93);
+            let alb = 0.93 + plume * 0.09 + (barb - 0.5) * 0.05 + (cid - 0.5) * 0.03;
+            (nx, ny, 0.0, rough, alb, 0.0)
+        }
+
         MatKind::FurCoat => {
             // Multi-scale combed shaggy hair clumping + individual hair strand micro-grooves
             // + high roughness (`0.86..0.95`) driving roughness-masked 3D GPU shell fur!
@@ -731,6 +771,12 @@ fn target_pbr_resolution(key: &str, sw: usize, sh: usize) -> u32 {
         | "razoff_gun"
         | "masterperso"
         | "muddy"
+        | "ninjacrab"
+        | "zozio"
+        | "glute"
+        | "mouse_body"
+        | "flab_body"
+        | "ludivine"
         | "piranha"
         | "toad"
         | "tortue"
@@ -1042,6 +1088,7 @@ fn synthesize_char_pbr_pair_opts(
                         let sharp_strength = match sample.kind {
                             MatKind::SkinSoft | MatKind::SkinAmphibian | MatKind::TeethMouth => 0.18,
                             MatKind::EyeGloss => 0.34,
+                            MatKind::CrabChitin | MatKind::FeatherPlumage => 0.35,
                             MatKind::BurlapCloth | MatKind::Stitching | MatKind::VelvetCloth | MatKind::Leather => 0.36,
                             MatKind::MetalIron | MatKind::Chainmail | MatKind::MetalBrassGold | MatKind::WoodHewn | MatKind::StoneCarved => 0.38,
                             _ => 0.30,
@@ -1086,6 +1133,7 @@ fn synthesize_char_pbr_pair_opts(
                                 | MatKind::SkinSoft
                                 | MatKind::SkinAmphibian
                                 | MatKind::ChitinShell
+                                | MatKind::CrabChitin
                                 | MatKind::IceCrystal
                                 | MatKind::SnowPacked => 0.86,
                                 _ => 0.50,

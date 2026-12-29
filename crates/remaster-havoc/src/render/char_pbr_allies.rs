@@ -33,11 +33,20 @@ const TEENMOUT_FUR: FurLook = FurLook {
 };
 
 const FLAB_FUR: FurLook = FurLook {
-    length: 0.052,
-    density: 56.0,
-    taper: 1.60,
-    droop: 0.008,
-    tip_tint: [0.24, 0.56, 0.68],
+    length: 0.062,
+    density: 54.0,
+    taper: 1.62,
+    droop: 0.010,
+    tip_tint: [0.22, 0.60, 0.74],
+    layers: 10,
+};
+
+const GLUTE_FUR: FurLook = FurLook {
+    length: 0.028,
+    density: 72.0,
+    taper: 1.62,
+    droop: 0.003,
+    tip_tint: [0.34, 0.76, 0.96],
     layers: 8,
 };
 
@@ -99,33 +108,21 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         },
         "charact/flab_body.gf" => CharPbrSpec {
             key: "flab_body",
-            normal_strength: 0.95,
-            sss: 0.52,
+            normal_strength: 0.98,
+            sss: 0.54,
             sss_tint: [0.0, 0.0, 0.0],
             fur: Some(FLAB_FUR),
             vertex_detail_scale: None,
-            classify: |u, v, rgb, _| {
-                if u > 0.35 && v > 0.14 && rgb[0] > rgb[2] * 1.18 {
-                    MatSample::new(MatKind::SkinSoft, 0.55)
-                } else {
-                    MatSample::new(MatKind::FurCoat, 0.85)
-                }
-            },
+            classify: classify_flabar,
         },
         "charact/glute.gf" => CharPbrSpec {
             key: "glute",
-            normal_strength: 0.78,
-            sss: 0.62,
+            normal_strength: 0.88,
+            sss: 0.56,
             sss_tint: [0.0, 0.0, 0.0],
-            fur: None,
+            fur: Some(GLUTE_FUR),
             vertex_detail_scale: None,
-            classify: |u, v, rgb, _| {
-                if u < 0.34 && (0.28..0.54).contains(&v) && is_white_eye_pixel(rgb) {
-                    MatSample::eye()
-                } else {
-                    MatSample::with_intensity(MatKind::SkinAmphibian, 0.68, 0.78)
-                }
-            },
+            classify: classify_glute,
         },
         "charact/dwarf_body.gf" => CharPbrSpec {
             key: "dwarf_body",
@@ -211,8 +208,8 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         // =====================================================================
         "charact/ludivine.gf" => CharPbrSpec {
             key: "ludivine",
-            normal_strength: 0.92,
-            sss: 0.62,
+            normal_strength: 0.96,
+            sss: 0.66,
             sss_tint: [0.0, 0.0, 0.0],
             fur: None,
             vertex_detail_scale: None,
@@ -656,26 +653,85 @@ fn classify_andre(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
     MatSample::new(MatKind::FurCoat, 0.92)
 }
 
+fn classify_glute(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
+    // Glossy eyes + pupils (`u < 0.31, v 0.42..0.61`) — strictly fur-free!
+    if u < 0.31 && (0.42..0.61).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.24) {
+        return MatSample::eye();
+    }
+    // Smooth glossy yellow-amber keratin beak (`v < 0.43`) — strictly fur-free!
+    if v < 0.43 && rgb[0] > 0.42 && rgb[0] > rgb[2] * 1.28 {
+        return MatSample::new(MatKind::TeethMouth, 0.42);
+    }
+    // Webbed orange-yellow feet & tail tip (`v >= 0.52`) — strictly fur-free!
+    if v >= 0.52 && rgb[0] > 0.38 && rgb[0] > rgb[2] * 1.25 {
+        return MatSample::new(MatKind::SkinSoft, 0.48);
+    }
+    // Soft downy blue-teal body, head crest & striped tail -> 3D GPU shell fur!
+    MatSample::new(MatKind::FurCoat, 0.88)
+}
+
+fn classify_flabar(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
+    // Glossy dark-blue-rimmed eye (`u > 0.84, v 0.58..0.72`) — strictly fur-free!
+    if u > 0.84 && (0.58..0.72).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.24) {
+        return MatSample::eye();
+    }
+    // Enamel claw/tooth tip (`u 0.36..0.46, v < 0.14`) — strictly fur-free!
+    if (0.36..0.46).contains(&u) && v < 0.14 && luma(rgb) > 0.48 {
+        return MatSample::new(MatKind::TeethMouth, 0.45);
+    }
+    // Ribbed dark-brown keratin horns (`u 0.51..0.82, v 0.42..0.78`) — strictly fur-free!
+    if (0.51..0.82).contains(&u) && (0.42..0.78).contains(&v) && rgb[2] < rgb[0] + 0.08 && !(rgb[0] > 0.62 && rgb[1] > 0.38 && rgb[2] < 0.35) {
+        return MatSample::new(MatKind::Leather, 1.08);
+    }
+    // Warm spotted orange-peach face (`u > 0.79, v > 0.51`) & limbs/paws — strictly fur-free!
+    if (u > 0.79 && v > 0.51 && rgb[0] > rgb[2] * 1.12)
+        || ((0.36..0.76).contains(&u) && v < 0.83 && rgb[0] > rgb[2] * 1.14)
+    {
+        return MatSample::new(MatKind::SkinSoft, 0.52);
+    }
+    // Lush deep-teal shaggy pelt -> 3D GPU shell fur!
+    MatSample::new(MatKind::FurCoat, 0.96)
+}
+
 fn classify_ludivine(u: f32, v: f32, rgb: [f32; 3], _a: f32) -> MatSample {
-    // Bottom-left golden crown (`u < 0.52, v >= 0.74`)
+    // Glossy fairy eyes on bottom-right face (`u 0.600..0.668, v 0.760..0.818`, vivid blue iris + dark pupil)
+    if (0.600..0.668).contains(&u)
+        && (0.760..0.818).contains(&v)
+        && (rgb[2] > rgb[0] + 0.08 || luma(rgb) < 0.25 || is_white_eye_pixel(rgb))
+    {
+        return MatSample::eye();
+    }
+    // Silky directional auburn hair locks (`u < 0.42, v 0.36..0.74`) & upper-right hair cap above brow
+    if (u < 0.42 && (0.36..0.74).contains(&v))
+        || (u >= 0.56 && (0.50..0.76).contains(&v) && luma(rgb) < 0.38)
+    {
+        return MatSample::new(MatKind::HairStrands, 0.84);
+    }
+    // Bottom-left scalloped crimson & embroidered gold diamond dress hem + gold pom-poms (`u < 0.52, v >= 0.74`)
     if u < 0.52 && v >= 0.74 {
-        if rgb[0] > 0.55 && rgb[1] < 0.24 {
-            return MatSample::eye(); // ruby jewel stud
+        if is_gold_brass_pixel(rgb) && rgb[1] > 0.36 {
+            return MatSample::new(MatKind::MetalBrassGold, 0.95);
         }
-        return MatSample::new(MatKind::MetalBrassGold, 1.05);
+        return MatSample::new(MatKind::VelvetCloth, 1.02);
     }
-    // Bottom-right peach face & fairy hands (`u >= 0.40, v >= 0.40`)
-    if u >= 0.40 && v >= 0.40 {
-        if (0.54..0.72).contains(&u) && (0.76..0.90).contains(&v) && (luma(rgb) < 0.24 || is_white_eye_pixel(rgb)) {
-            return MatSample::eye();
+    // Mid-left crimson velvet & gold brocade striped sash (`u < 0.57, v 0.24..0.38`)
+    if u < 0.57 && (0.24..0.38).contains(&v) {
+        if is_gold_brass_pixel(rgb) && rgb[1] > 0.38 {
+            return MatSample::new(MatKind::MetalBrassGold, 0.92);
         }
-        if v < 0.74 && u > 0.56 && rgb[0] < 0.48 && rgb[1] < 0.34 {
-            return MatSample::new(MatKind::HairStrands, 0.75);
-        }
-        return MatSample::new(MatKind::SkinSoft, 0.38);
+        return MatSample::new(MatKind::VelvetCloth, 1.00);
     }
-    // Spotted mushroom hat & pleated royal crimson fairy dress
-    MatSample::new(MatKind::VelvetCloth, 0.95)
+    // Center-right fairy hands (`u 0.41..0.80, v 0.38..0.74`) & bottom-right storybook porcelain face (`u >= 0.52, v >= 0.52`)
+    if ((0.41..0.80).contains(&u) && (0.38..0.74).contains(&v) && rgb[0] > 0.28)
+        || (u >= 0.52 && v >= 0.52 && luma(rgb) > 0.16)
+    {
+        return MatSample::new(MatKind::SkinSoft, 0.36);
+    }
+    // Deep-crimson mushroom-spotted plush velvet witch hat & pleated dress (fine twill + Charlie sheen!)
+    if is_gold_brass_pixel(rgb) && rgb[1] > 0.42 {
+        return MatSample::with_intensity(MatKind::VelvetCloth, 0.88, 1.08);
+    }
+    MatSample::new(MatKind::VelvetCloth, 1.02)
 }
 
 fn classify_teensie_doc(u: f32, v: f32, rgb: [f32; 3], is_otto: bool) -> MatSample {

@@ -2,6 +2,24 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.11.0] — 2026-12-29 — 25 Remastered Enemy Gear, Gunships, Boss Machines, Critters & VFX Shaders, Async Startup & Cutscene Airship Fix
+
+### Added
+- **25 High-Fidelity Cycles-Baked 3D Models, Rigged Contraptions & Modern VFX Shaders (`Updated Models` / `M`, 2048→1024 Baked PBR + Raytraced AO)** — Every model and shader toggles cleanly back to original 2003 visuals via `M` or `F1`:
+  - **Rigged Enemy Gear (`enemy_gear_pack2.rs`):** Hybrid **Leptys L15 Sniper Blunderbuss Rifle** (Loop-subdivided golden Hoodmonger body + bespoke rifle), 7-bone **Hoodstyler (Hoodstormer) Jetpack, Cannon, Crane & 3D Rotor**, and 4-bone **Heckler (Hoodlock) Siege Carapace, Knight's Bevor, Perforated Colander Helm, Shoulder Cannon & Pull-Trigger Crane** tailored flush to Heckler's live posed body with zero shoulder hovering or clipping.
+  - **Rigged Gunships & Boss Machines (`gunships.rs`, `boss_machines.rs`):** **Razorfly / Pirate Gunship** and **Turreted Armaguiddon Shuttle** keeping the iconic janky bolted silhouette in crisp high-res iron/timber plating, **Horrible Machine** with 3D gears, pipes & readable pressure gauge, and **Master Kaag's 7-Bone Gantry** with forged iron anchor loops, pulley sheaves & continuous 3D suspension cables.
+  - **Critters, Fairies, Foliage & Overhauled Cannonball (`critter_props.rs`, `boss_ordnance.rs`, `char_pbr*.rs`):** **Golden Fairy Lum**, **Luminous Blue Luisane Butterfly**, **Swamp Bramble**, 3D cloth-rippling **Ship Flag**, **Francesco** (3D plumage & clean beak/eyes), 3D-fanged **Swamp Piranha** & **Mini Piranha Swarm**, upgraded fur/chitin/scale/eye PBR materials across critters, and a fully Cycles-baked **Hoodlum Warship Cannonball** with seamless 8-octant hull UVs and 1:1 conformal strap UVs (perfectly circular domed rivets & crossing gusset bolts).
+  - **Next-Gen VFX, Glacial Ice, Shimmering Snow & Volumetric Ghost Shaders (`vfx_props.rs`, `crystal.wgsl`, `level.wgsl`):** Animated **Doppler Shock-Wave Blunderbuss Shot** with smooth rear Mach cone fade-out + 4 expanding/fading shock rings, clear refractive **Globox Ice Block** with enclosed air bubbles & chromatic dispersion, **Knaaren Shadow Spirit** with refractive ghost body, clean glowing eyes & 16-step 3D raymarched volumetric trail, and **Giant Rolling Snowball** with seamless UVs, subsurface scattering & micro-crystalline specular glitter.
+
+### Improved
+- **Non-Blocking Async Startup & Cached DLSS Discovery (`main.rs`, `dlss.rs`)** — Moves 3D `Renderer` initialization onto a dedicated background thread with non-blocking frame polling and deferred asset prewarming, plus `OnceLock` + on-disk `dlss_dir.txt` caching for NVIDIA NGX discovery — bringing startup-to-interactive Main Menu down from ~3–6s to ~0.48s with zero UI freeze.
+
+### Fixed
+- **Invisible Fairy Council (`intro_15`) Cutscene Airships (`characters.rs`, #2)** — Replaced pre-pose frustum culling on cutscene tracks (`StartCine`) and large-offset animations with post-pose animated bounds + unclamped `model_radii` and `model_anim_reach`, restoring overhead Hoodlum airships anchored to off-camera `ref_transform` roots.
+- **Vortex Tornado Fist UV Projection (`hero_rayman.rs`, `level.wgsl`)** — Fixed misaligned/mixed texture UV sampling on Rayman's Vortex Tornado Fist (`YAM_Poing` slot 2).
+
+---
+
 ## [1.10.1] — 2026-12-29 — Instant Main Menu Startup (Lazy 3D Renderer) & macOS CI Runner Update
 
 ### Improved

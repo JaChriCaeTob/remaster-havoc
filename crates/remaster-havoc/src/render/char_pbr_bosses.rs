@@ -54,6 +54,15 @@ const UGLY_FUR: FurLook = FurLook {
     layers: 8,
 };
 
+const ZOZIO_FUR: FurLook = FurLook {
+    length: 0.032,
+    density: 70.0,
+    taper: 1.72,
+    droop: 0.004,
+    tip_tint: [0.20, 0.40, 0.56],
+    layers: 8,
+};
+
 pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
     let spec = match tex_path {
         // =====================================================================
@@ -117,18 +126,23 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         },
         "charact/ninjacrab.gf" => CharPbrSpec {
             key: "ninjacrab",
-            normal_strength: 0.94,
-            sss: 0.0,
-            sss_tint: [0.0, 0.0, 0.0],
+            normal_strength: 1.06,
+            sss: 0.34,
+            sss_tint: [1.0, 0.30, 0.12],
             fur: None,
             vertex_detail_scale: None,
             classify: |u, v, rgb, _| {
-                if u > 0.70 && (0.54..0.84).contains(&v) && is_white_eye_pixel(rgb) {
+                // Mirror-glossy stalk eyeballs (bottom-right eye + mid-center pupil badge)
+                if (u >= 0.78 && (0.52..0.78).contains(&v) && (is_white_eye_pixel(rgb) || luma(rgb) < 0.24))
+                    || ((0.49..0.62).contains(&u) && (0.48..0.64).contains(&v) && luma(rgb) > 0.14)
+                {
                     MatSample::eye()
-                } else if u >= 0.50 && v < 0.50 {
-                    MatSample::new(MatKind::VelvetCloth, 0.72)
+                // Crisp woven matte cloth on ninja crest / spotted yellow headband (`u >= 0.752, v < 0.445`)
+                } else if u >= 0.752 && v < 0.445 {
+                    MatSample::new(MatKind::BurlapCloth, 0.96)
+                // Wet calcified scarlet-vermilion crustacean carapace & articulated claws!
                 } else {
-                    MatSample::with_intensity(MatKind::ChitinShell, 0.58, 0.78)
+                    MatSample::with_intensity(MatKind::CrabChitin, 0.72, 0.96)
                 }
             },
         },
@@ -149,12 +163,13 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         },
         "mountain/snowball.gf" => CharPbrSpec {
             key: "snowball",
-            normal_strength: 0.96,
-            sss: 0.58,
+            normal_strength: 0.98,
+            // Sentinel `sss = -2.0` activates the 360° Triplanar Sparkly Fluffy SSS Snow Shader in `level.wgsl`!
+            sss: -2.0,
             sss_tint: [0.62, 0.86, 1.0],
             fur: None,
             vertex_detail_scale: None,
-            classify: |_, _, _, _| MatSample::new(MatKind::SnowPacked, 0.78),
+            classify: |_, _, _, _| MatSample::new(MatKind::SnowPacked, 0.85),
         },
         "charact/piranha.gf" => CharPbrSpec {
             key: "piranha",
@@ -229,16 +244,22 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         },
         "charact/mouse_body.gf" => CharPbrSpec {
             key: "mouse_body",
-            normal_strength: 0.96,
-            sss: 0.58,
+            normal_strength: 0.98,
+            sss: 0.56,
             sss_tint: [0.0, 0.0, 0.0],
             fur: Some(MOUSE_FUR),
             vertex_detail_scale: None,
-            classify: |u, v, _, _| {
-                if u < 0.44 && v < 0.28 {
-                    MatSample::new(MatKind::SkinSoft, 0.48)
-                } else if u < 0.72 && v < 0.28 {
+            classify: |u, v, rgb, _| {
+                // Top-left pink curled snout/ears (`u < 0.43, v < 0.29`) — fur-free!
+                if u < 0.43 && v < 0.29 {
+                    MatSample::new(MatKind::SkinSoft, 0.44)
+                // Top-center glossy olive-green eye (`u 0.43..0.69, v < 0.29`) — fur-free!
+                } else if u < 0.69 && v < 0.29 {
                     MatSample::eye()
+                // Top-right warm pink/tan claws, paws & striped tail (`u >= 0.69, v < 0.64`) — fur-free!
+                } else if u >= 0.69 && v < 0.64 && rgb[0] > rgb[2] * 1.08 {
+                    MatSample::new(MatKind::SkinSoft, 0.46)
+                // Midnight-blue swirly mouse coat -> plush 3D GPU shell fur!
                 } else {
                     MatSample::new(MatKind::FurCoat, 0.98)
                 }
@@ -270,16 +291,21 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         },
         "charact/zozio.gf" => CharPbrSpec {
             key: "zozio",
-            normal_strength: 1.06,
+            normal_strength: 1.08,
             sss: 0.0,
             sss_tint: [0.0, 0.0, 0.0],
-            fur: None,
+            fur: Some(ZOZIO_FUR),
             vertex_detail_scale: None,
             classify: |u, v, _, _| {
-                if u > 0.64 && v > 0.60 {
-                    MatSample::new(MatKind::TeethMouth, 0.62)
+                // Bright orange beak & legs/feet (`u >= 0.66, v >= 0.58`) — strictly fur-free!
+                if u >= 0.66 && v >= 0.58 {
+                    MatSample::new(MatKind::TeethMouth, 0.55)
+                // Alpha-cutout primary wing cards (`u < 0.66, v >= 0.58`): sleek feathered barbs, fur-free
+                } else if v >= 0.58 {
+                    MatSample::new(MatKind::HairStrands, 1.15)
+                // Dark overlapping crow body plumage (`v < 0.58`) -> 3D GPU shell feather-fur!
                 } else {
-                    MatSample::new(MatKind::HairStrands, 1.12)
+                    MatSample::new(MatKind::FeatherPlumage, 1.12)
                 }
             },
         },
@@ -501,20 +527,34 @@ pub fn spec_for_texture(tex_path: &str) -> Option<CharPbrSpec> {
         // =====================================================================
         "charact/masterperso.gf" => CharPbrSpec {
             key: "masterperso",
-            normal_strength: 1.14,
+            normal_strength: 1.18,
             sss: 0.0,
             sss_tint: [0.0, 0.0, 0.0],
             fur: None,
             vertex_detail_scale: None,
             classify: |u, v, rgb, _| {
-                if (0.58..0.75).contains(&u) && (0.14..0.30).contains(&v) && (is_white_eye_pixel(rgb) || is_hoodlum_glow_eye(rgb)) {
-                    MatSample::eye()
-                } else if (0.34..0.68).contains(&u) && v >= 0.64 {
-                    MatSample::with_intensity(MatKind::MetalBrassGold, 0.40, 0.85)
+                // Expressive wide-eyed Hoodlum pilot eyes (`u 0.56..0.70, v 0.12..0.25`)
+                if (0.56..0.70).contains(&u) && (0.12..0.25).contains(&v) {
+                    if is_white_eye_pixel(rgb) || is_hoodlum_glow_eye(rgb) {
+                        MatSample::glow(0.62)
+                    } else {
+                        MatSample::eye()
+                    }
+                // Weathered planished bronze/brass armor dome (`u 0.34..0.68, v >= 0.66`)
+                } else if (0.34..0.68).contains(&u) && v >= 0.66 {
+                    MatSample::with_intensity(MatKind::MetalBrassGold, 0.52, 0.96)
+                // Silver grommet eyelets along stitched seams
+                } else if is_cool_metal_pixel(rgb) && luma(rgb) > 0.42 && ((0.20..0.38).contains(&v) || v > 0.78) {
+                    MatSample::new(MatKind::MetalIron, 1.18)
+                // Thick hand-sewn hemp stitching accents
                 } else if is_stitch_accent(rgb) {
-                    MatSample::new(MatKind::Stitching, 1.42)
+                    MatSample::new(MatKind::Stitching, 1.44)
+                // Weathered saddle-leather hood & gloves (warm terracotta-rust zones)
+                } else if rgb[0] > 0.46 && rgb[0] > rgb[2] * 2.1 && rgb[1] < 0.36 {
+                    MatSample::new(MatKind::Leather, 1.10)
+                // Heavy hand-loomed Hoodlum burlap tunic & patched cloth
                 } else {
-                    MatSample::new(MatKind::BurlapCloth, 1.15)
+                    MatSample::new(MatKind::BurlapCloth, 1.18)
                 }
             },
         },
