@@ -56,7 +56,7 @@
     {
       "id": 7,
       "title": "Master of Mysteries",
-      "description": "Discover all 15 hidden secrets across every world.",
+      "description": "Discover all 16 hidden secrets across every world.",
       "points": 50,
       "icon": "compass:purple",
       "event": "all_secrets"

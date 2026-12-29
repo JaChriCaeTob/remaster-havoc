@@ -2,6 +2,24 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.13.0] — 2026-12-29 — Automatic `ubi.ini` & Locale Detection, 5-Language Menus & Volumetric Vortex Cyclone
+
+### Added
+- **Automatic `ubi.ini` & OS Locale Language Detection (`r3-data/src/install.rs`, `settings.rs`, `main.rs`)** — On first launch (or when `settings.toml` has no explicit `language` key), reads `[Rayman3]` / `[Rayman 3]` `Language=` from `ubi.ini` across Windows (`%WINDIR%\Ubisoft\ubi.ini`, UAC VirtualStore, `%PROGRAMDATA%`), portable installs, and Wine/Lutris/Heroic/Bottles/CrossOver/Whisky prefixes (decoding UTF-8, UTF-16 BOM, and CP1252 localized names like `Français` / `Español`), falling back cleanly to the OS locale (`GetUserDefaultLocaleName` on Windows, `LC_ALL`/`LC_MESSAGES`/`LANGUAGE`/`LANG` on Unix, `AppleLanguages` on macOS). Once `settings.toml` saves a language choice, it always takes precedence and `ubi.ini` is never modified.
+- **Custom Install Path Auto-Discovery (`r3-data/src/install.rs`)** — Reads `ubi.ini` `Directory=` (automatically mapping Wine `C:\...` drive paths into host prefixes) and queries the Windows Registry (`HKLM\SOFTWARE\{WOW6432Node,}Ubi Soft\RAYMAN 3\InstallDir` and GOG `1207658930\path`) to auto-find non-default Rayman 3 installations without manual browsing.
+- **Complete 5-Language UI Localization (`i18n.rs`, `ui/*`, `viewer.rs`, `hud.rs`, `achievements.rs`)** — Live-reactive translations in **English, Français, Español, Italiano, and Deutsch** covering every Main Menu screen, Save Slots, 9-World Level Select & stage names, Options (Display, Graphics, Audio, Controls, Data & Updates), Extras, Dev tools, Changelog chrome, in-game Pause Menu, Pause Options, Cheats & powerup suits, Photo Mode, HUD overlays, Secret Finder tags, stat popups, and all 26 Achievements.
+- **Volumetric 3D Vortex Cyclone VFX (`vortex_fx.rs`, `crystal.wgsl` Mode 9, `level.rs`)** — Replaces the 2D stacked Vortex powerup cards (`LaunchAGO(10022)`) in Modern mode (Classic 2003 `F1` untouched) with a 28-step raymarched 3D emerald whirlwind with organic noise-carved wisps, hollow twisting luminous core, real-time cyclonic background refraction, 3 smooth 80-segment helical slipstream ribbons, 14 orbiting velocity-streaked air sparks, and a live emerald dynamic point light.
+
+### Improved
+- **Object-Space Rolling Snowball Material (`vfx_props.rs`, `level.wgsl`)** — Replaced Bay #108 rolling snowballs (`SET_mGenSnowBall`) with a seamless 1,568-tri octahedral lumpy snow sphere whose snow clumps, 2-octave analytical bump gradients, and Frostbite micro-crystal sparkle evaluate in object space via exact screen-space surface Jacobians so the entire snow surface rolls rigidly with the snowball.
+- **GitHub Actions macOS Runners (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)** — Migrated primary macOS builds from retired `macos-14` to `macos-15` Apple Silicon with `macos-15-intel` fallback.
+
+### Fixed
+- **Looping Timer-Switch Expiry Audio (`r3-data/src/sound.rs`, `r3-sim/src/sound.rs`, `audio.rs`)** — Distinguished continuous ambiance beds (`Play_AL*`) from one-shot ambiance SFX so `Play_BDr_TimerOff01` (`flash_10` timer switches) and other one-shot ambiance cues honor their non-looping metadata, layer cleanly without interrupting level ambiance, and stop cleanly on `EventAction::Stop`.
+- **Secret Tracking & Secret Finder Fixes (`r3-sim/src/campaign.rs`, `render/level.rs`, `achievements.rs`, `achievements.json`)** — Remapped `tower_20`'s secret from the ordinary wooden breakdoor to the ground-floor Knaaren statue lever (`PSY_MAT_Gen_Switch_Ground_I1` -> `PSY_NIK_mSpoAnimate_I2` -> `PSY_NIK_mPickup_Green02`), registered `mount_50`'s hidden ice minecart cave Green Gem (`PSY_NIK_mPickup_I7`) as campaign secret #16, and synced `all_secrets` achievement descriptions to 16.
+
+---
+
 ## [1.12.1] — 2026-12-29 — Shock Rocket Aiming Heat Haze, Aim-Cancel & Resilient macOS CI/Releases
 
 ### Added

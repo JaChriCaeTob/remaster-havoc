@@ -463,7 +463,16 @@ impl SoundState {
                     self.music_playing = true;
                 }
                 SoundCategory::Ambiance => {
-                    self.current_ambiance = Some(event_id);
+                    // Only continuous ambiance theme beds (`Play_AL*`, or any
+                    // Ambiance play when no bank metadata is loaded) become
+                    // `current_ambiance`. 2D timer/switch SFX & overlay loops
+                    // emitted via `SND_SendAmbianceRequest` (e.g. `NIN_m_TrigChrono`'s
+                    // `Play_BDr_TimerOn/Off*`, `Play_BDb_Timer*`, `Play_BDb_TimerOffAlert01`)
+                    // must not clobber `current_ambiance` so quicksave/restore and
+                    // `SND_RestoreLastTheme` never replay stale countdown audio.
+                    if self.ambiance_events.is_empty() || self.ambiance_events.contains(&event_id) {
+                        self.current_ambiance = Some(event_id);
+                    }
                 }
                 SoundCategory::Voice => {
                     if let Some(prev) = self.last_voice_event.replace(event_id) {
@@ -483,7 +492,14 @@ impl SoundState {
             // observe the newly launched sound before the host audio tick runs.
             let fallback_ttl = match category {
                 SoundCategory::Voice => 0.5,
-                SoundCategory::Music | SoundCategory::Ambiance => 3600.0,
+                SoundCategory::Music => 3600.0,
+                SoundCategory::Ambiance => {
+                    if self.ambiance_events.is_empty() || self.ambiance_events.contains(&event_id) {
+                        3600.0
+                    } else {
+                        0.25
+                    }
+                }
                 _ => 0.25,
             };
             self.active_events.insert(event_id, fallback_ttl);
@@ -1022,5 +1038,165 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(c, SoundCommand::SetPrevMusicFadeOut(s) if (*s - 2.5).abs() < 1e-4)));
         assert!(cmds.iter().any(|c| matches!(c, SoundCommand::Play { category: SoundCategory::Ambiance, event_id: 0x0000_0100, .. })));
         assert!(cmds.iter().any(|c| matches!(c, SoundCommand::SetPaused { category: Some(SoundCategory::Ambiance), paused: true })));
+    }
+
+    #[test]
+    fn non_bed_ambiance_timer_sfx_do_not_clobber_current_ambiance() {
+        let mut world = test_world();
+        let stop_events: HashSet<u32> = [0x002a_0088, 0x002a_008a, 0x002a_008c, 0x002a_008f].into_iter().collect();
+        let ambiance_beds: HashSet<u32> = [0x0000_00ee].into_iter().collect();
+        world.set_sound_bank_info(stop_events, ambiance_beds, HashSet::new(), HashSet::new());
+
+        assert!(world.sound_procedure("SND_SendAmbianceRequest", &[Value::Int(0x0000_00ee)], 0));
+        assert_eq!(world.sound.current_ambiance, Some(0x0000_00ee));
+
+        // Timer start, ticking, alert, stops, and timer-off one-shot on Ambiance
+        // must never overwrite `current_ambiance`.
+        for ev in [0x002a_0083u32, 0x002a_008b, 0x002a_008c, 0x002a_008e, 0x002a_0088, 0x002a_008a, 0x002a_008f, 0x002a_0086] {
+            assert!(world.sound_procedure("SND_SendAmbianceRequest", &[Value::Int(ev as i32)], 0));
+        }
+        assert_eq!(
+            world.sound.current_ambiance,
+            Some(0x0000_00ee),
+            "timer switch Ambiance SFX must not overwrite current_ambiance"
+        );
+    }
+
+    #[test]
+    fn flash_10_trig_chrono_expiry_stops_all_timer_loops_without_fallthrough() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "flash_10").expect("load flash_10");
+        let chars = r3_data::level::character::Characters::read(&level).expect("read chars");
+        let ai = Arc::new(r3_data::level::ai::Ai::read(&level).expect("read ai"));
+        let bank = r3_data::sound::SoundBank::load_for_level(&dir, "flash_10").expect("load flash_10 bank");
+
+        let mut w = World::new(&level, ai.clone(), &chars);
+        w.set_sound_bank_info(
+            bank.stop_event_ids(),
+            bank.ambiance_event_ids(),
+            bank.jingle_event_ids(),
+            bank.dialogue_event_ids(),
+        );
+        let chrono = w.find("NIN_m_TrigChrono_Parcours02").expect("NIN_m_TrigChrono_Parcours02");
+        for tick in 0..1200 {
+            w.set_sound_playback_status(false, false);
+            w.step(1.0 / 60.0);
+            if tick > 15 && !w.cinemascope && w.cine.active_camera.is_none() {
+                break;
+            }
+        }
+        let chrono_pos = w.actors[chrono].position();
+        // Move Rayman into `Parcours02`'s sector ~6u away (within TooFarLimit=50,
+        // off the button SPO) so `NIN_m_TrigChrono_Parcours02`'s sector and brain are active.
+        if let Some(ray) = w.main_actor {
+            w.actors[ray].set_position(chrono_pos + Vec3::new(0.0, 6.0, 0.5));
+        }
+        w.step(1.0 / 60.0);
+        let model_ptr = w.actors[chrono].mind.as_ref().unwrap().model;
+        let rules = &ai.model(model_ptr).unwrap().rules;
+        let rule1 = rules[1].at;
+        let rule2 = rules[2].at;
+        let rule3 = rules[3].at;
+
+        // Arm `NIN_m_TrigChrono_Parcours02` in `rule[2]` (as if `rule[4]` cleared
+        // bit 13 (`NO_AI_IF_NOT_ON_SCREEN`) and Rayman just stepped off the pressed
+        // button with 1-based custom bit 33 (`1 << 32`) armed and Int_10=25000).
+        w.actors[chrono].active = true;
+        w.actors[chrono].custom_bits &= !(crate::world::custom_bits::FROZEN_PAIR | crate::world::custom_bits::NO_AI);
+        w.actors[chrono].custom_bits |= 1u64 << 32;
+        if let Some(m) = w.actors[chrono].mind.as_mut() {
+            m.rule = Some(rule2);
+            m.rule_wait = None;
+            m.vars[10] = Value::Int(25_000);
+            m.vars[12] = Value::Int(0);
+            m.vars[9] = Value::Bool(false);
+        }
+        let _ = w.take_sound_commands();
+
+        // Tick once -> `rule[2]` detects Rayman is off the SPO, emits TimerOn01 + Timer03,
+        // and transitions to `rule[3]`.
+        w.step(1.0 / 60.0);
+        assert_eq!(w.actors[chrono].mind.as_ref().unwrap().rule, Some(rule3));
+        let start_cmds = w.take_sound_commands();
+        let started_amb: Vec<u32> = start_cmds
+            .iter()
+            .filter_map(|c| match *c {
+                SoundCommand::Play { category: SoundCategory::Ambiance, event_id, .. } => Some(event_id),
+                _ => None,
+            })
+            .collect();
+        assert!(started_amb.contains(&0x002a_0083), "expected Play_BDr_TimerOn01 on countdown start: {started_amb:#x?}");
+        assert!(started_amb.contains(&0x002a_008b), "expected Play_BDb_Timer03 on countdown start: {started_amb:#x?}");
+
+        // Advance clock to near-expiry (24.1s elapsed, within last 1000ms alert window).
+        let start_ms = w.actors[chrono].mind.as_ref().unwrap().vars[14].int() as u32;
+        w.clock.seconds = (start_ms + 24_100) as f64 / 1000.0;
+        w.step(1.0 / 60.0);
+        let warn_cmds = w.take_sound_commands();
+        let warn_amb: Vec<u32> = warn_cmds
+            .iter()
+            .filter_map(|c| match *c {
+                SoundCommand::Play { category: SoundCategory::Ambiance, event_id, .. } => Some(event_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warn_amb, vec![0x002a_008c, 0x002a_008e], "near-expiry must stop Timer03 and start TimerOffAlert01");
+
+        // Advance clock past 25s expiry.
+        w.clock.seconds = (start_ms + 25_100) as f64 / 1000.0;
+        w.step(1.0 / 60.0);
+        assert_eq!(
+            w.actors[chrono].mind.as_ref().unwrap().rule,
+            Some(rule1),
+            "expired NIN_m_TrigChrono must transition back to idle rule[1]"
+        );
+        let expire_cmds = w.take_sound_commands();
+        let expire_amb: Vec<u32> = expire_cmds
+            .iter()
+            .filter_map(|c| match *c {
+                SoundCommand::Play { category: SoundCategory::Ambiance, event_id, .. } => Some(event_id),
+                _ => None,
+            })
+            .collect();
+        // Verify all 4 stop events + one-shot TimerOff01 fired, and `ChangeMyComport(rule[1])`
+        // halted script[0] immediately without falling through to re-trigger Timer02/Timer03!
+        assert_eq!(
+            expire_amb,
+            vec![0x002a_0088, 0x002a_008a, 0x002a_008c, 0x002a_008f, 0x002a_0086],
+            "expiry must emit all 4 timer stops + one-shot Play_BDr_TimerOff01 with zero fallthrough"
+        );
+        assert!(
+            expire_cmds.iter().any(|c| matches!(c, SoundCommand::Play { category: SoundCategory::Sound, event_id: 0x001e_0020, actor, .. } if *actor == Some(chrono))),
+            "expiry must stop Stop_BCb_StoneMoving01 on the button actor"
+        );
+        assert!(
+            expire_cmds.iter().any(|c| matches!(c, SoundCommand::Play { category: SoundCategory::Music, event_id: 0x0000_00ee, .. })),
+            "expiry must restore Play_ALt_Flash01 on the Music bus"
+        );
+        assert_ne!(
+            w.sound.current_ambiance,
+            Some(0x002a_0086),
+            "one-shot TimerOff01 must not clobber current_ambiance"
+        );
+
+        // Subsequent ticks after expiry must emit ZERO timer/countdown Ambiance commands.
+        for _ in 0..60 {
+            w.step(1.0 / 60.0);
+        }
+        let after_cmds = w.take_sound_commands();
+        let stray_timer: Vec<u32> = after_cmds
+            .iter()
+            .filter_map(|c| match *c {
+                SoundCommand::Play { event_id, .. } if (0x002a_0083..=0x002a_008f).contains(&event_id) => Some(event_id),
+                _ => None,
+            })
+            .collect();
+        assert!(stray_timer.is_empty(), "no timer sounds may fire after expiry: {stray_timer:#x?}");
     }
 }

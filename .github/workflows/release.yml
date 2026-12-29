@@ -50,9 +50,9 @@ jobs:
 
   build-macos:
     name: Build macos (arm64 + x86_64)
-    # Single Apple Silicon macos-14 runner builds both arm64 natively and x86_64 via universal
-    # macOS SDK (~2.5x faster than Intel with higher runner availability).
-    runs-on: macos-14
+    # Single Apple Silicon macos-15 runner builds both arm64 natively and x86_64 via universal
+    # macOS SDK (~10 min total; macos-14 is retired).
+    runs-on: macos-15
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -75,13 +75,13 @@ jobs:
           path: dist/*.tar.gz
 
   build-macos-fallback:
-    name: Build macos fallback (macos-15)
-    # If GitHub's macos-14 queue drops the job at the 15-minute acquisition cap,
-    # automatically retry on the separate macos-15 runner pool before publishing.
+    name: Build macos fallback (macos-15-intel)
+    # If GitHub's macos-15 Apple Silicon queue drops the job at the 15-minute acquisition cap,
+    # automatically retry on the separate macos-15-intel runner pool before publishing.
     needs: [build-macos]
     if: always() && needs.build-macos.result == 'cancelled'
-    runs-on: macos-15
-    timeout-minutes: 35
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 

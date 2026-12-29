@@ -17,6 +17,7 @@ mod gamepad;
 mod gpu;
 mod hud;
 mod hud_classic;
+mod i18n;
 mod launcher;
 mod logging;
 mod modern;
@@ -207,25 +208,36 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let mut settings = Settings::load();
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        if let Some(p) = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]) {
+        let cli_game_dir = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]);
+        let env_game_dir = std::env::var_os("R3_DATA")
+            .filter(|v| !v.is_empty())
+            .and_then(|v| r3_data::install::validate_install(std::path::Path::new(&v)).ok());
+        let guessed_game_dir = if env_game_dir.is_none() && cli_game_dir.is_none() {
+            r3_data::install::guess()
+        } else {
+            None
+        };
+        let initial_hint = env_game_dir
+            .clone()
+            .or_else(|| cli_game_dir.clone())
+            .or_else(|| guessed_game_dir.clone());
+        let mut settings = Settings::load_with_game_dir_hint(initial_hint.as_deref());
+        if let Some(p) = cli_game_dir {
             settings.game_dir = Some(p);
         }
         // Prefer an explicit `R3_DATA` override if valid; otherwise auto-detect
         // when unset or when a previously saved path no longer exists (including
         // an installation placed directly alongside this executable).
-        if let Some(env_dir) = std::env::var_os("R3_DATA").filter(|v| !v.is_empty()) {
-            if let Ok(valid) = r3_data::install::validate_install(std::path::Path::new(&env_dir)) {
-                settings.game_dir = Some(valid);
-            }
+        if let Some(valid) = env_game_dir {
+            settings.game_dir = Some(valid);
         }
         let saved_valid = settings
             .game_dir
             .as_deref()
             .is_some_and(|p| r3_data::install::validate_install(p).is_ok());
         if !saved_valid {
-            if let Some(detected) = r3_data::install::guess() {
+            if let Some(detected) = guessed_game_dir.or_else(r3_data::install::guess) {
                 settings.game_dir = Some(detected);
             }
         }
@@ -602,7 +614,7 @@ impl App {
                     egui::Order::Foreground,
                     egui::Id::unique("achievement_toasts"),
                 ));
-                hud::draw_achievement_toasts(&painter, ui.ctx().content_rect(), ach_toasts);
+                hud::draw_achievement_toasts_in(&painter, ui.ctx().content_rect(), ach_toasts, settings.language);
             }
         });
         if fps_toggled {
@@ -1407,12 +1419,19 @@ fn main() {
     // for automated batch remeshing (`tools/batch_rework_meshes.py`) and exits.
     if let Some(pos) = raw_args.iter().position(|a| a == "--export-meshes") {
         let target = raw_args.get(pos + 1).map(String::as_str).unwrap_or("all");
-        let mut settings = Settings::load();
-        if let Some(p) = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]) {
+        let cli_game_dir = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]);
+        let guessed_game_dir = if cli_game_dir.is_none() {
+            r3_data::install::guess()
+        } else {
+            None
+        };
+        let hint = cli_game_dir.clone().or_else(|| guessed_game_dir.clone());
+        let mut settings = Settings::load_with_game_dir_hint(hint.as_deref());
+        if let Some(p) = cli_game_dir {
             settings.game_dir = Some(p);
         }
         if settings.game_dir.is_none() {
-            settings.game_dir = r3_data::install::guess();
+            settings.game_dir = guessed_game_dir.or_else(r3_data::install::guess);
         }
         let data = match open_data(&settings) {
             Ok(d) => d,
@@ -1482,12 +1501,19 @@ fn main() {
             .and_then(|i| raw_args.get(i + 1))
             .and_then(|s| s.parse::<f32>().ok())
             .map(|t| t.clamp(0.0, 1.0));
-        let mut settings = Settings::load();
-        if let Some(p) = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]) {
+        let cli_game_dir = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]);
+        let guessed_game_dir = if cli_game_dir.is_none() {
+            r3_data::install::guess()
+        } else {
+            None
+        };
+        let hint = cli_game_dir.clone().or_else(|| guessed_game_dir.clone());
+        let mut settings = Settings::load_with_game_dir_hint(hint.as_deref());
+        if let Some(p) = cli_game_dir {
             settings.game_dir = Some(p);
         }
         if settings.game_dir.is_none() {
-            settings.game_dir = r3_data::install::guess();
+            settings.game_dir = guessed_game_dir.or_else(r3_data::install::guess);
         }
         let data = match open_data(&settings) {
             Ok(d) => d,

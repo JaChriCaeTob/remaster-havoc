@@ -28,6 +28,7 @@ use crate::audio::{AudioEngine, AudioEnvironment};
 use crate::climate::Climates;
 use crate::data::GameData;
 use crate::gamepad::{ControllerKind, GamepadFrame, RumblePulse};
+use crate::i18n::{self, t};
 use crate::modern::ModernMaterials;
 use crate::render::water::WaterInput;
 use crate::render::lighting::Lighting;
@@ -495,17 +496,47 @@ impl LevelView {
 
     /// Attempts a full-state quicksave (`F5`), showing a clear HUD toast with
     /// either confirmation or the exact reason quicksave is currently unavailable.
-    fn attempt_quicksave(&mut self) {
+    fn attempt_quicksave(&mut self, lang: Language) {
         if self.active_video.is_some() || self.sk8_skip_prompt {
-            self.set_quicksave_toast("Quicksave is not available during cutscenes", BERRY);
+            self.set_quicksave_toast(
+                t(
+                    lang,
+                    "Quicksave is not available during cutscenes",
+                    "Sauvegarde rapide indisponible pendant les cinématiques",
+                    "Guardado rápido no disponible durante cinemáticas",
+                    "Salvataggio rapido non disponibile durante i filmati",
+                    "Schnellspeichern in Zwischensequenzen nicht verfügbar",
+                ),
+                BERRY,
+            );
             return;
         }
         if self.photo.active {
-            self.set_quicksave_toast("Exit Photo Mode to quicksave", BERRY);
+            self.set_quicksave_toast(
+                t(
+                    lang,
+                    "Exit Photo Mode to quicksave",
+                    "Quittez le Mode Photo pour sauvegarder",
+                    "Sal del Modo Foto para guardado rápido",
+                    "Esci dalla Modalità Foto per salvare",
+                    "Fotomodus zum Schnellspeichern beenden",
+                ),
+                BERRY,
+            );
             return;
         }
         if self.play.is_none() {
-            self.set_quicksave_toast("Quicksave is only available while playing Rayman", BERRY);
+            self.set_quicksave_toast(
+                t(
+                    lang,
+                    "Quicksave is only available while playing Rayman",
+                    "Sauvegarde rapide disponible uniquement en jouant Rayman",
+                    "Guardado rápido solo disponible al controlar a Rayman",
+                    "Salvataggio rapido disponibile solo controllando Rayman",
+                    "Schnellspeichern nur beim Spielen von Rayman verfügbar",
+                ),
+                BERRY,
+            );
             return;
         }
         let cam_orbit = self
@@ -515,17 +546,38 @@ impl LevelView {
         let level_name = self.name.clone();
         let session = self.session;
         let State::Ready(scene) = &mut self.state else {
-            self.set_quicksave_toast("Quicksave is not available while loading", BERRY);
+            self.set_quicksave_toast(
+                t(
+                    lang,
+                    "Quicksave is not available while loading",
+                    "Sauvegarde rapide indisponible pendant le chargement",
+                    "Guardado rápido no disponible durante la carga",
+                    "Salvataggio rapido non disponibile durante il caricamento",
+                    "Schnellspeichern beim Laden nicht verfügbar",
+                ),
+                BERRY,
+            );
             return;
         };
         let Some(world) = scene.world_mut() else {
-            self.set_quicksave_toast("Quicksave is not available right now", BERRY);
+            self.set_quicksave_toast(
+                t(
+                    lang,
+                    "Quicksave is not available right now",
+                    "Sauvegarde rapide indisponible pour le moment",
+                    "Guardado rápido no disponible ahora mismo",
+                    "Salvataggio rapido non disponibile al momento",
+                    "Schnellspeichern ist momentan nicht verfügbar",
+                ),
+                BERRY,
+            );
             return;
         };
         if let Some(reason) = world.quicksave_block_reason(&level_name) {
-            self.set_quicksave_toast(reason, BERRY);
+            let localized_reason = localize_quicksave_block_reason(reason, lang);
+            self.set_quicksave_toast(localized_reason, BERRY);
             if self.paused {
-                self.pause_note = Some((reason.to_owned(), Instant::now()));
+                self.pause_note = Some((localized_reason.to_owned(), Instant::now()));
             }
             return;
         }
@@ -546,16 +598,35 @@ impl LevelView {
             cam_distance: cam_orbit.2,
         };
         if crate::save::write_quicksave(&meta, &world_bytes) {
-            let msg = format!("Quicksaved  ·  {}", meta.saved_time_display);
+            let msg = format!(
+                "{}  ·  {}",
+                t(
+                    lang,
+                    "Quicksaved",
+                    "Sauvegarde rapide effectuée",
+                    "Guardado rápido realizado",
+                    "Salvataggio rapido effettuato",
+                    "Schnellgespeichert",
+                ),
+                meta.saved_time_display
+            );
             self.quicksave_sync = Some(meta);
             self.set_quicksave_toast(msg.clone(), EMERALD);
             if self.paused {
                 self.pause_note = Some((msg, Instant::now()));
             }
         } else {
-            self.set_quicksave_toast("Could not write quicksave file", BERRY);
+            let err_msg = t(
+                lang,
+                "Could not write quicksave file",
+                "Impossible d'écrire la sauvegarde rapide",
+                "No se pudo guardar el archivo rápido",
+                "Impossibile scrivere il salvataggio rapido",
+                "Schnellspeicherung konnte nicht gespeichert werden",
+            );
+            self.set_quicksave_toast(err_msg, BERRY);
             if self.paused {
-                self.pause_note = Some(("Could not write quicksave file".to_owned(), Instant::now()));
+                self.pause_note = Some((err_msg.to_owned(), Instant::now()));
             }
         }
     }
@@ -563,11 +634,32 @@ impl LevelView {
     /// Attempts to load the latest full-state quicksave (`F9`). Restores
     /// instantaneously in-place when already inside the same level, or returns
     /// `Some(ViewAction::LoadQuicksave)` to seamlessly load the saved level.
-    fn attempt_quickload(&mut self) -> Option<ViewAction> {
+    fn attempt_quickload(&mut self, lang: Language) -> Option<ViewAction> {
         let Some(qs) = crate::save::load_quicksave() else {
-            self.set_quicksave_toast("No quicksave found  ·  Press F5 to quicksave", BERRY);
+            self.set_quicksave_toast(
+                t(
+                    lang,
+                    "No quicksave found  ·  Press F5 to quicksave",
+                    "Aucune sauvegarde rapide  ·  Appuyez sur F5",
+                    "Sin guardado rápido  ·  Pulsa F5 para guardar",
+                    "Nessun salvataggio rapido  ·  Premi F5",
+                    "Keine Schnellspeicherung  ·  F5 zum Speichern",
+                ),
+                BERRY,
+            );
             if self.paused {
-                self.pause_note = Some(("No quicksave found (press F5 first)".to_owned(), Instant::now()));
+                self.pause_note = Some((
+                    t(
+                        lang,
+                        "No quicksave found (press F5 first)",
+                        "Aucune sauvegarde rapide (appuyez d'abord sur F5)",
+                        "Sin guardado rápido (pulsa F5 primero)",
+                        "Nessun salvataggio rapido (premi prima F5)",
+                        "Keine Schnellspeicherung (zuerst F5 drücken)",
+                    )
+                    .to_owned(),
+                    Instant::now(),
+                ));
             }
             return None;
         };
@@ -633,7 +725,18 @@ impl LevelView {
                 }
                 self.camera.yaw = qs.meta.cam_yaw;
                 self.camera.pitch = qs.meta.cam_pitch;
-                let msg = format!("Quicksave Loaded  ·  {}", qs.meta.stage_title());
+                let msg = format!(
+                    "{}  ·  {}",
+                    t(
+                        lang,
+                        "Quicksave Loaded",
+                        "Sauvegarde rapide chargée",
+                        "Guardado rápido cargado",
+                        "Salvataggio rapido caricato",
+                        "Schnellspeicherung geladen",
+                    ),
+                    localize_stage_title(&qs.meta.level, lang)
+                );
                 self.set_quicksave_toast(msg, egui::Color32::from_rgb(132, 228, 255));
                 log::info!(
                     "{}: in-place quicksave restored (saved {})",
@@ -644,7 +747,17 @@ impl LevelView {
             }
             Err(e) => {
                 log::warn!("{}: in-place quickload failed: {e}", self.name);
-                self.set_quicksave_toast("Failed to load quicksave", BERRY);
+                self.set_quicksave_toast(
+                    t(
+                        lang,
+                        "Failed to load quicksave",
+                        "Échec du chargement rapide",
+                        "Error al cargar el guardado rápido",
+                        "Impossibile caricare il salvataggio rapido",
+                        "Schnellspeicherung konnte nicht geladen werden",
+                    ),
+                    BERRY,
+                );
                 None
             }
         }
@@ -765,8 +878,29 @@ impl LevelView {
 
     /// Records the saved screenshot toast after `capture::save_png` finishes.
     pub fn note_photo_saved(&mut self, msg: String) {
+        let lang = self.language;
+        let localized = if let Some(rest) = msg.strip_prefix("Saved ") {
+            format!(
+                "{} {rest}",
+                t(lang, "Saved", "Enregistré :", "Guardado:", "Salvato:", "Gespeichert:")
+            )
+        } else if let Some(rest) = msg.strip_prefix("Save failed: ") {
+            format!(
+                "{} {rest}",
+                t(
+                    lang,
+                    "Save failed:",
+                    "Échec de l'enregistrement :",
+                    "Error al guardar:",
+                    "Salvataggio fallito:",
+                    "Speichern fehlgeschlagen:",
+                )
+            )
+        } else {
+            msg
+        };
         let now = Instant::now();
-        self.photo.saved_toast = Some((msg, now));
+        self.photo.saved_toast = Some((localized, now));
         self.photo.shutter_flash = Some(now);
     }
 
@@ -787,7 +921,19 @@ impl LevelView {
         self.pause_settings_focus_visible = false;
         self.pause_cheats_open = false;
         if sample_saved_note {
-            self.pause_note = Some(("Saved to Slot 1!".to_owned(), Instant::now()));
+            let lang = self.language;
+            self.pause_note = Some((
+                t(
+                    lang,
+                    "Saved to Slot 1!",
+                    "Sauvegardé dans l'emplacement 1 !",
+                    "¡Guardado en la ranura 1!",
+                    "Salvato nello Slot 1!",
+                    "In Slot 1 gespeichert!",
+                )
+                .to_owned(),
+                Instant::now(),
+            ));
         }
     }
 
@@ -885,7 +1031,19 @@ impl LevelView {
         }
         self.still_since = None;
         let Some(hit) = world.collision.ray(from, from - Vec3::Z * 200.0, true) else {
-            self.play_note = Some(("No ground under the camera to put Rayman on".to_owned(), Instant::now()));
+            let lang = self.language;
+            self.play_note = Some((
+                t(
+                    lang,
+                    "No ground under the camera to put Rayman on",
+                    "Aucun sol sous la caméra pour placer Rayman",
+                    "No hay suelo bajo la cámara para colocar a Rayman",
+                    "Nessun terreno sotto la telecamera per posizionare Rayman",
+                    "Kein Boden unter der Kamera, um Rayman abzusetzen",
+                )
+                .to_owned(),
+                Instant::now(),
+            ));
             return false;
         };
         log::info!("Rayman put at {:?}", hit.point);
@@ -1067,7 +1225,21 @@ impl LevelView {
                 self.scripted_camera = false;
                 self.last_play_pos = None;
             }
-            None => self.play_note = Some(("Playing needs Character scripts on (Options) and a level with Rayman".to_owned(), Instant::now())),
+            None => {
+                let lang = self.language;
+                self.play_note = Some((
+                    t(
+                        lang,
+                        "Playing needs Character scripts on (Options) and a level with Rayman",
+                        "Jouer nécessite les scripts de personnages activés (Options) et un niveau avec Rayman",
+                        "Jugar requiere scripts de personajes activos (Opciones) y un nivel con Rayman",
+                        "Giocare richiede gli script dei personaggi attivi (Opzioni) e un livello con Rayman",
+                        "Zum Spielen müssen Charakter-Skripte (Optionen) aktiv sein und ein Level mit Rayman geladen sein",
+                    )
+                    .to_owned(),
+                    Instant::now(),
+                ));
+            }
         }
     }
 
@@ -1445,9 +1617,18 @@ impl LevelView {
                                     ));
                                     self.camera.yaw = qs.meta.cam_yaw;
                                     self.camera.pitch = qs.meta.cam_pitch;
+                                    let lang = self.language;
                                     let msg = format!(
-                                        "Quicksave Loaded  ·  {} ({})",
-                                        qs.meta.stage_title(),
+                                        "{}  ·  {} ({})",
+                                        t(
+                                            lang,
+                                            "Quicksave Loaded",
+                                            "Sauvegarde rapide chargée",
+                                            "Guardado rápido cargado",
+                                            "Salvataggio rapido caricato",
+                                            "Schnellspeicherung geladen",
+                                        ),
+                                        localize_stage_title(&qs.meta.level, lang),
                                         qs.meta.saved_time_display
                                     );
                                     self.set_quicksave_toast(msg, egui::Color32::from_rgb(132, 228, 255));
@@ -1459,7 +1640,18 @@ impl LevelView {
                                 }
                                 Err(e) => {
                                     log::warn!("{}: failed to apply quicksave on load: {e}", self.name);
-                                    self.set_quicksave_toast("Could not restore quicksave", BERRY);
+                                    let lang = self.language;
+                                    self.set_quicksave_toast(
+                                        t(
+                                            lang,
+                                            "Could not restore quicksave",
+                                            "Impossible de restaurer la sauvegarde rapide",
+                                            "No se pudo restaurar el guardado rápido",
+                                            "Impossibile ripristinare il salvataggio rapido",
+                                            "Schnellspeicherung konnte nicht wiederhergestellt werden",
+                                        ),
+                                        BERRY,
+                                    );
                                 }
                             }
                         }
@@ -1600,7 +1792,7 @@ impl LevelView {
 
     /// Draws the brief top-center badge after toggling Classic ↔ Remastered graphics (`F1`),
     /// animated in sync with the GPU cinematic era transition.
-    fn draw_graphics_toast(&self, painter: &egui::Painter, screen: egui::Rect) {
+    fn draw_graphics_toast(&self, painter: &egui::Painter, screen: egui::Rect, lang: Language) {
         let Some((classic, at)) = self.graphics_toast else { return };
         let elapsed = at.elapsed().as_secs_f32();
         if elapsed >= 2.2 {
@@ -1613,12 +1805,48 @@ impl LevelView {
         let slide_y = (1.0 - fade_in_ease) * -10.0;
         let (label, accent) = if classic {
             (
-                if self.using_gamepad { "Classic Graphics (2003)  ·  D-Pad →" } else { "Classic Graphics (2003)  ·  F1" },
+                if self.using_gamepad {
+                    t(
+                        lang,
+                        "Classic Graphics (2003)  ·  D-Pad →",
+                        "Graphismes Classiques (2003)  ·  Croix →",
+                        "Gráficos Clásicos (2003)  ·  Cruceta →",
+                        "Grafica Classica (2003)  ·  Croce →",
+                        "Klassische Grafik (2003)  ·  Steuerkreuz →",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Classic Graphics (2003)  ·  F1",
+                        "Graphismes Classiques (2003)  ·  F1",
+                        "Gráficos Clásicos (2003)  ·  F1",
+                        "Grafica Classica (2003)  ·  F1",
+                        "Klassische Grafik (2003)  ·  F1",
+                    )
+                },
                 egui::Color32::from_rgb(248, 202, 118),
             )
         } else {
             (
-                if self.using_gamepad { "Remastered Graphics  ·  D-Pad →" } else { "Remastered Graphics  ·  F1" },
+                if self.using_gamepad {
+                    t(
+                        lang,
+                        "Remastered Graphics  ·  D-Pad →",
+                        "Graphismes Remastered  ·  Croix →",
+                        "Gráficos Remastered  ·  Cruceta →",
+                        "Grafica Remastered  ·  Croce →",
+                        "Remastered-Grafik  ·  Steuerkreuz →",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Remastered Graphics  ·  F1",
+                        "Graphismes Remastered  ·  F1",
+                        "Gráficos Remastered  ·  F1",
+                        "Grafica Remastered  ·  F1",
+                        "Remastered-Grafik  ·  F1",
+                    )
+                },
                 egui::Color32::from_rgb(132, 228, 255),
             )
         };
@@ -1752,17 +1980,29 @@ impl LevelView {
             self.camera.fov_y = settings.display.fov_deg.clamp(50.0, 105.0).to_radians();
         }
 
+        let lang = settings.language;
+
         // Fullscreen Bink (`.bik`) video cutscene playback (Doctor Otto/Roméo/Art Rytus, world FMVs).
         if self.active_video.is_some() {
             if ui.input(|i| settings.keybinds.quicksave.is_pressed(i)) {
-                self.set_quicksave_toast("Quicksave is not available during cutscenes", BERRY);
+                self.set_quicksave_toast(
+                    t(
+                        lang,
+                        "Quicksave is not available during cutscenes",
+                        "Sauvegarde rapide indisponible pendant les cinématiques",
+                        "Guardado rápido no disponible durante cinemáticas",
+                        "Salvataggio rapido non disponibile durante i filmati",
+                        "Schnellspeichern in Zwischensequenzen nicht verfügbar",
+                    ),
+                    BERRY,
+                );
             }
             if ui.input(|i| settings.keybinds.quickload.is_pressed(i)) {
-                if let Some(ql) = self.attempt_quickload() {
+                if let Some(ql) = self.attempt_quickload(lang) {
                     return (Some(ql), settings_changed);
                 }
             }
-            let vid_action = self.video_cutscene_frame(ui, pad, controller_name);
+            let vid_action = self.video_cutscene_frame(ui, pad, controller_name, lang);
             self.draw_quicksave_toast(&painter, screen);
             return (vid_action, settings_changed);
         }
@@ -1770,10 +2010,10 @@ impl LevelView {
         // Global in-game Quicksave & Quickload bindings (suppressed while capturing a new keybind).
         if self.rebinding_action.is_none() {
             if ui.input(|i| settings.keybinds.quicksave.is_pressed(i)) {
-                self.attempt_quicksave();
+                self.attempt_quicksave(lang);
             }
             if ui.input(|i| settings.keybinds.quickload.is_pressed(i)) {
-                if let Some(ql) = self.attempt_quickload() {
+                if let Some(ql) = self.attempt_quickload(lang) {
                     return (Some(ql), settings_changed);
                 }
             }
@@ -1804,9 +2044,23 @@ impl LevelView {
             };
             self.set_quicksave_toast(
                 if next_classic {
-                    "Classic 2003 UI  ·  F2"
+                    t(
+                        lang,
+                        "Classic 2003 UI  ·  F2",
+                        "Interface Classique 2003  ·  F2",
+                        "Interfaz Clásica 2003  ·  F2",
+                        "Interfaccia Classica 2003  ·  F2",
+                        "Klassische 2003-UI  ·  F2",
+                    )
                 } else {
-                    "Remastered UI  ·  F2"
+                    t(
+                        lang,
+                        "Remastered UI  ·  F2",
+                        "Interface Remastered  ·  F2",
+                        "Interfaz Remastered  ·  F2",
+                        "Interfaccia Remastered  ·  F2",
+                        "Remastered-UI  ·  F2",
+                    )
                 },
                 if next_classic {
                     egui::Color32::from_rgb(248, 202, 118)
@@ -1831,9 +2085,23 @@ impl LevelView {
                 let on = settings.display.rt_gi;
                 self.set_quicksave_toast(
                     if on {
-                        "RT Global Illumination: ON  ·  F4"
+                        t(
+                            lang,
+                            "RT Global Illumination: ON  ·  F4",
+                            "Illumination globale RT : ACTIVÉE  ·  F4",
+                            "Iluminación global RT: SÍ  ·  F4",
+                            "Illuminazione globale RT: ATTIVA  ·  F4",
+                            "RT-Globalbeleuchtung: EIN  ·  F4",
+                        )
                     } else {
-                        "RT Global Illumination: OFF  ·  F4"
+                        t(
+                            lang,
+                            "RT Global Illumination: OFF  ·  F4",
+                            "Illumination globale RT : DÉSACTIVÉE  ·  F4",
+                            "Iluminación global RT: NO  ·  F4",
+                            "Illuminazione globale RT: DISATTIVA  ·  F4",
+                            "RT-Globalbeleuchtung: AUS  ·  F4",
+                        )
                     },
                     if on { EMERALD } else { egui::Color32::from_rgb(180, 198, 224) },
                 );
@@ -1841,7 +2109,14 @@ impl LevelView {
                 log::info!("{}: RT Global Illumination toggled {}", self.name, if on { "ON" } else { "OFF" });
             } else {
                 self.set_quicksave_toast(
-                    "Ray Tracing requires Remastered mode (F1)",
+                    t(
+                        lang,
+                        "Ray Tracing requires Remastered mode (F1)",
+                        "Le Ray Tracing requiert le mode Remastered (F1)",
+                        "El Ray Tracing requiere el modo Remastered (F1)",
+                        "Il Ray Tracing richiede la modalità Remastered (F1)",
+                        "Raytracing erfordert den Remastered-Modus (F1)",
+                    ),
                     egui::Color32::from_rgb(248, 202, 118),
                 );
             }
@@ -1913,7 +2188,7 @@ impl LevelView {
             self.toggle_photo_mode();
         }
         if self.photo.active {
-            let (photo_action, photo_display_changed) = self.photo_frame(ui, dt, response, &mut settings.display, pad, settings.controller.camera_sensitivity);
+            let (photo_action, photo_display_changed) = self.photo_frame(ui, dt, response, &mut settings.display, pad, settings.controller.camera_sensitivity, lang);
             return (photo_action, settings_changed || photo_display_changed);
         }
         let requested = matches!(self.state, State::Ready(_)) && std::mem::take(&mut self.play_requested);
@@ -2018,22 +2293,36 @@ impl LevelView {
         let is_dev_playground = self.name.eq_ignore_ascii_case(crate::render::dev_playground::DEV_PLAYGROUND_LEVEL);
         let pad_kind = pad.kind;
         let pad = 18.0;
+        let display_name = localize_stage_title(&self.name, lang);
         let title = match &self.state {
             State::Loading(_) => {
                 if is_dev_playground {
                     "Loading Dev Model Showcase Playground…".to_owned()
                 } else {
-                    format!("Loading {}…", self.name)
+                    format!(
+                        "{} {display_name}…",
+                        t(lang, "Loading", "Chargement de", "Cargando", "Caricamento di", "Lade")
+                    )
                 }
             }
             State::Ready(_) => {
                 if is_dev_playground {
                     "Dev Model Showcase Playground".to_owned()
                 } else {
-                    self.name.clone()
+                    display_name
                 }
             }
-            State::Failed(_) => format!("{} could not be loaded", self.name),
+            State::Failed(_) => format!(
+                "{display_name} {}",
+                t(
+                    lang,
+                    "could not be loaded",
+                    "n'a pas pu être chargé",
+                    "no se pudo cargar",
+                    "non può essere caricato",
+                    "konnte nicht geladen werden",
+                )
+            ),
         };
         let mut lines = Vec::new();
         if let Some((note, at)) = &self.play_note {
@@ -2100,12 +2389,33 @@ impl LevelView {
         } else if self.using_gamepad {
             let ps = pad_kind == ControllerKind::PlayStation;
             if ps {
-                "Free Camera · L-Stick move · R-Stick look · R1/L1 up/down · Square fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · Create photo · Options back"
+                t(
+                    lang,
+                    "Free Camera · L-Stick move · R-Stick look · R1/L1 up/down · Square fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · Create photo · Options back",
+                    "Caméra libre · Stick G bouger · Stick D vue · R1/L1 haut/bas · Carré rapide · Croix ↑↓ vitesse · ← jouer · → graphismes · Create photo · Options retour",
+                    "Cámara libre · Stick I mover · Stick D vista · R1/L1 subir/bajar · Cuadrado rápido · Cruceta ↑↓ vel. · ← jugar · → gráficos · Create foto · Options volver",
+                    "Telecamera libera · Stick S muovi · Stick D visuale · R1/L1 su/giù · Quadrato veloce · Croce ↑↓ vel. · ← gioca · → grafica · Create foto · Options indietro",
+                    "Freie Kamera · L-Stick bewegen · R-Stick umsehen · R1/L1 hoch/runter · Quadrat schnell · Steuerkreuz ↑↓ Tempo · ← Spielen · → Grafik · Create Foto · Options zurück",
+                )
             } else {
-                "Free Camera · L-Stick move · R-Stick look · RB/LB up/down · X fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · View photo · Menu back"
+                t(
+                    lang,
+                    "Free Camera · L-Stick move · R-Stick look · RB/LB up/down · X fast · D-Pad ↑↓ speed · D-Pad ← play Rayman · D-Pad → graphics · View photo · Menu back",
+                    "Caméra libre · Stick G bouger · Stick D vue · RB/LB haut/bas · X rapide · Croix ↑↓ vitesse · ← jouer · → graphismes · Vue photo · Menu retour",
+                    "Cámara libre · Stick I mover · Stick D vista · RB/LB subir/bajar · X rápido · Cruceta ↑↓ vel. · ← jugar · → gráficos · Vista foto · Menú volver",
+                    "Telecamera libera · Stick S muovi · Stick D visuale · RB/LB su/giù · X veloce · Croce ↑↓ vel. · ← gioca · → grafica · Visualizza foto · Menu indietro",
+                    "Freie Kamera · L-Stick bewegen · R-Stick umsehen · RB/LB hoch/runter · X schnell · Steuerkreuz ↑↓ Tempo · ← Spielen · → Grafik · Ansicht Foto · Menü zurück",
+                )
             }
         } else {
-            "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F1 graphics · F2 UI · F6 photo · P play Rayman · Esc back"
+            t(
+                lang,
+                "Drag to look · WASD to move · E and Q up and down · Shift faster · wheel sets speed · F splash · G gust · F1 graphics · F2 UI · F6 photo · P play Rayman · Esc back",
+                "Glisser vue · ZQSD/WASD bouger · E/Q haut/bas · Maj rapide · Molette vitesse · F eau · G vent · F1 graphismes · F2 UI · F6 photo · P jouer · Échap retour",
+                "Arrastrar vista · WASD mover · E/Q subir/bajar · Mayús rápido · Rueda vel. · F agua · G viento · F1 gráficos · F2 UI · F6 foto · P jugar · Esc volver",
+                "Trascina visuale · WASD muovi · E/Q su/giù · Maiusc veloce · Rotella vel. · F acqua · G vento · F1 grafica · F2 UI · F6 foto · P gioca · Esc indietro",
+                "Ziehen umsehen · WASD bewegen · E/Q hoch/runter · Shift schnell · Mausrad Tempo · F Wasser · G Wind · F1 Grafik · F2 UI · F6 Foto · P spielen · Esc zurück",
+            )
         };
         let hint = painter.layout_no_wrap(hint.to_owned(), body(14.0), LILAC);
         let at = screen.left_bottom() + egui::vec2(pad + 12.0, -pad - 8.0 - hint.size().y);
@@ -2115,7 +2425,7 @@ impl LevelView {
                 settings_changed = true;
             }
         }
-        self.draw_graphics_toast(&painter, screen);
+        self.draw_graphics_toast(&painter, screen, lang);
         self.draw_quicksave_toast(&painter, screen);
         self.draw_screenshot_feedback(&painter, screen, true);
         if !self.pending_hud_images.is_empty() {
@@ -2144,7 +2454,7 @@ impl LevelView {
                 } else {
                     None
                 };
-                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp), classic_arg);
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp), classic_arg, lang);
                 if !world.cinemascope && !scene.secret_finder_targets().is_empty() {
                     crate::hud::draw_secret_finder_guides(
                         &painter,
@@ -2153,10 +2463,11 @@ impl LevelView {
                         self.camera.position,
                         vp,
                         scene.elapsed(),
+                        lang,
                     );
                 }
                 if !self.stat_popups.is_empty() {
-                    crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, false, world.cinemascope, classic_hud_on);
+                    crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, false, world.cinemascope, classic_hud_on, lang);
                     ui.ctx().request_repaint();
                 }
             }
@@ -2484,8 +2795,9 @@ impl LevelView {
                 i.key_pressed(Key::C),
             )
         });
+        let lang = settings.language;
         if self.sk8_skip_prompt {
-            return self.sk8_skip_prompt_frame(ui, pad, controller_name);
+            return self.sk8_skip_prompt_frame(ui, pad, controller_name, lang);
         }
         if self.paused {
             if esc || pad.start_pressed || pad.east_pressed {
@@ -2853,23 +3165,79 @@ impl LevelView {
                     r3_sim::SkippableStage::IntroFlight => {
                         if self.using_gamepad {
                             match pad.kind {
-                                ControllerKind::PlayStation => "Cross · Skip Stage",
-                                ControllerKind::Nintendo => "B · Skip Stage",
-                                _ => "A · Skip Stage",
+                                ControllerKind::PlayStation => t(
+                                    lang,
+                                    "Cross · Skip Stage",
+                                    "Croix · Passer le niveau",
+                                    "Cruz · Saltar fase",
+                                    "Croce · Salta livello",
+                                    "Kreuz · Abschnitt überspringen",
+                                ),
+                                ControllerKind::Nintendo => t(
+                                    lang,
+                                    "B · Skip Stage",
+                                    "B · Passer le niveau",
+                                    "B · Saltar fase",
+                                    "B · Salta livello",
+                                    "B · Abschnitt überspringen",
+                                ),
+                                _ => t(
+                                    lang,
+                                    "A · Skip Stage",
+                                    "A · Passer le niveau",
+                                    "A · Saltar fase",
+                                    "A · Salta livello",
+                                    "A · Abschnitt überspringen",
+                                ),
                             }
                         } else {
-                            "Enter / Tab · Skip Stage"
+                            t(
+                                lang,
+                                "Enter / Tab · Skip Stage",
+                                "Entrée / Tab · Passer le niveau",
+                                "Intro / Tab · Saltar fase",
+                                "Invio / Tab · Salta livello",
+                                "Enter / Tab · Abschnitt überspringen",
+                            )
                         }
                     }
                     r3_sim::SkippableStage::TeensieHighway { .. } | r3_sim::SkippableStage::BoatLevel { .. } => {
                         if self.using_gamepad {
                             match pad.kind {
-                                ControllerKind::PlayStation => "Triangle · Skip Stage (Full Score)",
-                                ControllerKind::Nintendo => "X · Skip Stage (Full Score)",
-                                _ => "Y · Skip Stage (Full Score)",
+                                ControllerKind::PlayStation => t(
+                                    lang,
+                                    "Triangle · Skip Stage (Full Score)",
+                                    "Triangle · Passer (Score max)",
+                                    "Triángulo · Saltar (Puntos máx.)",
+                                    "Triangolo · Salta (Punti max)",
+                                    "Dreieck · Überspringen (Volle Punkte)",
+                                ),
+                                ControllerKind::Nintendo => t(
+                                    lang,
+                                    "X · Skip Stage (Full Score)",
+                                    "X · Passer (Score max)",
+                                    "X · Saltar (Puntos máx.)",
+                                    "X · Salta (Punti max)",
+                                    "X · Überspringen (Volle Punkte)",
+                                ),
+                                _ => t(
+                                    lang,
+                                    "Y · Skip Stage (Full Score)",
+                                    "Y · Passer (Score max)",
+                                    "Y · Saltar (Puntos máx.)",
+                                    "Y · Salta (Punti max)",
+                                    "Y · Überspringen (Volle Punkte)",
+                                ),
                             }
                         } else {
-                            "Enter / Tab · Skip Stage (Full Score)"
+                            t(
+                                lang,
+                                "Enter / Tab · Skip Stage (Full Score)",
+                                "Entrée / Tab · Passer (Score max)",
+                                "Intro / Tab · Saltar (Puntos máx.)",
+                                "Invio / Tab · Salta (Punti max)",
+                                "Enter / Tab · Überspringen (Volle Punkte)",
+                            )
                         }
                     }
                 };
@@ -2877,12 +3245,40 @@ impl LevelView {
             } else if is_skippable {
                 let skip_prompt = if self.using_gamepad {
                     match pad.kind {
-                        ControllerKind::PlayStation => "Cross · Skip",
-                        ControllerKind::Nintendo => "B · Skip",
-                        _ => "A · Skip",
+                        ControllerKind::PlayStation => t(
+                            lang,
+                            "Cross · Skip",
+                            "Croix · Passer",
+                            "Cruz · Saltar",
+                            "Croce · Salta",
+                            "Kreuz · Überspringen",
+                        ),
+                        ControllerKind::Nintendo => t(
+                            lang,
+                            "B · Skip",
+                            "B · Passer",
+                            "B · Saltar",
+                            "B · Salta",
+                            "B · Überspringen",
+                        ),
+                        _ => t(
+                            lang,
+                            "A · Skip",
+                            "A · Passer",
+                            "A · Saltar",
+                            "A · Salta",
+                            "A · Überspringen",
+                        ),
                     }
                 } else {
-                    "Enter / Tab · Skip"
+                    t(
+                        lang,
+                        "Enter / Tab · Skip",
+                        "Entrée / Tab · Passer",
+                        "Intro / Tab · Saltar",
+                        "Invio / Tab · Salta",
+                        "Enter / Tab · Überspringen",
+                    )
                 };
                 Some((self.skipping_cutscene, skip_prompt))
             } else {
@@ -2895,7 +3291,7 @@ impl LevelView {
             } else {
                 None
             };
-            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp), classic_arg);
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp), classic_arg, lang);
             if !cinemascope && !scene.secret_finder_targets().is_empty() {
                 crate::hud::draw_secret_finder_guides(
                     &painter,
@@ -2904,10 +3300,11 @@ impl LevelView {
                     position,
                     vp,
                     scene.elapsed(),
+                    lang,
                 );
             }
             if !self.stat_popups.is_empty() {
-                crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, true, cinemascope, classic_hud_on);
+                crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, true, cinemascope, classic_hud_on, lang);
                 ui.ctx().request_repaint();
             }
         }
@@ -2945,33 +3342,68 @@ impl LevelView {
             let can_cancel = scene.world().is_some_and(|w| w.can_cancel_shock_rocket_aim());
             let ps = pad.kind == ControllerKind::PlayStation;
             let btn = if self.using_gamepad {
-                if ps { "Square" } else { "X" }
+                if ps {
+                    t(lang, "Square", "Carré", "Cuadrado", "Quadrato", "Quadrat")
+                } else {
+                    "X"
+                }
             } else {
-                "Left Click"
+                t(lang, "Left Click", "Clic gauche", "Clic izq.", "Clic sx", "Linksklick")
             };
             let cancel_btn = if self.using_gamepad {
-                if ps { "Circle" } else { "B" }
+                if ps {
+                    t(lang, "Circle", "Rond", "Círculo", "Cerchio", "Kreis")
+                } else {
+                    "B"
+                }
             } else {
-                "Right Click"
+                t(lang, "Right Click", "Clic droit", "Clic der.", "Clic dx", "Rechtsklick")
             };
+            let fire_lbl = t(lang, "Fire", "Tirer", "Disparar", "Fuoco", "Feuern");
+            let cancel_lbl = t(lang, "Cancel", "Annuler", "Cancelar", "Annulla", "Abbrechen");
+            let hold_lbl = t(lang, "Hold", "Maintenir", "Mantén", "Tieni premuto", "Halten:");
+            let boost_hint = t(
+                lang,
+                "in flight to Boost",
+                "en vol pour accélérer",
+                "en vuelo para acelerar",
+                "in volo per turbo",
+                "im Flug für Boost",
+            );
+            let fly_faster = t(
+                lang,
+                "to fly faster",
+                "pour voler plus vite",
+                "para volar más rápido",
+                "per volare più veloce",
+                "für mehr Tempo",
+            );
+            let rocket_speed = t(
+                lang,
+                "1.85× Rocket Speed",
+                "Vitesse ×1,85",
+                "Velocidad ×1,85",
+                "Velocità ×1,85",
+                "1,85× Raketentempo",
+            );
             let (tag, detail, active) = match rocket_state {
                 r3_sim::ShockRocketState::Aiming => (
-                    "SHOCK ROCKET",
+                    t(lang, "SHOCK ROCKET", "ROQUETTE", "COHETE", "RAZZO", "SCHOCKRAKETE"),
                     if can_cancel {
-                        format!("{btn} Fire  ·  {cancel_btn} Cancel  ·  Hold {btn} in flight to Boost")
+                        format!("{btn} {fire_lbl}  ·  {cancel_btn} {cancel_lbl}  ·  {hold_lbl} {btn} {boost_hint}")
                     } else {
-                        format!("{btn} Fire  ·  Hold {btn} in flight to Boost")
+                        format!("{btn} {fire_lbl}  ·  {hold_lbl} {btn} {boost_hint}")
                     },
                     false,
                 ),
                 r3_sim::ShockRocketState::Flying { boosting: false } => (
-                    "ROCKET BOOST",
-                    format!("Hold {btn} to fly faster"),
+                    t(lang, "ROCKET BOOST", "TURBO ROQUETTE", "TURBO COHETE", "TURBO RAZZO", "RAKETEN-BOOST"),
+                    format!("{hold_lbl} {btn} {fly_faster}"),
                     false,
                 ),
                 r3_sim::ShockRocketState::Flying { boosting: true } => (
-                    "BOOSTING",
-                    format!("Hold {btn}  ·  1.85× Rocket Speed"),
+                    t(lang, "BOOSTING", "ACCÉLÉRATION", "ACELERANDO", "TURBO ATTIVO", "BOOST AKTIV"),
+                    format!("{hold_lbl} {btn}  ·  {rocket_speed}"),
                     true,
                 ),
             };
@@ -2998,65 +3430,229 @@ impl LevelView {
             let hint = if self.using_gamepad {
                 if is_credits {
                     if ps {
-                        "End Credits · Cross Finish · Options Pause"
+                        t(
+                            lang,
+                            "End Credits · Cross Finish · Options Pause",
+                            "Crédits · Croix Terminer · Options Pause",
+                            "Créditos · Cruz Terminar · Options Pausa",
+                            "Titoli · Croce Termina · Options Pausa",
+                            "Abspann · Kreuz Beenden · Options Pause",
+                        )
                     } else {
-                        "End Credits · A Finish · Start Pause"
+                        t(
+                            lang,
+                            "End Credits · A Finish · Start Pause",
+                            "Crédits · A Terminer · Start Pause",
+                            "Créditos · A Terminar · Start Pausa",
+                            "Titoli · A Termina · Start Pausa",
+                            "Abspann · A Beenden · Start Pause",
+                        )
                     }
                 } else if is_shock_rocket {
                     let can_cancel = scene.world().is_some_and(|w| w.can_cancel_shock_rocket_aim());
                     if ps {
                         if can_cancel {
-                            "Shock Rocket · Stick steer · Square Fire · Circle Cancel · Options Pause"
+                            t(
+                                lang,
+                                "Shock Rocket · Stick steer · Square Fire · Circle Cancel · Options Pause",
+                                "Roquette · Stick guider · Carré Tirer · Rond Annuler · Options Pause",
+                                "Cohete · Stick dirigir · Cuadrado Disparar · Círculo Cancelar · Options Pausa",
+                                "Razzo · Stick guida · Quadrato Spara · Cerchio Annulla · Options Pausa",
+                                "Schockrakete · Stick steuern · Quadrat Feuern · Kreis Abbrechen · Options Pause",
+                            )
                         } else {
-                            "Shock Rocket · Stick steer · Square Fire / Hold Boost · Options Pause"
+                            t(
+                                lang,
+                                "Shock Rocket · Stick steer · Square Fire / Hold Boost · Options Pause",
+                                "Roquette · Stick guider · Carré Tirer / Maintenir Turbo · Options Pause",
+                                "Cohete · Stick dirigir · Cuadrado Disparar / Mantén Turbo · Options Pausa",
+                                "Razzo · Stick guida · Quadrato Spara / Tieni Turbo · Options Pausa",
+                                "Schockrakete · Stick steuern · Quadrat Feuern / Halten Boost · Options Pause",
+                            )
                         }
                     } else if can_cancel {
-                        "Shock Rocket · Stick steer · X Fire · B Cancel · Start Pause"
+                        t(
+                            lang,
+                            "Shock Rocket · Stick steer · X Fire · B Cancel · Start Pause",
+                            "Roquette · Stick guider · X Tirer · B Annuler · Start Pause",
+                            "Cohete · Stick dirigir · X Disparar · B Cancelar · Start Pausa",
+                            "Razzo · Stick guida · X Spara · B Annulla · Start Pausa",
+                            "Schockrakete · Stick steuern · X Feuern · B Abbrechen · Start Pause",
+                        )
                     } else {
-                        "Shock Rocket · Stick steer · X Fire / Hold Boost · Start Pause"
+                        t(
+                            lang,
+                            "Shock Rocket · Stick steer · X Fire / Hold Boost · Start Pause",
+                            "Roquette · Stick guider · X Tirer / Maintenir Turbo · Start Pause",
+                            "Cohete · Stick dirigir · X Disparar / Mantén Turbo · Start Pausa",
+                            "Razzo · Stick guida · X Spara / Tieni Turbo · Start Pausa",
+                            "Schockrakete · Stick steuern · X Feuern / Halten Boost · Start Pause",
+                        )
                     }
                 } else if let Some(rf_mode) = razorfly_mode {
                     match (rf_mode, ps) {
-                        (r3_sim::RazorFlyMode::Turret, true) => "Armaguiddon Turret · Stick aim · Hold Cross / Square Shoot · Options Pause",
-                        (r3_sim::RazorFlyMode::Turret, false) => "Armaguiddon Turret · Stick aim · Hold A / X Shoot · Start Pause",
-                        (r3_sim::RazorFlyMode::Bombing, true) => "Armaguiddon Bomber · Stick fly · Hold/Release Square Drop Bomb · Options Pause",
-                        (r3_sim::RazorFlyMode::Bombing, false) => "Armaguiddon Bomber · Stick fly · Hold/Release X Drop Bomb · Start Pause",
-                        (_, true) => "Armaguiddon · Stick steer · Hold Cross Accelerate · Options Pause",
-                        (_, false) => "Armaguiddon · Stick steer · Hold A Accelerate · Start Pause",
+                        (r3_sim::RazorFlyMode::Turret, true) => t(
+                            lang,
+                            "Armaguiddon Turret · Stick aim · Hold Cross / Square Shoot · Options Pause",
+                            "Tourelle Armaguiddon · Stick viser · Maintenir Croix / Carré Tirer · Options Pause",
+                            "Torreta Armaguiddon · Stick apuntar · Mantén Cruz / Cuadrado Disparar · Options Pausa",
+                            "Torretta Armaguiddon · Stick mira · Tieni Croce / Quadrato Spara · Options Pausa",
+                            "Armaguiddon-Geschütz · Stick zielen · Kreuz / Quadrat halten Schießen · Options Pause",
+                        ),
+                        (r3_sim::RazorFlyMode::Turret, false) => t(
+                            lang,
+                            "Armaguiddon Turret · Stick aim · Hold A / X Shoot · Start Pause",
+                            "Tourelle Armaguiddon · Stick viser · Maintenir A / X Tirer · Start Pause",
+                            "Torreta Armaguiddon · Stick apuntar · Mantén A / X Disparar · Start Pausa",
+                            "Torretta Armaguiddon · Stick mira · Tieni A / X Spara · Start Pausa",
+                            "Armaguiddon-Geschütz · Stick zielen · A / X halten Schießen · Start Pause",
+                        ),
+                        (r3_sim::RazorFlyMode::Bombing, true) => t(
+                            lang,
+                            "Armaguiddon Bomber · Stick fly · Hold/Release Square Drop Bomb · Options Pause",
+                            "Bombardier Armaguiddon · Stick voler · Maintenir/Relâcher Carré Bombe · Options Pause",
+                            "Bombardero Armaguiddon · Stick volar · Mantén/Suelta Cuadrado Bomba · Options Pausa",
+                            "Bombardiere Armaguiddon · Stick vola · Tieni/Rilascia Quadrato Bomba · Options Pausa",
+                            "Armaguiddon-Bomber · Stick fliegen · Quadrat halten/loslassen Bombe · Options Pause",
+                        ),
+                        (r3_sim::RazorFlyMode::Bombing, false) => t(
+                            lang,
+                            "Armaguiddon Bomber · Stick fly · Hold/Release X Drop Bomb · Start Pause",
+                            "Bombardier Armaguiddon · Stick voler · Maintenir/Relâcher X Bombe · Start Pause",
+                            "Bombardero Armaguiddon · Stick volar · Mantén/Suelta X Bomba · Start Pausa",
+                            "Bombardiere Armaguiddon · Stick vola · Tieni/Rilascia X Bomba · Start Pausa",
+                            "Armaguiddon-Bomber · Stick fliegen · X halten/loslassen Bombe · Start Pause",
+                        ),
+                        (_, true) => t(
+                            lang,
+                            "Armaguiddon · Stick steer · Hold Cross Accelerate · Options Pause",
+                            "Armaguiddon · Stick piloter · Maintenir Croix Accélérer · Options Pause",
+                            "Armaguiddon · Stick pilotar · Mantén Cruz Acelerar · Options Pausa",
+                            "Armaguiddon · Stick pilota · Tieni Croce Accelera · Options Pausa",
+                            "Armaguiddon · Stick steuern · Kreuz halten Beschleunigen · Options Pause",
+                        ),
+                        (_, false) => t(
+                            lang,
+                            "Armaguiddon · Stick steer · Hold A Accelerate · Start Pause",
+                            "Armaguiddon · Stick piloter · Maintenir A Accélérer · Start Pause",
+                            "Armaguiddon · Stick pilotar · Mantén A Acelerar · Start Pausa",
+                            "Armaguiddon · Stick pilota · Tieni A Accelera · Start Pausa",
+                            "Armaguiddon · Stick steuern · A halten Beschleunigen · Start Pause",
+                        ),
                     }
                 } else if now_fp {
                     if ps {
-                        "Look Mode · Stick look · R1/R2 Zoom in · L1/L2 Zoom out · Triangle/Circle Exit"
+                        t(
+                            lang,
+                            "Look Mode · Stick look · R1/R2 Zoom in · L1/L2 Zoom out · Triangle/Circle Exit",
+                            "Mode Vue · Stick regarder · R1/R2 Zoom + · L1/L2 Zoom - · Triangle/Rond Quitter",
+                            "Modo Vista · Stick mirar · R1/R2 Acercar · L1/L2 Alejar · Triángulo/Círculo Salir",
+                            "Modalità Visuale · Stick guarda · R1/R2 Zoom + · L1/L2 Zoom - · Triangolo/Cerchio Esci",
+                            "Ego-Ansicht · Stick umsehen · R1/R2 Reinzoomen · L1/L2 Rauszoomen · Dreieck/Kreis Zurück",
+                        )
                     } else {
-                        "Look Mode · Stick look · RB/RT Zoom in · LB/LT Zoom out · Y/B Exit"
+                        t(
+                            lang,
+                            "Look Mode · Stick look · RB/RT Zoom in · LB/LT Zoom out · Y/B Exit",
+                            "Mode Vue · Stick regarder · RB/RT Zoom + · LB/LT Zoom - · Y/B Quitter",
+                            "Modo Vista · Stick mirar · RB/RT Acercar · LB/LT Alejar · Y/B Salir",
+                            "Modalità Visuale · Stick guarda · RB/RT Zoom + · LB/LT Zoom - · Y/B Esci",
+                            "Ego-Ansicht · Stick umsehen · RB/RT Reinzoomen · LB/LT Rauszoomen · Y/B Zurück",
+                        )
                     }
                 } else if ps {
-                    "L-Stick Move/Sneak · R-Stick Camera · D-Pad ↑↓ Zoom · ← Free Cam · → Graphics · Cross Jump · Square Shoot · R1/R2 Lock · L1/L2 Roll · Circle Grimace · Triangle Look · Create Photo · Options Pause"
+                    t(
+                        lang,
+                        "L-Stick Move/Sneak · R-Stick Camera · D-Pad ↑↓ Zoom · ← Free Cam · → Graphics · Cross Jump · Square Shoot · R1/R2 Lock · L1/L2 Roll · Circle Grimace · Triangle Look · Create Photo · Options Pause",
+                        "Stick G Bouger · Stick D Caméra · Croix ↑↓ Zoom · ← Cam libre · → Graph. · Croix Saut · Carré Tir · R1/R2 Verrou · L1/L2 Roulade · Rond Grimace · Triangle Vue · Create Photo · Options Pause",
+                        "Stick I Mover · Stick D Cámara · Cruceta ↑↓ Zoom · ← Cám. libre · → Gráf. · Cruz Saltar · Cuadrado Disparo · R1/R2 Fijar · L1/L2 Rodar · Círculo Mueca · Triángulo Vista · Create Foto · Options Pausa",
+                        "Stick S Muovi · Stick D Camera · Croce ↑↓ Zoom · ← Cam libera · → Graf. · Croce Salta · Quadrato Spara · R1/R2 Aggancia · L1/L2 Rotola · Cerchio Smorfia · Triangolo Visuale · Create Foto · Options Pausa",
+                        "L-Stick Bewegen · R-Stick Kamera · ↑↓ Zoom · ← Freie Kam. · → Grafik · Kreuz Sprung · Quadrat Schuss · R1/R2 Ziel · L1/L2 Rolle · Kreis Grimasse · Dreieck Sicht · Create Foto · Options Pause",
+                    )
                 } else {
-                    "L-Stick Move/Sneak · R-Stick Camera · D-Pad ↑↓ Zoom · ← Free Cam · → Graphics · A Jump · X Shoot · RB/RT Lock · LB/LT Roll · B Grimace · Y Look · View Photo · Menu Pause"
+                    t(
+                        lang,
+                        "L-Stick Move/Sneak · R-Stick Camera · D-Pad ↑↓ Zoom · ← Free Cam · → Graphics · A Jump · X Shoot · RB/RT Lock · LB/LT Roll · B Grimace · Y Look · View Photo · Menu Pause",
+                        "Stick G Bouger · Stick D Caméra · Croix ↑↓ Zoom · ← Cam libre · → Graph. · A Saut · X Tir · RB/RT Verrou · LB/LT Roulade · B Grimace · Y Vue · Vue Photo · Menu Pause",
+                        "Stick I Mover · Stick D Cámara · Cruceta ↑↓ Zoom · ← Cám. libre · → Gráf. · A Saltar · X Disparo · RB/RT Fijar · LB/LT Rodar · B Mueca · Y Vista · Vista Foto · Menú Pausa",
+                        "Stick S Muovi · Stick D Camera · Croce ↑↓ Zoom · ← Cam libera · → Graf. · A Salta · X Spara · RB/RT Aggancia · LB/LT Rotola · B Smorfia · Y Visuale · Visual. Foto · Menu Pausa",
+                        "L-Stick Bewegen · R-Stick Kamera · ↑↓ Zoom · ← Freie Kam. · → Grafik · A Sprung · X Schuss · RB/RT Ziel · LB/LT Rolle · B Grimasse · Y Sicht · Ansicht Foto · Menü Pause",
+                    )
                 }
             } else if is_credits {
-                "End Credits · Enter or Space to finish · Esc pause"
+                t(
+                    lang,
+                    "End Credits · Enter or Space to finish · Esc pause",
+                    "Crédits de fin · Entrée ou Espace pour terminer · Échap pause",
+                    "Créditos finales · Intro o Espacio para terminar · Esc pausa",
+                    "Titoli di coda · Invio o Spazio per terminare · Esc pausa",
+                    "Abspann · Enter oder Leertaste zum Beenden · Esc Pause",
+                )
             } else if is_shock_rocket {
                 if scene.world().is_some_and(|w| w.can_cancel_shock_rocket_aim()) {
-                    "Shock Rocket · Mouse / WASD steer · LMB fire · RMB / C cancel · F1 graphics · Esc pause"
+                    t(
+                        lang,
+                        "Shock Rocket · Mouse / WASD steer · LMB fire · RMB / C cancel · F1 graphics · Esc pause",
+                        "Roquette · Souris / ZQSD guider · Clic G tirer · Clic D / C annuler · F1 graphismes · Échap pause",
+                        "Cohete · Ratón / WASD dirigir · Clic I disparar · Clic D / C cancelar · F1 gráficos · Esc pausa",
+                        "Razzo · Mouse / WASD guida · Clic SX spara · Clic DX / C annulla · F1 grafica · Esc pausa",
+                        "Schockrakete · Maus / WASD steuern · LMT feuern · RMT / C abbrechen · F1 Grafik · Esc Pause",
+                    )
                 } else {
-                    "Shock Rocket · Mouse / WASD steer · LMB fire / hold boost · F1 graphics · Esc pause"
+                    t(
+                        lang,
+                        "Shock Rocket · Mouse / WASD steer · LMB fire / hold boost · F1 graphics · Esc pause",
+                        "Roquette · Souris / ZQSD guider · Clic G tirer / maintenir turbo · F1 graphismes · Échap pause",
+                        "Cohete · Ratón / WASD dirigir · Clic I disparar / mantén turbo · F1 gráficos · Esc pausa",
+                        "Razzo · Mouse / WASD guida · Clic SX spara / tieni turbo · F1 grafica · Esc pausa",
+                        "Schockrakete · Maus / WASD steuern · LMT feuern / halten Boost · F1 Grafik · Esc Pause",
+                    )
                 }
             } else if let Some(rf_mode) = razorfly_mode {
                 match rf_mode {
-                    r3_sim::RazorFlyMode::Turret => {
-                        "Armaguiddon Turret · Mouse / WASD aim · Hold Space / LMB shoot · F1 graphics · Esc pause"
-                    }
-                    r3_sim::RazorFlyMode::Bombing => {
-                        "Armaguiddon Bomber · WASD fly · Hold/Release LMB drop bomb · F1 graphics · Esc pause"
-                    }
-                    _ => "Armaguiddon · Mouse / WASD steer · Hold Space accelerate · F1 graphics · Esc pause",
+                    r3_sim::RazorFlyMode::Turret => t(
+                        lang,
+                        "Armaguiddon Turret · Mouse / WASD aim · Hold Space / LMB shoot · F1 graphics · Esc pause",
+                        "Tourelle Armaguiddon · Souris / ZQSD viser · Maintenir Espace / Clic G tirer · F1 graphismes · Échap pause",
+                        "Torreta Armaguiddon · Ratón / WASD apuntar · Mantén Espacio / Clic I disparar · F1 gráficos · Esc pausa",
+                        "Torretta Armaguiddon · Mouse / WASD mira · Tieni Spazio / Clic SX spara · F1 grafica · Esc pausa",
+                        "Armaguiddon-Geschütz · Maus / WASD zielen · Leertaste / LMT halten schießen · F1 Grafik · Esc Pause",
+                    ),
+                    r3_sim::RazorFlyMode::Bombing => t(
+                        lang,
+                        "Armaguiddon Bomber · WASD fly · Hold/Release LMB drop bomb · F1 graphics · Esc pause",
+                        "Bombardier Armaguiddon · ZQSD voler · Maintenir/Relâcher Clic G bombe · F1 graphismes · Échap pause",
+                        "Bombardero Armaguiddon · WASD volar · Mantén/Suelta Clic I bomba · F1 gráficos · Esc pausa",
+                        "Bombardiere Armaguiddon · WASD vola · Tieni/Rilascia Clic SX bomba · F1 grafica · Esc pausa",
+                        "Armaguiddon-Bomber · WASD fliegen · LMT halten/loslassen Bombe · F1 Grafik · Esc Pause",
+                    ),
+                    _ => t(
+                        lang,
+                        "Armaguiddon · Mouse / WASD steer · Hold Space accelerate · F1 graphics · Esc pause",
+                        "Armaguiddon · Souris / ZQSD piloter · Maintenir Espace accélérer · F1 graphismes · Échap pause",
+                        "Armaguiddon · Ratón / WASD pilotar · Mantén Espacio acelerar · F1 gráficos · Esc pausa",
+                        "Armaguiddon · Mouse / WASD pilota · Tieni Spazio accelera · F1 grafica · Esc pausa",
+                        "Armaguiddon · Maus / WASD steuern · Leertaste halten beschleunigen · F1 Grafik · Esc Pause",
+                    ),
                 }
             } else if now_fp {
-                "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause"
+                t(
+                    lang,
+                    "First-person look · Mouse look · Scroll zoom · MClick exit · F1 graphics · Esc pause",
+                    "Vue 1re pers. · Souris regarder · Molette zoom · Clic milieu quitter · F1 graphismes · Échap pause",
+                    "Vista 1.ª pers. · Ratón mirar · Rueda zoom · Clic central salir · F1 gráficos · Esc pausa",
+                    "Visuale 1ª pers. · Mouse guarda · Rotella zoom · Clic centr. esci · F1 grafica · Esc pausa",
+                    "Ego-Perspektive · Maus umsehen · Mausrad Zoom · Mittelklick zurück · F1 Grafik · Esc Pause",
+                )
             } else {
-                "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 UI · F6 photo · F5/F9 quicksave · Esc pause"
+                t(
+                    lang,
+                    "WASD move · Alt sneak · Space jump · Click shoot · RMB strafe · C crouch · G grimace · MClick look · F1 graphics · F2 UI · F6 photo · F5/F9 quicksave · Esc pause",
+                    "ZQSD/WASD bouger · Alt discret · Espace saut · Clic G tir · Clic D verrou · C roulade · G grimace · Clic M vue · F1 graph. · F2 UI · F6 photo · F5/F9 sauv. · Échap pause",
+                    "WASD mover · Alt sigilo · Espacio saltar · Clic I disparo · Clic D fijar · C rodar · G mueca · Clic C vista · F1 gráf. · F2 UI · F6 foto · F5/F9 guard. · Esc pausa",
+                    "WASD muovi · Alt furtivo · Spazio salta · Clic SX spara · Clic DX aggancia · C rotola · G smorfia · Clic C visuale · F1 graf. · F2 UI · F6 foto · F5/F9 salva · Esc pausa",
+                    "WASD bewegen · Alt schleichen · Leertaste Sprung · LMT Schuss · RMT Ziel · C ducken · G Grimasse · MMT Sicht · F1 Grafik · F2 UI · F6 Foto · F5/F9 Schnells. · Esc Pause",
+                )
             };
             let hint = painter.layout_no_wrap(hint.to_owned(), body(13.0), LILAC.gamma_multiply(0.85));
             let at = screen.left_bottom() + egui::vec2(pad_margin + 10.0, -pad_margin - 6.0 - hint.size().y);
@@ -3064,7 +3660,7 @@ impl LevelView {
             painter.rect_filled(rect, 8.0, NIGHT.gamma_multiply(0.55));
             painter.galley(at, hint, MIST);
         }
-        self.draw_graphics_toast(&painter, screen);
+        self.draw_graphics_toast(&painter, screen, lang);
         self.draw_quicksave_toast(&painter, screen);
         (self.pending_action.take(), false)
     }
@@ -3072,7 +3668,7 @@ impl LevelView {
     /// Fullscreen Bink (`.bik`) video cutscene overlay: renders the decoded 4:3
     /// frame letterboxed on pure black, allows skipping with keyboard or gamepad
     /// after a brief grace window, and fires the queued level transition on EOF.
-    fn video_cutscene_frame(&mut self, ui: &mut egui::Ui, pad: GamepadFrame, controller_name: Option<&str>) -> Option<ViewAction> {
+    fn video_cutscene_frame(&mut self, ui: &mut egui::Ui, pad: GamepadFrame, controller_name: Option<&str>, lang: Language) -> Option<ViewAction> {
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
         painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
@@ -3126,9 +3722,34 @@ impl LevelView {
                 let alpha = (rem / 0.6).clamp(0.0, 1.0);
                 let hint_text = if self.using_gamepad {
                     let ps = controller_name.is_some_and(|n| ControllerKind::from_name(n) == ControllerKind::PlayStation);
-                    if ps { "Cross / Options — Skip Cutscene" } else { "A / Start — Skip Cutscene" }
+                    if ps {
+                        t(
+                            lang,
+                            "Cross / Options — Skip Cutscene",
+                            "Croix / Options — Passer la cinématique",
+                            "Cruz / Options — Saltar cinemática",
+                            "Croce / Options — Salta filmato",
+                            "Kreuz / Options — Sequenz überspringen",
+                        )
+                    } else {
+                        t(
+                            lang,
+                            "A / Start — Skip Cutscene",
+                            "A / Start — Passer la cinématique",
+                            "A / Start — Saltar cinemática",
+                            "A / Start — Salta filmato",
+                            "A / Start — Sequenz überspringen",
+                        )
+                    }
                 } else {
-                    "Enter / Space / Esc — Skip Cutscene"
+                    t(
+                        lang,
+                        "Enter / Space / Esc — Skip Cutscene",
+                        "Entrée / Espace / Échap — Passer la cinématique",
+                        "Intro / Espacio / Esc — Saltar cinemática",
+                        "Invio / Spazio / Esc — Salta filmato",
+                        "Enter / Leertaste / Esc — Sequenz überspringen",
+                    )
                 };
                 let galley = painter.layout_no_wrap(hint_text.to_owned(), semibold(14.0), MIST.gamma_multiply(alpha));
                 let pos = screen.right_bottom() - galley.size() - egui::vec2(26.0, 22.0);
@@ -3169,6 +3790,7 @@ impl LevelView {
         ui: &mut egui::Ui,
         pad: GamepadFrame,
         _controller_name: Option<&str>,
+        lang: Language,
     ) -> (Option<ViewAction>, bool) {
         let p = current();
         let screen = ui.max_rect();
@@ -3218,33 +3840,73 @@ impl LevelView {
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("Skip Teensie Highway?").font(display(34.0)).color(p.ink));
-                            ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new(format!("You've wiped out {fails} times on this highway."))
-                                    .font(semibold(16.0))
-                                    .color(p.accent),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Skip ahead to the next stage with the full +{} bonus score, or keep trying?",
-                                    group_digits(full_score.max(0) as usize)
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Skip Teensie Highway?",
+                                    "Passer la Route des Ptizêtres ?",
+                                    "¿Saltar la Autopista Diminuta?",
+                                    "Saltare l'Autostrada dei Teens?",
+                                    "Kleinling-Highway überspringen?",
                                 ))
-                                .font(body(14.0))
-                                .color(p.ink_muted),
+                                .font(display(34.0))
+                                .color(p.ink),
                             );
+                            ui.add_space(6.0);
+                            let wiped_msg = match lang {
+                                Language::English => format!("You've wiped out {fails} times on this highway."),
+                                Language::French => format!("Vous avez chuté {fails} fois sur cette route."),
+                                Language::Spanish => format!("Has caído {fails} veces en esta autopista."),
+                                Language::Italian => format!("Sei caduto {fails} volte su questa autostrada."),
+                                Language::German => format!("Du bist {fails}-mal auf diesem Highway gescheitert."),
+                            };
+                            ui.label(egui::RichText::new(wiped_msg).font(semibold(16.0)).color(p.accent));
+                            ui.add_space(6.0);
+                            let score_str = group_digits(full_score.max(0) as usize);
+                            let desc_msg = match lang {
+                                Language::English => format!(
+                                    "Skip ahead to the next stage with the full +{score_str} bonus score, or keep trying?"
+                                ),
+                                Language::French => format!(
+                                    "Passer au niveau suivant avec le bonus complet de +{score_str} pts, ou continuer d'essayer ?"
+                                ),
+                                Language::Spanish => format!(
+                                    "¿Saltar a la siguiente fase con la puntuación completa de +{score_str} o seguir intentando?"
+                                ),
+                                Language::Italian => format!(
+                                    "Saltare al livello successivo con il bonus completo di +{score_str} punti, o riprovare?"
+                                ),
+                                Language::German => format!(
+                                    "Mit vollem +{score_str}-Punktebonus zum nächsten Abschnitt springen oder weiter versuchen?"
+                                ),
+                            };
+                            ui.label(egui::RichText::new(desc_msg).font(body(14.0)).color(p.ink_muted));
                             ui.add_space(18.0);
 
                             let btn_size = egui::vec2(card_inner_w, 42.0);
+                            let skip_btn_lbl = match lang {
+                                Language::English => format!("Yes — Skip Highway (+{score_str} Full Score)"),
+                                Language::French => format!("Oui — Passer (+{score_str} score max)"),
+                                Language::Spanish => format!("Sí — Saltar (+{score_str} puntos máx.)"),
+                                Language::Italian => format!("Sì — Salta (+{score_str} punti max)"),
+                                Language::German => format!("Ja — Überspringen (+{score_str} volle Punkte)"),
+                            };
                             let options = [
-                                (false, "Ask again later".to_owned(), p.ink, p.surface),
                                 (
-                                    true,
-                                    format!("Yes — Skip Highway (+{} Full Score)", group_digits(full_score.max(0) as usize)),
-                                    p.on_accent,
-                                    p.accent,
+                                    false,
+                                    t(
+                                        lang,
+                                        "Ask again later",
+                                        "Demander plus tard",
+                                        "Preguntar más tarde",
+                                        "Chiedi più tardi",
+                                        "Später nochmal fragen",
+                                    )
+                                    .to_owned(),
+                                    p.ink,
+                                    p.surface,
                                 ),
+                                (true, skip_btn_lbl, p.on_accent, p.accent),
                             ];
                             for (idx, (is_skip, label, text_col, fill)) in options.into_iter().enumerate() {
                                 let focused = idx == self.sk8_skip_focus;
@@ -3313,18 +3975,19 @@ impl LevelView {
         let painter = ui.painter().clone();
         painter.rect_filled(screen, 0.0, p.scrim_color());
 
+        let lang = settings.language;
         if self.pause_settings_open {
             let changed = self.pause_settings_frame(ui, screen, settings, dlss_available, pad, controller_name);
-            self.draw_graphics_toast(&painter, screen);
+            self.draw_graphics_toast(&painter, screen, settings.language);
             return (self.pending_action.take(), changed);
         }
         if self.pause_cheats_open {
-            self.pause_cheats_frame(ui, screen, pad);
-            self.draw_graphics_toast(&painter, screen);
+            self.pause_cheats_frame(ui, screen, pad, lang);
+            self.draw_graphics_toast(&painter, screen, lang);
             return (self.pending_action.take(), false);
         }
 
-        let stage_label = r3_sim::campaign::display_stage_label(&self.name);
+        let stage_label = localize_stage_label(&self.name, lang);
         let is_credits = self.name.eq_ignore_ascii_case("staff");
         let is_skippable = self.scene().and_then(|s| s.world()).is_some_and(|w| w.is_cutscene_skippable());
         let (score, cages, play_time) = self
@@ -3450,19 +4113,26 @@ impl LevelView {
                                             let (dot_r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                                             ui.painter().circle_filled(dot_r.center(), 4.0, world_accent);
                                             ui.label(
-                                                egui::RichText::new("STAGE STATS")
-                                                    .font(semibold(11.5))
-                                                    .color(p.ink_muted),
+                                                egui::RichText::new(t(
+                                                    lang,
+                                                    "STAGE STATS",
+                                                    "STATS DU NIVEAU",
+                                                    "DATOS DE FASE",
+                                                    "STAT. LIVELLO",
+                                                    "ABSCHNITTSDATEN",
+                                                ))
+                                                .font(semibold(11.5))
+                                                .color(p.ink_muted),
                                             );
                                         });
                                         ui.add_space(4.0);
                                         ui.label(
-                                            egui::RichText::new(stage_info.title)
+                                            egui::RichText::new(i18n::stage_title(stage_info.id, stage_info.title, lang))
                                                 .font(semibold(16.0))
                                                 .color(p.ink),
                                         );
                                         ui.label(
-                                            egui::RichText::new(world_info.name)
+                                            egui::RichText::new(i18n::world_name(world_info.env, lang))
                                                 .font(body(12.0))
                                                 .color(world_accent),
                                         );
@@ -3483,12 +4153,32 @@ impl LevelView {
                                         }
                                         ui.add_space(4.0);
                                         let summary_text = if total_sum == 0 {
-                                            "No collectibles in this stage".to_owned()
+                                            t(
+                                                lang,
+                                                "No collectibles in this stage",
+                                                "Aucun objet à trouver ici",
+                                                "Sin coleccionables en esta fase",
+                                                "Nessun oggetto in questo livello",
+                                                "Keine Sammelobjekte hier",
+                                            )
+                                            .to_owned()
                                         } else if all_done {
-                                            format!("100% · All {total_sum} found ✓")
+                                            match lang {
+                                                Language::English => format!("100% · All {total_sum} found ✓"),
+                                                Language::French => format!("100% · Tous trouvés ({total_sum}) ✓"),
+                                                Language::Spanish => format!("100% · Todos hallados ({total_sum}) ✓"),
+                                                Language::Italian => format!("100% · Tutti trovati ({total_sum}) ✓"),
+                                                Language::German => format!("100% · Alle {total_sum} gefunden ✓"),
+                                            }
                                         } else {
                                             let rem = stage_counts.remaining_sum();
-                                            format!("{found_sum} / {total_sum} collected · {rem} left")
+                                            match lang {
+                                                Language::English => format!("{found_sum} / {total_sum} collected · {rem} left"),
+                                                Language::French => format!("{found_sum} / {total_sum} trouvés · {rem} restants"),
+                                                Language::Spanish => format!("{found_sum} / {total_sum} recogidos · {rem} rest."),
+                                                Language::Italian => format!("{found_sum} / {total_sum} raccolti · {rem} rim."),
+                                                Language::German => format!("{found_sum} / {total_sum} gesammelt · {rem} übrig"),
+                                            }
                                         };
                                         ui.label(
                                             egui::RichText::new(summary_text)
@@ -3499,10 +4189,30 @@ impl LevelView {
 
                                         // Vertical stack of stage collection stat rows
                                         let stat_rows = [
-                                            ("Teensie Cages", stage_counts.cages_found, stage_counts.cages_total, p.amber),
-                                            ("Matuvus", stage_counts.matuvus_found, stage_counts.matuvus_total, p.mint),
-                                            ("Tribelles", stage_counts.tribelles_found, stage_counts.tribelles_total, p.violet),
-                                            ("Secrets", stage_counts.secrets_found, stage_counts.secrets_total, p.amber),
+                                            (
+                                                t(lang, "Teensie Cages", "Cages Ptizêtres", "Jaulas Diminutos", "Gabbie Teens", "Kleinling-Käfige"),
+                                                stage_counts.cages_found,
+                                                stage_counts.cages_total,
+                                                p.amber,
+                                            ),
+                                            (
+                                                t(lang, "Matuvus", "Matuvus", "Matuvus", "Matuvu", "Matuvus"),
+                                                stage_counts.matuvus_found,
+                                                stage_counts.matuvus_total,
+                                                p.mint,
+                                            ),
+                                            (
+                                                t(lang, "Tribelles", "Tribelles", "Tribelles", "Tribelle", "Tribelles"),
+                                                stage_counts.tribelles_found,
+                                                stage_counts.tribelles_total,
+                                                p.violet,
+                                            ),
+                                            (
+                                                t(lang, "Secrets", "Secrets", "Secretos", "Segreti", "Geheimnisse"),
+                                                stage_counts.secrets_found,
+                                                stage_counts.secrets_total,
+                                                p.amber,
+                                            ),
                                         ];
                                         for (row_idx, (label, found, total, col)) in stat_rows.into_iter().enumerate() {
                                             let has_any = total > 0;
@@ -3545,11 +4255,31 @@ impl LevelView {
                                                                     .color(if has_any { p.ink } else { p.ink_muted.gamma_multiply(0.62) }),
                                                             );
                                                             let sub = if !has_any {
-                                                                "None in stage".to_owned()
+                                                                t(
+                                                                    lang,
+                                                                    "None in stage",
+                                                                    "Aucun ici",
+                                                                    "Ninguno aquí",
+                                                                    "Nessuno qui",
+                                                                    "Keine hier",
+                                                                )
+                                                                .to_owned()
                                                             } else if row_done {
-                                                                "Complete ✓".to_owned()
+                                                                t(
+                                                                    lang,
+                                                                    "Complete ✓",
+                                                                    "Complet ✓",
+                                                                    "Completo ✓",
+                                                                    "Completo ✓",
+                                                                    "Vollständig ✓",
+                                                                )
+                                                                .to_owned()
                                                             } else {
-                                                                format!("{} remaining", total - found)
+                                                                format!(
+                                                                    "{} {}",
+                                                                    total - found,
+                                                                    t(lang, "remaining", "restants", "restantes", "rimasti", "übrig")
+                                                                )
                                                             };
                                                             ui.label(
                                                                 egui::RichText::new(sub)
@@ -3590,9 +4320,16 @@ impl LevelView {
                                             ui.add_space(7.0);
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new("World Total")
-                                                        .font(body(11.5))
-                                                        .color(p.ink_muted),
+                                                    egui::RichText::new(t(
+                                                        lang,
+                                                        "World Total",
+                                                        "Total du monde",
+                                                        "Total del mundo",
+                                                        "Totale mondo",
+                                                        "Welt-Gesamt",
+                                                    ))
+                                                    .font(body(11.5))
+                                                    .color(p.ink_muted),
                                                 );
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     let w_done = world_counts.is_complete();
@@ -3646,24 +4383,47 @@ impl LevelView {
                                 let lh = lw / aspect;
                                 ui.add(egui::Image::new((logo.id(), egui::vec2(lw, lh))));
                                 ui.add_space(4.0);
-                                ui.label(egui::RichText::new("PAUSED").font(semibold(13.5)).color(p.ink_muted));
+                                ui.label(
+                                    egui::RichText::new(t(lang, "PAUSED", "PAUSE", "EN PAUSA", "IN PAUSA", "PAUSIERT"))
+                                        .font(semibold(13.5))
+                                        .color(p.ink_muted),
+                                );
                             } else {
-                                ui.label(egui::RichText::new("Paused").font(display(40.0)).color(p.ink));
+                                ui.label(
+                                    egui::RichText::new(t(lang, "Paused", "Pause", "Pausa", "Pausa", "Pausiert"))
+                                        .font(display(40.0))
+                                        .color(p.ink),
+                                );
                             }
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new(&stage_label).font(semibold(16.0)).color(p.accent));
                             let meta = match self.session {
                                 PlaySession::Campaign { slot, revisit_env } => {
-                                    let tag = if revisit_env != 0 { " · Replay" } else { "" };
+                                    let tag = if revisit_env != 0 {
+                                        t(lang, " · Replay", " · Rejouer", " · Repetir", " · Rigioca", " · Wiederh.")
+                                    } else {
+                                        ""
+                                    };
                                     format!(
-                                        "Slot {}{tag} · Score {} · Cages {} · {}",
+                                        "{} {}{tag} · {} {} · {} {} · {}",
+                                        t(lang, "Slot", "Empl.", "Ranura", "Slot", "Slot"),
                                         slot + 1,
+                                        t(lang, "Score", "Score", "Puntos", "Punti", "Punkte"),
                                         group_digits(score.max(0) as usize),
+                                        t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"),
                                         cages,
                                         crate::save::format_play_time(play_time)
                                     )
                                 }
-                                PlaySession::Sandbox => "Free Play · Campaign saves unaffected".to_owned(),
+                                PlaySession::Sandbox => t(
+                                    lang,
+                                    "Free Play · Campaign saves unaffected",
+                                    "Jeu libre · Sauvegardes intactes",
+                                    "Juego libre · Partidas intactas",
+                                    "Gioco libero · Salvataggi intatti",
+                                    "Freies Spiel · Kampagnenspielstände sicher",
+                                )
+                                .to_owned(),
                             };
                             ui.label(egui::RichText::new(meta).font(body(13.0)).color(p.ink_muted));
                             ui.add_space(10.0);
@@ -3679,62 +4439,238 @@ impl LevelView {
                             for (idx, &item) in items.iter().enumerate() {
                                 let focused = self.using_gamepad && idx == self.pause_focus;
                                 let (label, text_col, fill, font_sz) = match item {
-                                    PauseItem::Resume => ("Resume".to_owned(), p.on_accent, p.accent, 16.0),
-                                    PauseItem::SkipCutscene => ("Skip Cutscene".to_owned(), p.ink, p.surface, 15.0),
-                                    PauseItem::SkipStage(r3_sim::SkippableStage::IntroFlight) => {
-                                        ("Skip Intro Flight".to_owned(), p.accent, p.surface, 15.0)
+                                    PauseItem::Resume => (
+                                        t(lang, "Resume", "Reprendre", "Reanudar", "Riprendi", "Fortsetzen").to_owned(),
+                                        p.on_accent,
+                                        p.accent,
+                                        16.0,
+                                    ),
+                                    PauseItem::SkipCutscene => (
+                                        t(
+                                            lang,
+                                            "Skip Cutscene",
+                                            "Passer la cinématique",
+                                            "Saltar cinemática",
+                                            "Salta filmato",
+                                            "Sequenz überspringen",
+                                        )
+                                        .to_owned(),
+                                        p.ink,
+                                        p.surface,
+                                        15.0,
+                                    ),
+                                    PauseItem::SkipStage(r3_sim::SkippableStage::IntroFlight) => (
+                                        t(
+                                            lang,
+                                            "Skip Intro Flight",
+                                            "Passer le vol d'intro",
+                                            "Saltar vuelo inicial",
+                                            "Salta volo introduttivo",
+                                            "Introflug überspringen",
+                                        )
+                                        .to_owned(),
+                                        p.accent,
+                                        p.surface,
+                                        15.0,
+                                    ),
+                                    PauseItem::SkipStage(r3_sim::SkippableStage::TeensieHighway { full_score }) => {
+                                        let sc = group_digits(full_score.max(0) as usize);
+                                        let lbl = match lang {
+                                            Language::English => format!("Skip Teensie Highway (+{sc} Full Score)"),
+                                            Language::French => format!("Passer la Route (+{sc} pts max)"),
+                                            Language::Spanish => format!("Saltar Autopista (+{sc} pts máx.)"),
+                                            Language::Italian => format!("Salta Autostrada (+{sc} pti max)"),
+                                            Language::German => format!("Highway überspringen (+{sc} Pkt.)"),
+                                        };
+                                        (lbl, p.accent, p.surface, 15.0)
                                     }
-                                    PauseItem::SkipStage(r3_sim::SkippableStage::TeensieHighway { full_score }) => (
-                                        format!("Skip Teensie Highway (+{} Full Score)", group_digits(full_score.max(0) as usize)),
-                                        p.accent,
-                                        p.surface,
-                                        15.0,
-                                    ),
-                                    PauseItem::SkipStage(r3_sim::SkippableStage::BoatLevel { full_score }) => (
-                                        format!("Skip Boat Level (+{} Full Score)", group_digits(full_score.max(0) as usize)),
-                                        p.accent,
-                                        p.surface,
-                                        15.0,
-                                    ),
+                                    PauseItem::SkipStage(r3_sim::SkippableStage::BoatLevel { full_score }) => {
+                                        let sc = group_digits(full_score.max(0) as usize);
+                                        let lbl = match lang {
+                                            Language::English => format!("Skip Boat Level (+{sc} Full Score)"),
+                                            Language::French => format!("Passer le bateau (+{sc} pts max)"),
+                                            Language::Spanish => format!("Saltar nivel del barco (+{sc} pts máx.)"),
+                                            Language::Italian => format!("Salta livello barca (+{sc} pti max)"),
+                                            Language::German => format!("Bootslevel überspringen (+{sc} Pkt.)"),
+                                        };
+                                        (lbl, p.accent, p.surface, 15.0)
+                                    }
                                     PauseItem::Quicksave => {
                                         if quicksave_block.is_some() {
-                                            ("Quicksave (F5 · Unavailable)".to_owned(), p.ink_muted.gamma_multiply(0.68), p.recessed, 14.5)
+                                            (
+                                                t(
+                                                    lang,
+                                                    "Quicksave (F5 · Unavailable)",
+                                                    "Sauvegarde rapide (F5 · Indispo.)",
+                                                    "Guardado rápido (F5 · No disp.)",
+                                                    "Salvataggio rapido (F5 · Non disp.)",
+                                                    "Schnellspeichern (F5 · Gesperrt)",
+                                                )
+                                                .to_owned(),
+                                                p.ink_muted.gamma_multiply(0.68),
+                                                p.recessed,
+                                                14.5,
+                                            )
                                         } else {
-                                            ("Quicksave (F5)".to_owned(), p.emerald, p.surface, 15.0)
+                                            (
+                                                t(
+                                                    lang,
+                                                    "Quicksave (F5)",
+                                                    "Sauvegarde rapide (F5)",
+                                                    "Guardado rápido (F5)",
+                                                    "Salvataggio rapido (F5)",
+                                                    "Schnellspeichern (F5)",
+                                                )
+                                                .to_owned(),
+                                                p.emerald,
+                                                p.surface,
+                                                15.0,
+                                            )
                                         }
                                     }
                                     PauseItem::Quickload => (
-                                        "Load Last Quicksave (F9)".to_owned(),
+                                        t(
+                                            lang,
+                                            "Load Last Quicksave (F9)",
+                                            "Charger sauvegarde rapide (F9)",
+                                            "Cargar guardado rápido (F9)",
+                                            "Carica salvataggio rapido (F9)",
+                                            "Schnellspeicherung laden (F9)",
+                                        )
+                                        .to_owned(),
                                         p.cyan,
                                         p.surface,
                                         15.0,
                                     ),
                                     PauseItem::Save => {
-                                        let slot = self.session.campaign_slot().unwrap_or(0);
-                                        (format!("Save Progress (Slot {})", slot + 1), p.ink, p.surface, 15.0)
+                                        let slot = self.session.campaign_slot().unwrap_or(0) + 1;
+                                        let lbl = match lang {
+                                            Language::English => format!("Save Progress (Slot {slot})"),
+                                            Language::French => format!("Sauvegarder (Emplacement {slot})"),
+                                            Language::Spanish => format!("Guardar progreso (Ranura {slot})"),
+                                            Language::Italian => format!("Salva progressi (Slot {slot})"),
+                                            Language::German => format!("Fortschritt speichern (Slot {slot})"),
+                                        };
+                                        (lbl, p.ink, p.surface, 15.0)
                                     }
-                                    PauseItem::Settings => ("Settings".to_owned(), p.ink, p.surface, 15.0),
+                                    PauseItem::Settings => (
+                                        t(lang, "Settings", "Options", "Opciones", "Opzioni", "Optionen").to_owned(),
+                                        p.ink,
+                                        p.surface,
+                                        15.0,
+                                    ),
                                     PauseItem::Cheats => {
                                         if !self.are_cheats_unlocked() {
-                                            ("Cheats (Beat Game to Unlock)".to_owned(), p.ink_muted.gamma_multiply(0.68), p.recessed, 14.5)
+                                            (
+                                                t(
+                                                    lang,
+                                                    "Cheats (Beat Game to Unlock)",
+                                                    "Codes (Finir le jeu)",
+                                                    "Trucos (Completa el juego)",
+                                                    "Trucchi (Completa il gioco)",
+                                                    "Cheats (Spiel durchspielen)",
+                                                )
+                                                .to_owned(),
+                                                p.ink_muted.gamma_multiply(0.68),
+                                                p.recessed,
+                                                14.5,
+                                            )
                                         } else {
                                             let active = self.cheats.active_count();
                                             if active > 0 {
-                                                (format!("Cheats ({active} active)"), p.accent, p.surface, 15.0)
+                                                let lbl = match lang {
+                                                    Language::English => format!("Cheats ({active} active)"),
+                                                    Language::French => format!("Codes ({active} actif(s))"),
+                                                    Language::Spanish => format!("Trucos ({active} activos)"),
+                                                    Language::Italian => format!("Trucchi ({active} attivi)"),
+                                                    Language::German => format!("Cheats ({active} aktiv)"),
+                                                };
+                                                (lbl, p.accent, p.surface, 15.0)
                                             } else {
-                                                ("Cheats".to_owned(), p.ink, p.surface, 15.0)
+                                                (
+                                                    t(lang, "Cheats", "Codes", "Trucos", "Trucchi", "Cheats").to_owned(),
+                                                    p.ink,
+                                                    p.surface,
+                                                    15.0,
+                                                )
                                             }
                                         }
                                     }
-                                    PauseItem::PhotoMode => ("Photo Mode (F6)".to_owned(), p.ink, p.surface, 15.0),
-                                    PauseItem::SkipCredits => ("Finish Credits".to_owned(), p.ink, p.surface, 15.0),
-                                    PauseItem::Restart => ("Restart Stage".to_owned(), p.ink, p.surface, 15.0),
-                                    PauseItem::FreeCam => ("Free Camera (P)".to_owned(), p.ink_muted, p.recessed, 15.0),
+                                    PauseItem::PhotoMode => (
+                                        t(
+                                            lang,
+                                            "Photo Mode (F6)",
+                                            "Mode Photo (F6)",
+                                            "Modo Foto (F6)",
+                                            "Modalità Foto (F6)",
+                                            "Fotomodus (F6)",
+                                        )
+                                        .to_owned(),
+                                        p.ink,
+                                        p.surface,
+                                        15.0,
+                                    ),
+                                    PauseItem::SkipCredits => (
+                                        t(
+                                            lang,
+                                            "Finish Credits",
+                                            "Quitter les crédits",
+                                            "Terminar créditos",
+                                            "Termina i titoli",
+                                            "Abspann beenden",
+                                        )
+                                        .to_owned(),
+                                        p.ink,
+                                        p.surface,
+                                        15.0,
+                                    ),
+                                    PauseItem::Restart => (
+                                        t(
+                                            lang,
+                                            "Restart Stage",
+                                            "Recommencer le niveau",
+                                            "Reiniciar fase",
+                                            "Ricomincia livello",
+                                            "Abschnitt neu starten",
+                                        )
+                                        .to_owned(),
+                                        p.ink,
+                                        p.surface,
+                                        15.0,
+                                    ),
+                                    PauseItem::FreeCam => (
+                                        t(
+                                            lang,
+                                            "Free Camera (P)",
+                                            "Caméra libre (P)",
+                                            "Cámara libre (P)",
+                                            "Telecamera libera (P)",
+                                            "Freie Kamera (P)",
+                                        )
+                                        .to_owned(),
+                                        p.ink_muted,
+                                        p.recessed,
+                                        15.0,
+                                    ),
                                     PauseItem::QuitMenu => {
                                         let q = if self.session.campaign_slot().is_some() {
-                                            "Save & Return to Menu"
+                                            t(
+                                                lang,
+                                                "Save & Return to Menu",
+                                                "Sauvegarder et quitter",
+                                                "Guardar y volver al menú",
+                                                "Salva e torna al menu",
+                                                "Speichern & zum Menü",
+                                            )
                                         } else {
-                                            "Return to Menu"
+                                            t(
+                                                lang,
+                                                "Return to Menu",
+                                                "Retour au menu",
+                                                "Volver al menú",
+                                                "Torna al menu",
+                                                "Zurück zum Menü",
+                                            )
                                         };
                                         (q.to_owned(), p.berry, p.recessed, 15.0)
                                     }
@@ -3782,10 +4718,10 @@ impl LevelView {
                 }
             }
             Some(PauseItem::Quicksave) => {
-                self.attempt_quicksave();
+                self.attempt_quicksave(lang);
             }
             Some(PauseItem::Quickload) => {
-                if let Some(ql) = self.attempt_quickload() {
+                if let Some(ql) = self.attempt_quickload(lang) {
                     action = Some(ql);
                 }
             }
@@ -3800,7 +4736,18 @@ impl LevelView {
                     self.pause_cheats_focus = 0;
                     self.cheat_note = None;
                 } else {
-                    self.pause_note = Some(("Finish the campaign to unlock Cheats!".to_owned(), Instant::now()));
+                    self.pause_note = Some((
+                        t(
+                            lang,
+                            "Finish the campaign to unlock Cheats!",
+                            "Terminez la campagne pour débloquer les codes !",
+                            "¡Completa la campaña para desbloquear los trucos!",
+                            "Completa la campagna per sbloccare i trucchi!",
+                            "Schließe die Kampagne ab, um Cheats freizuschalten!",
+                        )
+                        .to_owned(),
+                        Instant::now(),
+                    ));
                 }
             }
             Some(PauseItem::PhotoMode) => {
@@ -3817,9 +4764,27 @@ impl LevelView {
                             if crate::save::write_slot_state_merged(slot, &mut world.game_flow.save) {
                                 self.last_saved = Some(Instant::now());
                                 self.saved_sync = Some((slot, world.game_flow.save.clone()));
-                                self.pause_note = Some((format!("Saved to Slot {}!", slot + 1), Instant::now()));
+                                let saved_msg = match lang {
+                                    Language::English => format!("Saved to Slot {}!", slot + 1),
+                                    Language::French => format!("Sauvegardé dans l'emplacement {} !", slot + 1),
+                                    Language::Spanish => format!("¡Guardado en la ranura {}!", slot + 1),
+                                    Language::Italian => format!("Salvato nello Slot {}!", slot + 1),
+                                    Language::German => format!("In Slot {} gespeichert!", slot + 1),
+                                };
+                                self.pause_note = Some((saved_msg, Instant::now()));
                             } else {
-                                self.pause_note = Some(("Could not write save file.".to_owned(), Instant::now()));
+                                self.pause_note = Some((
+                                    t(
+                                        lang,
+                                        "Could not write save file.",
+                                        "Impossible d'écrire la sauvegarde.",
+                                        "No se pudo guardar la partida.",
+                                        "Impossibile salvare il file.",
+                                        "Spielstand konnte nicht gespeichert werden.",
+                                    )
+                                    .to_owned(),
+                                    Instant::now(),
+                                ));
                             }
                         }
                     }
@@ -3886,12 +4851,12 @@ impl LevelView {
             None => {}
         }
 
-        self.draw_graphics_toast(&painter, screen);
+        self.draw_graphics_toast(&painter, screen, lang);
         self.draw_quicksave_toast(&painter, screen);
         (self.pending_action.take().or(action), false)
     }
 
-    /// Embedded in-game Settings overlay opened from the Pause Menu (Display, Audio, Controls).
+    /// Embedded in-game Settings overlay opened from the Pause Menu (Display, Graphics, Audio, Controls).
     /// Returns `true` when any setting changed so `App` persists and applies it live.
     fn pause_settings_frame(
         &mut self,
@@ -3903,7 +4868,13 @@ impl LevelView {
         controller_name: Option<&str>,
     ) -> bool {
         use crate::ui::{bumper_badge, cycle_option, step_f32, RowNav, SlotFocus};
-        const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
+        let lang = settings.language;
+        let menu_sizes: [(&str, f32); 4] = [
+            (t(lang, "Small", "Petit", "Pequeño", "Piccolo", "Klein"), 0.85),
+            (t(lang, "Normal", "Normal", "Normal", "Normale", "Normal"), 1.0),
+            (t(lang, "Large", "Grand", "Grande", "Grande", "Groß"), 1.2),
+            (t(lang, "Larger", "Très grand", "Mayor", "Extra", "Sehr groß"), 1.4),
+        ];
         let (kb_up, kb_down, kb_left, kb_right, kb_enter, mouse_moved) = if self.rebinding_action.is_none() {
             ui.input(|i| {
                 (
@@ -3978,16 +4949,48 @@ impl LevelView {
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Settings").font(display(34.0)).color(p.ink));
+                            ui.label(
+                                egui::RichText::new(t(lang, "Settings", "Options", "Opciones", "Opzioni", "Optionen"))
+                                    .font(display(34.0))
+                                    .color(p.ink),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let back_lbl = if self.using_gamepad {
                                     match pad.kind {
-                                        ControllerKind::PlayStation => "Back (Circle)",
-                                        ControllerKind::Nintendo => "Back (A)",
-                                        _ => "Back (B)",
+                                        ControllerKind::PlayStation => t(
+                                            lang,
+                                            "Back (Circle)",
+                                            "Retour (Rond)",
+                                            "Volver (Círculo)",
+                                            "Indietro (Cerchio)",
+                                            "Zurück (Kreis)",
+                                        ),
+                                        ControllerKind::Nintendo => t(
+                                            lang,
+                                            "Back (A)",
+                                            "Retour (A)",
+                                            "Volver (A)",
+                                            "Indietro (A)",
+                                            "Zurück (A)",
+                                        ),
+                                        _ => t(
+                                            lang,
+                                            "Back (B)",
+                                            "Retour (B)",
+                                            "Volver (B)",
+                                            "Indietro (B)",
+                                            "Zurück (B)",
+                                        ),
                                     }
                                 } else {
-                                    "Back (Esc)"
+                                    t(
+                                        lang,
+                                        "Back (Esc)",
+                                        "Retour (Échap)",
+                                        "Volver (Esc)",
+                                        "Indietro (Esc)",
+                                        "Zurück (Esc)",
+                                    )
                                 };
                                 if ui
                                     .add(
@@ -4013,9 +5016,10 @@ impl LevelView {
                                 bumper_badge(ui, lb);
                                 ui.add_space(4.0);
                             }
-                            for (i, label) in ["Display", "Graphics", "Audio", "Controls"].iter().enumerate() {
+                            for i in 0..4 {
+                                let label = i18n::options_tab_label(i, lang);
                                 let sel = self.pause_settings_tab == i;
-                                let text = egui::RichText::new(*label)
+                                let text = egui::RichText::new(label)
                                     .font(semibold(17.0))
                                     .color(if sel { p.ink } else { p.ink_muted });
                                 let resp = ui.add(egui::Button::new(text).frame(false));
@@ -4059,7 +5063,18 @@ impl LevelView {
                                 ui.set_width(row_w);
                                 match self.pause_settings_tab {
                                     0 => {
-                                        let lang_note = format!("Subtitles, menus, and spoken voices ({}).", settings.language.label());
+                                        let lang_note = format!(
+                                            "{} ({}).",
+                                            t(
+                                                lang,
+                                                "Subtitles, menus, and spoken voices",
+                                                "Sous-titres, menus et voix parlées",
+                                                "Subtítulos, menús y voces",
+                                                "Sottotitoli, menu e doppiaggio",
+                                                "Untertitel, Menüs und Sprachausgabe",
+                                            ),
+                                            settings.language.label()
+                                        );
                                         let langs = [
                                             ("EN", Language::English),
                                             ("FR", Language::French),
@@ -4072,14 +5087,21 @@ impl LevelView {
                                             let vals = langs.map(|(_, v)| v);
                                             cycle_option(&mut settings.language, &vals, d);
                                         }
-                                        pause_setting_row(ui, row_w, "Language", &lang_note, f, |ui| {
-                                            segmented(ui, &mut settings.language, &langs);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Language", "Langue", "Idioma", "Lingua", "Sprache"),
+                                            &lang_note,
+                                            f,
+                                            |ui| {
+                                                segmented(ui, &mut settings.language, &langs);
+                                            },
+                                        );
 
                                         let themes = [
-                                            (ThemeMode::System.label(), ThemeMode::System),
-                                            (ThemeMode::Light.label(), ThemeMode::Light),
-                                            (ThemeMode::Dark.label(), ThemeMode::Dark),
+                                            (i18n::theme_label(ThemeMode::System, lang), ThemeMode::System),
+                                            (i18n::theme_label(ThemeMode::Light, lang), ThemeMode::Light),
+                                            (i18n::theme_label(ThemeMode::Dark, lang), ThemeMode::Dark),
                                         ];
                                         let f = nav.slot();
                                         if let Some(d) = f.cycle_delta() {
@@ -4089,92 +5111,211 @@ impl LevelView {
                                         let theme_note = match settings.display.theme {
                                             ThemeMode::System => {
                                                 if is_dark() {
-                                                    "Follows system theme (currently Dark)."
+                                                    t(
+                                                        lang,
+                                                        "Follows system theme (currently Dark).",
+                                                        "Suit le thème système (actuellement Sombre).",
+                                                        "Sigue el tema del sistema (actual: Oscuro).",
+                                                        "Segue il tema di sistema (attuale: Scuro).",
+                                                        "Folgt dem Systemdesign (aktuell Dunkel).",
+                                                    )
                                                 } else {
-                                                    "Follows system theme (currently Light)."
+                                                    t(
+                                                        lang,
+                                                        "Follows system theme (currently Light).",
+                                                        "Suit le thème système (actuellement Clair).",
+                                                        "Sigue el tema del sistema (actual: Claro).",
+                                                        "Segue il tema di sistema (attuale: Chiaro).",
+                                                        "Folgt dem Systemdesign (aktuell Hell).",
+                                                    )
                                                 }
                                             }
-                                            ThemeMode::Light => "Light theme for menus and dialogs.",
-                                            ThemeMode::Dark => "Dark theme for menus and dialogs.",
+                                            ThemeMode::Light => t(
+                                                lang,
+                                                "Light theme for menus and dialogs.",
+                                                "Thème clair pour les menus et fenêtres.",
+                                                "Tema claro para menús y diálogos.",
+                                                "Tema chiaro per menu e finestre.",
+                                                "Helles Design für Menüs und Dialoge.",
+                                            ),
+                                            ThemeMode::Dark => t(
+                                                lang,
+                                                "Dark theme for menus and dialogs.",
+                                                "Thème sombre pour les menus et fenêtres.",
+                                                "Tema oscuro para menús y diálogos.",
+                                                "Tema scuro per menu e finestre.",
+                                                "Dunkles Design für Menüs und Dialoge.",
+                                            ),
                                         };
-                                        pause_setting_row(ui, row_w, "UI theme", theme_note, f, |ui| {
-                                            segmented(ui, &mut settings.display.theme, &themes);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "UI theme", "Thème UI", "Tema de interfaz", "Tema interfaccia", "UI-Design"),
+                                            theme_note,
+                                            f,
+                                            |ui| {
+                                                segmented(ui, &mut settings.display.theme, &themes);
+                                            },
+                                        );
 
                                         let f = nav.slot();
                                         if f.toggled() {
                                             settings.display.fullscreen = !settings.display.fullscreen;
                                         }
-                                        pause_setting_row(ui, row_w, "Fullscreen", "Borderless fullscreen at desktop resolution.", f, |ui| {
-                                            toggle(ui, &mut settings.display.fullscreen);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Fullscreen", "Plein écran", "Pantalla completa", "Schermo intero", "Vollbild"),
+                                            t(
+                                                lang,
+                                                "Borderless fullscreen at desktop resolution.",
+                                                "Plein écran sans bordure à la résolution du bureau.",
+                                                "Pantalla completa sin bordes a resolución nativa.",
+                                                "Schermo intero senza bordi alla risoluzione desktop.",
+                                                "Randloses Vollbild in Desktop-Auflösung.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.display.fullscreen);
+                                            },
+                                        );
 
                                         let f = nav.slot();
                                         if f.toggled() {
                                             settings.display.vsync = !settings.display.vsync;
                                         }
-                                        pause_setting_row(ui, row_w, "Vertical sync", "Match display refresh rate to prevent tearing.", f, |ui| {
-                                            toggle(ui, &mut settings.display.vsync);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Vertical sync", "Synchro verticale", "Sincronización vertical", "Sincronia verticale", "Vertikale Sync."),
+                                            t(
+                                                lang,
+                                                "Match display refresh rate to prevent tearing.",
+                                                "Adapte au taux de rafraîchissement sans déchirure.",
+                                                "Ajusta a la tasa del monitor para evitar tearing.",
+                                                "Sincronizza con lo schermo per evitare tearing.",
+                                                "Passt an die Bildwiederholrate an (kein Tearing).",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.display.vsync);
+                                            },
+                                        );
 
                                         let fps_en = !settings.display.vsync;
                                         let f = if fps_en { nav.slot() } else { SlotFocus::disabled() };
                                         let fps_opts = [
-                                            ("Off", FpsCap::Off),
-                                            ("60", FpsCap::Fps60),
-                                            ("120", FpsCap::Fps120),
-                                            ("144", FpsCap::Fps144),
-                                            ("240", FpsCap::Fps240),
+                                            (i18n::fps_cap_label(FpsCap::Off, lang), FpsCap::Off),
+                                            (i18n::fps_cap_label(FpsCap::Fps60, lang), FpsCap::Fps60),
+                                            (i18n::fps_cap_label(FpsCap::Fps120, lang), FpsCap::Fps120),
+                                            (i18n::fps_cap_label(FpsCap::Fps144, lang), FpsCap::Fps144),
+                                            (i18n::fps_cap_label(FpsCap::Fps240, lang), FpsCap::Fps240),
                                         ];
                                         if let Some(d) = f.cycle_delta() {
                                             let vals = fps_opts.map(|(_, v)| v);
                                             cycle_option(&mut settings.display.fps_cap, &vals, d);
                                         }
                                         ui.add_enabled_ui(fps_en, |ui| {
-                                            pause_setting_row(ui, row_w, "FPS limit", "Frame-rate cap when VSync is off (menus cap at 120).", f, |ui| {
-                                                segmented(ui, &mut settings.display.fps_cap, &fps_opts);
-                                            });
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                t(lang, "FPS limit", "Limite de FPS", "Límite de FPS", "Limite FPS", "FPS-Limit"),
+                                                t(
+                                                    lang,
+                                                    "Frame-rate cap when VSync is off (menus cap at 120).",
+                                                    "Plafond d'images sans VSync (menus limités à 120).",
+                                                    "Tope de FPS sin VSync (menús limitados a 120).",
+                                                    "Limite fotogrammi senza VSync (menu max 120).",
+                                                    "Bildratenlimit ohne VSync (Menüs max. 120).",
+                                                ),
+                                                f,
+                                                |ui| {
+                                                    segmented(ui, &mut settings.display.fps_cap, &fps_opts);
+                                                },
+                                            );
                                         });
 
                                         let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.display.fov_deg, d * 5.0, 50.0, 105.0);
                                         }
-                                        pause_setting_row(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", f, |ui| {
-                                            ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
-                                            ui.add_space(6.0);
-                                            ui.label(
-                                                egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
-                                                    .font(semibold(13.0))
-                                                    .color(if f.highlight { p.accent } else { p.ink_muted }),
-                                            );
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Field of view", "Champ de vision", "Campo de visión", "Campo visivo", "Sichtfeld (FOV)"),
+                                            t(
+                                                lang,
+                                                "Gameplay vertical camera FOV (default 65°).",
+                                                "Champ de vision vertical en jeu (65° par défaut).",
+                                                "Campo visual vertical de la cámara (defecto 65°).",
+                                                "Campo visivo verticale di gioco (predefinito 65°).",
+                                                "Vertikales Spiel-Sichtfeld (Standard 65°).",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
+                                                        .font(semibold(13.0))
+                                                        .color(if f.highlight { p.accent } else { p.ink_muted }),
+                                                );
+                                            },
+                                        );
 
                                         let f = nav.slot();
                                         if f.toggled() {
                                             settings.display.show_fps = !settings.display.show_fps;
                                         }
-                                        pause_setting_row(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", f, |ui| {
-                                            toggle(ui, &mut settings.display.show_fps);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Framerate counter", "Compteur de FPS", "Contador de FPS", "Contatore FPS", "FPS-Anzeige"),
+                                            t(
+                                                lang,
+                                                "Show FPS and frame time in the top-right (F3).",
+                                                "Affiche les FPS et le temps d'image en haut à droite (F3).",
+                                                "Muestra los FPS arriba a la derecha (F3).",
+                                                "Mostra FPS e frame time in alto a destra (F3).",
+                                                "Zeigt FPS und Frametime oben rechts (F3).",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.display.show_fps);
+                                            },
+                                        );
 
                                         let f = nav.slot();
-                                        let mut size = MENU_SIZES
+                                        let mut size = menu_sizes
                                             .iter()
                                             .map(|(_, v)| *v)
                                             .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
                                             .unwrap_or(1.0);
                                         if let Some(d) = f.cycle_delta() {
-                                            let vals = MENU_SIZES.map(|(_, v)| v);
+                                            let vals = menu_sizes.map(|(_, v)| v);
                                             if cycle_option(&mut size, &vals, d) {
                                                 settings.display.ui_scale = size;
                                             }
                                         }
-                                        pause_setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
-                                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
-                                                settings.display.ui_scale = size;
-                                            }
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Interface scale", "Échelle de l'interface", "Escala de interfaz", "Scala interfaccia", "UI-Skalierung"),
+                                            t(
+                                                lang,
+                                                "Overall size of menus and text.",
+                                                "Taille globale des menus et des textes.",
+                                                "Tamaño general de los menús y textos.",
+                                                "Dimensione generale di menu e testi.",
+                                                "Gesamtgröße von Menüs und Texten.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                if segmented(ui, &mut size, &menu_sizes).changed() {
+                                                    settings.display.ui_scale = size;
+                                                }
+                                            },
+                                        );
                                     }
                                     1 => {
                                         let f = nav.slot();
@@ -4183,11 +5324,32 @@ impl LevelView {
                                             settings.display.classic_graphics = !settings.display.classic_graphics;
                                             classic_flipped = true;
                                         }
-                                        pause_setting_row(ui, row_w, "Classic 2003 graphics", "Authentic 2003 visuals (F1 / D-Pad → anytime).", f, |ui| {
-                                            if toggle(ui, &mut settings.display.classic_graphics).changed() {
-                                                classic_flipped = true;
-                                            }
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(
+                                                lang,
+                                                "Classic 2003 graphics",
+                                                "Graphismes Classiques 2003",
+                                                "Gráficos Clásicos 2003",
+                                                "Grafica Classica 2003",
+                                                "Klassische 2003-Grafik",
+                                            ),
+                                            t(
+                                                lang,
+                                                "Authentic 2003 visuals (F1 / D-Pad → anytime).",
+                                                "Rendu authentique de 2003 (F1 / Croix → à tout moment).",
+                                                "Aspecto original de 2003 (F1 / Cruceta → en cualquier momento).",
+                                                "Grafica originale 2003 (F1 / Croce → in ogni momento).",
+                                                "Originale 2003-Optik (jederzeit mit F1 / Steuerkreuz →).",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                if toggle(ui, &mut settings.display.classic_graphics).changed() {
+                                                    classic_flipped = true;
+                                                }
+                                            },
+                                        );
                                         if classic_flipped {
                                             self.graphics_toast = Some((settings.display.classic_graphics, Instant::now()));
                                             log::info!(
@@ -4199,9 +5361,9 @@ impl LevelView {
 
                                         let f = nav.slot();
                                         let hud_opts = [
-                                            ("Auto", crate::settings::HudStyle::Auto),
-                                            ("Modern", crate::settings::HudStyle::Modern),
-                                            ("Classic", crate::settings::HudStyle::Classic),
+                                            (i18n::hud_style_label(crate::settings::HudStyle::Auto, lang), crate::settings::HudStyle::Auto),
+                                            (i18n::hud_style_label(crate::settings::HudStyle::Modern, lang), crate::settings::HudStyle::Modern),
+                                            (i18n::hud_style_label(crate::settings::HudStyle::Classic, lang), crate::settings::HudStyle::Classic),
                                         ];
                                         if let Some(d) = f.cycle_delta() {
                                             let vals = hud_opts.map(|(_, v)| v);
@@ -4210,8 +5372,15 @@ impl LevelView {
                                         pause_setting_row(
                                             ui,
                                             row_w,
-                                            "HUD style",
-                                            "Classic 2003 or Remastered UI (toggle anytime with F2).",
+                                            t(lang, "HUD style", "Style du HUD", "Estilo del HUD", "Stile HUD", "HUD-Stil"),
+                                            t(
+                                                lang,
+                                                "Classic 2003 or Remastered UI (toggle anytime with F2).",
+                                                "Interface Classique 2003 ou Remastered (touche F2).",
+                                                "Interfaz Clásica 2003 o Remastered (tecla F2).",
+                                                "Interfaccia Classica 2003 o Remastered (tasto F2).",
+                                                "Klassische 2003- oder Remastered-UI (jederzeit F2).",
+                                            ),
                                             f,
                                             |ui| {
                                                 segmented(ui, &mut settings.display.hud_style, &hud_opts);
@@ -4219,18 +5388,33 @@ impl LevelView {
                                         );
 
                                         let dlss_note = if dlss_available {
-                                            "AI upscaling & DLAA anti-aliasing (Off = 4× MSAA)."
+                                            t(
+                                                lang,
+                                                "AI upscaling & DLAA anti-aliasing (Off = 4× MSAA).",
+                                                "Mise à l'échelle IA & DLAA (Non = MSAA 4×).",
+                                                "Escalado IA y antialiasing DLAA (No = MSAA 4×).",
+                                                "Upscaling IA e antialiasing DLAA (No = MSAA 4×).",
+                                                "KI-Upscaling & DLAA-Kantenglättung (Aus = 4× MSAA).",
+                                            )
                                         } else {
-                                            "Not supported on this GPU (using native 4× MSAA)."
+                                            t(
+                                                lang,
+                                                "Not supported on this GPU (using native 4× MSAA).",
+                                                "Non pris en charge sur ce GPU (MSAA 4× natif).",
+                                                "No compatible con esta GPU (usando MSAA 4× nativo).",
+                                                "Non supportato su questa GPU (MSAA 4× nativo).",
+                                                "Auf dieser GPU nicht unterstützt (natives 4× MSAA).",
+                                            )
                                         };
                                         let dlss_en = dlss_available && !settings.display.classic_graphics;
                                         let f = if dlss_en { nav.slot() } else { SlotFocus::disabled() };
+                                        // Concise 6-choice pills so they fit comfortably in the 720px pause card.
                                         let dlss_opts = [
-                                            ("Off", DlssMode::Off),
-                                            ("DLAA", DlssMode::Dlaa),
-                                            ("Quality", DlssMode::Quality),
-                                            ("Bal", DlssMode::Balanced),
-                                            ("Perf", DlssMode::Performance),
+                                            (i18n::dlss_label(DlssMode::Off, lang), DlssMode::Off),
+                                            (i18n::dlss_label(DlssMode::Dlaa, lang), DlssMode::Dlaa),
+                                            (i18n::dlss_label(DlssMode::Quality, lang), DlssMode::Quality),
+                                            (t(lang, "Bal", "Équil.", "Equil.", "Bilanc.", "Ausgew."), DlssMode::Balanced),
+                                            (t(lang, "Perf", "Perf.", "Rend.", "Prest.", "Leist."), DlssMode::Performance),
                                             ("Ultra", DlssMode::UltraPerformance),
                                         ];
                                         if let Some(d) = f.cycle_delta() {
@@ -4253,8 +5437,15 @@ impl LevelView {
                                             pause_range_slider_row(
                                                 ui,
                                                 row_w,
-                                                "Render scale",
-                                                "Internal 3D resolution when DLSS is off (lower boosts FPS).",
+                                                t(lang, "Render scale", "Échelle de rendu", "Escala de renderizado", "Scala rendering", "Render-Skala"),
+                                                t(
+                                                    lang,
+                                                    "Internal 3D resolution when DLSS is off (lower boosts FPS).",
+                                                    "Résolution 3D interne sans DLSS (plus bas = plus de FPS).",
+                                                    "Resolución 3D interna sin DLSS (menor sube los FPS).",
+                                                    "Risoluzione 3D interna senza DLSS (più bassa = più FPS).",
+                                                    "Interne 3D-Auflösung ohne DLSS (niedriger = mehr FPS).",
+                                                ),
                                                 &mut settings.display.render_scale,
                                                 0.50..=1.00,
                                                 f,
@@ -4265,10 +5456,10 @@ impl LevelView {
                                         ui.add_enabled_ui(modern_en, |ui| {
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
                                             let q_opts = [
-                                                ("Low", GraphicsQuality::Low),
-                                                ("Med", GraphicsQuality::Medium),
-                                                ("High", GraphicsQuality::High),
-                                                ("Ultra", GraphicsQuality::Ultra),
+                                                (i18n::quality_label(GraphicsQuality::Low, lang), GraphicsQuality::Low),
+                                                (i18n::quality_label(GraphicsQuality::Medium, lang), GraphicsQuality::Medium),
+                                                (i18n::quality_label(GraphicsQuality::High, lang), GraphicsQuality::High),
+                                                (i18n::quality_label(GraphicsQuality::Ultra, lang), GraphicsQuality::Ultra),
                                             ];
                                             let mut q = settings.display.quality;
                                             if let Some(d) = f.cycle_delta() {
@@ -4277,63 +5468,165 @@ impl LevelView {
                                                     q.apply_to(&mut settings.display);
                                                 }
                                             }
-                                            pause_setting_row(ui, row_w, "Graphics quality", "Scales AO, reflections, god rays, foliage & shadows.", f, |ui| {
-                                                if segmented(ui, &mut q, &q_opts).changed() {
-                                                    q.apply_to(&mut settings.display);
-                                                }
-                                            });
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                t(lang, "Graphics quality", "Qualité graphique", "Calidad gráfica", "Qualità grafica", "Grafikqualität"),
+                                                t(
+                                                    lang,
+                                                    "Scales AO, reflections, god rays, foliage & shadows.",
+                                                    "Ajuste AO, reflets, rayons de lumière, feuillage et ombres.",
+                                                    "Ajusta AO, reflejos, rayos de luz, follaje y sombras.",
+                                                    "Scala AO, riflessi, raggi di luce, fogliame e ombre.",
+                                                    "Regelt AO, Reflexionen, Lichtstrahlen, Laub & Schatten.",
+                                                ),
+                                                f,
+                                                |ui| {
+                                                    if segmented(ui, &mut q, &q_opts).changed() {
+                                                        q.apply_to(&mut settings.display);
+                                                    }
+                                                },
+                                            );
 
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
                                             if f.toggled() {
                                                 settings.display.modern_materials = !settings.display.modern_materials;
                                             }
-                                            pause_setting_row(ui, row_w, "Remastered materials", "Refractive water, swaying foliage, cloth, parallax & PBR.", f, |ui| {
-                                                toggle(ui, &mut settings.display.modern_materials);
-                                            });
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                t(lang, "Remastered materials", "Matériaux Remastered", "Materiales Remastered", "Materiali Remastered", "Remastered-Materialien"),
+                                                t(
+                                                    lang,
+                                                    "Refractive water, swaying foliage, cloth, parallax & PBR.",
+                                                    "Eau réfractive, feuillage animé, tissu, parallaxe et PBR.",
+                                                    "Agua refractiva, follaje animado, tela, paralaje y PBR.",
+                                                    "Acqua rifrattiva, fogliame animato, stoffa, parallasse e PBR.",
+                                                    "Wasserbrechung, bewegtes Laub, Stoff, Parallaxe & PBR.",
+                                                ),
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.modern_materials);
+                                                },
+                                            );
 
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
                                             if f.toggled() {
                                                 settings.display.updated_models = !settings.display.updated_models;
                                             }
-                                            pause_setting_row(ui, row_w, "Updated models", "Redesigned 3D props, powerups, gems & custom .obj overrides.", f, |ui| {
-                                                toggle(ui, &mut settings.display.updated_models);
-                                            });
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                t(lang, "Updated models", "Modèles modernisés", "Modelos mejorados", "Modelli aggiornati", "Überarbeitete Modelle"),
+                                                t(
+                                                    lang,
+                                                    "Redesigned 3D props, powerups, gems & custom .obj overrides.",
+                                                    "Objets 3D, pouvoirs, joyaux et modèles .obj personnalisés.",
+                                                    "Objetos 3D, poderes, gemas y modelos .obj mejorados.",
+                                                    "Oggetti 3D, poteri, gemme e modelli .obj migliorati.",
+                                                    "Überarbeitete 3D-Objekte, Power-ups, Edelsteine & .obj.",
+                                                ),
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.updated_models);
+                                                },
+                                            );
 
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
                                             if f.toggled() {
                                                 settings.display.character_shadows = !settings.display.character_shadows;
                                             }
-                                            pause_setting_row(ui, row_w, "Character shadows", "Soft dynamic shadows cast by characters.", f, |ui| {
-                                                toggle(ui, &mut settings.display.character_shadows);
-                                            });
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                t(lang, "Character shadows", "Ombres des personnages", "Sombras de personajes", "Ombre personaggi", "Charakterschatten"),
+                                                t(
+                                                    lang,
+                                                    "Soft dynamic shadows cast by characters.",
+                                                    "Ombres dynamiques douces projetées par les personnages.",
+                                                    "Sombras dinámicas suaves proyectadas por personajes.",
+                                                    "Ombre dinamiche morbide proiettate dai personaggi.",
+                                                    "Weiche dynamische Schatten von Charakteren.",
+                                                ),
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.character_shadows);
+                                                },
+                                            );
 
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
                                             if f.toggled() {
                                                 settings.display.dynamic_lights = !settings.display.dynamic_lights;
                                             }
-                                            pause_setting_row(ui, row_w, "Dynamic level lighting", "Real-time per-pixel lighting from level lights.", f, |ui| {
-                                                toggle(ui, &mut settings.display.dynamic_lights);
-                                            });
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                t(lang, "Dynamic level lighting", "Éclairage dynamique", "Iluminación dinámica", "Luci dinamiche", "Dynamische Beleuchtung"),
+                                                t(
+                                                    lang,
+                                                    "Real-time per-pixel lighting from level lights.",
+                                                    "Éclairage par pixel en temps réel des lumières du niveau.",
+                                                    "Iluminación por píxel en tiempo real de las luces.",
+                                                    "Illuminazione per-pixel in tempo reale del livello.",
+                                                    "Echtzeit-Pixelbeleuchtung durch Level-Lichtquellen.",
+                                                ),
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.dynamic_lights);
+                                                },
+                                            );
 
                                             if settings.display.dynamic_lights {
                                                 let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
-                                                let ls_opts = [("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)];
+                                                let ls_opts = [
+                                                    (i18n::light_shadows_label(LightShadows::Off, lang), LightShadows::Off),
+                                                    (i18n::light_shadows_label(LightShadows::Few, lang), LightShadows::Few),
+                                                    (i18n::light_shadows_label(LightShadows::Many, lang), LightShadows::Many),
+                                                ];
                                                 if let Some(d) = f.cycle_delta() {
                                                     let vals = ls_opts.map(|(_, v)| v);
                                                     cycle_option(&mut settings.display.light_shadows, &vals, d);
                                                 }
-                                                pause_setting_row(ui, row_w, "Light shadows", "Nearby dynamic lights casting shadows.", f, |ui| {
-                                                    segmented(ui, &mut settings.display.light_shadows, &ls_opts);
-                                                });
+                                                pause_setting_row(
+                                                    ui,
+                                                    row_w,
+                                                    t(lang, "Light shadows", "Ombres des lumières", "Sombras de luces", "Ombre delle luci", "Lichtschatten"),
+                                                    t(
+                                                        lang,
+                                                        "Nearby dynamic lights casting shadows.",
+                                                        "Lumières dynamiques proches projetant des ombres.",
+                                                        "Luces dinámicas cercanas que proyectan sombras.",
+                                                        "Luci dinamiche vicine che proiettano ombre.",
+                                                        "Nahe dynamische Lichtquellen werfen Schatten.",
+                                                    ),
+                                                    f,
+                                                    |ui| {
+                                                        segmented(ui, &mut settings.display.light_shadows, &ls_opts);
+                                                    },
+                                                );
                                             }
 
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
                                             if f.toggled() {
                                                 settings.display.ambient_ripples = !settings.display.ambient_ripples;
                                             }
-                                            pause_setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples on modern water surfaces.", f, |ui| {
-                                                toggle(ui, &mut settings.display.ambient_ripples);
-                                            });
+                                            pause_setting_row(
+                                                ui,
+                                                row_w,
+                                                t(lang, "Water ripples", "Ondulations de l'eau", "Ondas en el agua", "Increspature acqua", "Wasserwellen"),
+                                                t(
+                                                    lang,
+                                                    "Gentle ambient ripples on modern water surfaces.",
+                                                    "Douces ondulations ambiantes sur l'eau modernisée.",
+                                                    "Suaves ondas ambientales en las superficies de agua.",
+                                                    "Leggere increspature ambientali sulle superfici d'acqua.",
+                                                    "Sanfte Wellenbewegungen auf modernen Wasseroberflächen.",
+                                                ),
+                                                f,
+                                                |ui| {
+                                                    toggle(ui, &mut settings.display.ambient_ripples);
+                                                },
+                                            );
 
                                             ui.add_space(8.0);
                                             ui.separator();
@@ -4345,9 +5638,16 @@ impl LevelView {
                                                         .color(p.ink),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new("EXPERIMENTAL")
-                                                        .font(semibold(10.0))
-                                                        .color(p.accent),
+                                                    egui::RichText::new(t(
+                                                        lang,
+                                                        "EXPERIMENTAL",
+                                                        "EXPÉRIMENTAL",
+                                                        "EXPERIMENTAL",
+                                                        "SPERIMENTALE",
+                                                        "EXPERIMENTELL",
+                                                    ))
+                                                    .font(semibold(10.0))
+                                                    .color(p.accent),
                                                 );
                                             });
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
@@ -4357,8 +5657,22 @@ impl LevelView {
                                             pause_setting_row(
                                                 ui,
                                                 row_w,
-                                                "RT Global Illumination",
-                                                "Replaces baked ambient with real-time ray-traced multi-bounce lighting (F4).",
+                                                t(
+                                                    lang,
+                                                    "RT Global Illumination",
+                                                    "Illumination globale RT",
+                                                    "Iluminación global RT",
+                                                    "Illuminazione globale RT",
+                                                    "RT-Globalbeleuchtung",
+                                                ),
+                                                t(
+                                                    lang,
+                                                    "Replaces baked ambient with real-time ray-traced multi-bounce lighting (F4).",
+                                                    "Remplace l'ambiance précalculée par un éclairage ray-tracé temps réel (F4).",
+                                                    "Sustituye la luz ambiental por iluminación ray-traced en tiempo real (F4).",
+                                                    "Sostituisce la luce ambiente con illuminazione ray-traced in tempo reale (F4).",
+                                                    "Ersetzt vorberechnetes Umgebungslicht durch Echtzeit-Raytracing-GI (F4).",
+                                                ),
                                                 f,
                                                 |ui| {
                                                     toggle(ui, &mut settings.display.rt_gi);
@@ -4372,8 +5686,15 @@ impl LevelView {
                                             pause_setting_row(
                                                 ui,
                                                 row_w,
-                                                "RT Shadows",
-                                                "Real-time ray-traced soft sun & local torch shadows.",
+                                                t(lang, "RT Shadows", "Ombres RT", "Sombras RT", "Ombre RT", "RT-Schatten"),
+                                                t(
+                                                    lang,
+                                                    "Real-time ray-traced soft sun & local torch shadows.",
+                                                    "Ombres douces ray-tracées du soleil et des torches.",
+                                                    "Sombras suaves ray-traced del sol y antorchas locales.",
+                                                    "Ombre morbide ray-traced di sole e torce locali.",
+                                                    "Echtzeit-Raytracing-Schatten für Sonne & Fackeln.",
+                                                ),
                                                 f,
                                                 |ui| {
                                                     toggle(ui, &mut settings.display.rt_shadows);
@@ -4387,8 +5708,15 @@ impl LevelView {
                                             pause_setting_row(
                                                 ui,
                                                 row_w,
-                                                "RT Reflections",
-                                                "Hybrid screen-space + world-space ray-traced reflections at all angles.",
+                                                t(lang, "RT Reflections", "Reflets RT", "Reflejos RT", "Riflessi RT", "RT-Reflexionen"),
+                                                t(
+                                                    lang,
+                                                    "Hybrid screen-space + world-space ray-traced reflections at all angles.",
+                                                    "Reflets hybrides écran + monde ray-tracés sous tous les angles.",
+                                                    "Reflejos híbridos ray-traced en pantalla y mundo en todos los ángulos.",
+                                                    "Riflessi ibridi ray-traced screen-space e world-space a ogni angolo.",
+                                                    "Hybride Bildschirm- & Weltraum-Raytracing-Reflexionen aus jedem Winkel.",
+                                                ),
                                                 f,
                                                 |ui| {
                                                     toggle(ui, &mut settings.display.rt_reflections);
@@ -4401,32 +5729,95 @@ impl LevelView {
                                         if f.toggled() {
                                             settings.audio.muted = !settings.audio.muted;
                                         }
-                                        pause_setting_row(ui, row_w, "Mute all", "Silence music, voices and sound effects.", f, |ui| {
-                                            toggle(ui, &mut settings.audio.muted);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Mute all", "Tout couper", "Silenciar todo", "Silenzia tutto", "Alles stummschalten"),
+                                            t(
+                                                lang,
+                                                "Silence music, voices and sound effects.",
+                                                "Coupe la musique, les voix et les effets sonores.",
+                                                "Silencia música, voces y efectos de sonido.",
+                                                "Silenzia musica, voci ed effetti sonori.",
+                                                "Schaltet Musik, Stimmen und Effekte stumm.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.audio.muted);
+                                            },
+                                        );
                                         let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.audio.master, d * 0.05, 0.0, 1.0);
                                         }
-                                        pause_slider_row(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master, f);
+                                        pause_slider_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Master volume", "Volume général", "Volumen general", "Volume principale", "Gesamtlautstärke"),
+                                            t(lang, "Overall loudness.", "Volume sonore global.", "Volumen general del juego.", "Volume audio complessivo.", "Allgemeine Lautstärke."),
+                                            &mut settings.audio.master,
+                                            f,
+                                        );
 
                                         let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.audio.music, d * 0.05, 0.0, 1.0);
                                         }
-                                        pause_slider_row(ui, row_w, "Music & ambiance", "Background music and environment.", &mut settings.audio.music, f);
+                                        pause_slider_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Music & ambiance", "Musique & ambiance", "Música y ambiente", "Musica e ambiente", "Musik & Atmosphäre"),
+                                            t(
+                                                lang,
+                                                "Background music and environment.",
+                                                "Musique de fond et sons d'ambiance.",
+                                                "Música de fondo y sonidos ambientales.",
+                                                "Musica di sottofondo e suoni ambientali.",
+                                                "Hintergrundmusik und Umgebungsgeräusche.",
+                                            ),
+                                            &mut settings.audio.music,
+                                            f,
+                                        );
 
                                         let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.audio.sfx, d * 0.05, 0.0, 1.0);
                                         }
-                                        pause_slider_row(ui, row_w, "Sound effects", "Footsteps, punches, jumps and impacts.", &mut settings.audio.sfx, f);
+                                        pause_slider_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Sound effects", "Effets sonores", "Efectos de sonido", "Effetti sonori", "Soundeffekte"),
+                                            t(
+                                                lang,
+                                                "Footsteps, punches, jumps and impacts.",
+                                                "Bruits de pas, coups, sauts et impacts.",
+                                                "Pasos, golpes, saltos e impactos.",
+                                                "Passi, pugni, salti e impatti.",
+                                                "Schritte, Schläge, Sprünge und Treffer.",
+                                            ),
+                                            &mut settings.audio.sfx,
+                                            f,
+                                        );
 
                                         let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.audio.voice, d * 0.05, 0.0, 1.0);
                                         }
-                                        pause_slider_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice, f);
+                                        pause_slider_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Voices", "Voix", "Voces", "Voci", "Stimmen"),
+                                            t(
+                                                lang,
+                                                "Character dialogue and Murfy's tips.",
+                                                "Dialogues des personnages et conseils de Murfy.",
+                                                "Diálogos de personajes y consejos de Murfy.",
+                                                "Dialoghi dei personaggi e consigli di Murfy.",
+                                                "Charakterdialoge und Murfys Tipps.",
+                                            ),
+                                            &mut settings.audio.voice,
+                                            f,
+                                        );
                                     }
                                     _ => {
                                         let detected_kind = controller_name
@@ -4435,14 +5826,53 @@ impl LevelView {
                                             .unwrap_or(pad.kind);
                                         if controller_name.is_some() {
                                             let layout = match detected_kind {
-                                                ControllerKind::PlayStation => "Controller connected · PlayStation prompts",
-                                                ControllerKind::Xbox => "Controller connected · Xbox prompts",
-                                                ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
-                                                ControllerKind::Generic => "Controller connected",
+                                                ControllerKind::PlayStation => t(
+                                                    lang,
+                                                    "Controller connected · PlayStation prompts",
+                                                    "Manette connectée · Icônes PlayStation",
+                                                    "Mando conectado · Iconos PlayStation",
+                                                    "Controller connesso · Icone PlayStation",
+                                                    "Controller verbunden · PlayStation-Symbole",
+                                                ),
+                                                ControllerKind::Xbox => t(
+                                                    lang,
+                                                    "Controller connected · Xbox prompts",
+                                                    "Manette connectée · Icônes Xbox",
+                                                    "Mando conectado · Iconos Xbox",
+                                                    "Controller connesso · Icone Xbox",
+                                                    "Controller verbunden · Xbox-Symbole",
+                                                ),
+                                                ControllerKind::Nintendo => t(
+                                                    lang,
+                                                    "Controller connected · Nintendo prompts",
+                                                    "Manette connectée · Icônes Nintendo",
+                                                    "Mando conectado · Iconos Nintendo",
+                                                    "Controller connesso · Icone Nintendo",
+                                                    "Controller verbunden · Nintendo-Symbole",
+                                                ),
+                                                ControllerKind::Generic => t(
+                                                    lang,
+                                                    "Controller connected",
+                                                    "Manette connectée",
+                                                    "Mando conectado",
+                                                    "Controller connesso",
+                                                    "Controller verbunden",
+                                                ),
                                             };
                                             status_pill(ui, layout, p.emerald);
                                         } else {
-                                            status_pill(ui, "No controller detected — plug in via USB or Bluetooth", p.ink_muted);
+                                            status_pill(
+                                                ui,
+                                                t(
+                                                    lang,
+                                                    "No controller detected — plug in via USB or Bluetooth",
+                                                    "Aucune manette détectée — branchez-la en USB ou Bluetooth",
+                                                    "Ningún mando detectado — conéctalo por USB o Bluetooth",
+                                                    "Nessun controller rilevato — collegalo via USB o Bluetooth",
+                                                    "Kein Controller erkannt — per USB oder Bluetooth verbinden",
+                                                ),
+                                                p.ink_muted,
+                                            );
                                         }
                                         ui.add_space(8.0);
                                         let f = nav.slot();
@@ -4452,8 +5882,15 @@ impl LevelView {
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
-                                            "Mouse sensitivity",
-                                            "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
+                                            t(lang, "Mouse sensitivity", "Sensibilité souris", "Sensibilidad del ratón", "Sensibilità mouse", "Mausempfindlichkeit"),
+                                            t(
+                                                lang,
+                                                "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
+                                                "Vitesse de la caméra, vue 1re pers. et Roquette.",
+                                                "Velocidad de cámara, vista y Cohete con ratón.",
+                                                "Velocità mouse per camera, visuale e Razzo.",
+                                                "Mausgeschwindigkeit für Kamera, Sicht & Schockrakete.",
+                                            ),
                                             &mut settings.mouse.sensitivity,
                                             0.2..=3.0,
                                             f,
@@ -4462,16 +5899,44 @@ impl LevelView {
                                         if f.toggled() {
                                             settings.mouse.invert_y = !settings.mouse.invert_y;
                                         }
-                                        pause_setting_row(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", f, |ui| {
-                                            toggle(ui, &mut settings.mouse.invert_y);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Invert mouse Y", "Inverser souris Y", "Invertir ratón Y", "Inverti mouse Y", "Maus Y umkehren"),
+                                            t(
+                                                lang,
+                                                "Invert vertical mouse look and Shock Rocket pitch.",
+                                                "Inverse l'axe vertical de la souris et de la Roquette.",
+                                                "Invierte el eje vertical del ratón y del Cohete.",
+                                                "Inverte l'asse verticale del mouse e del Razzo.",
+                                                "Vertikale Maus- und Schockraketen-Steuerung umkehren.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.mouse.invert_y);
+                                            },
+                                        );
                                         let f = nav.slot();
                                         if f.toggled() {
                                             settings.mouse.invert_x = !settings.mouse.invert_x;
                                         }
-                                        pause_setting_row(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", f, |ui| {
-                                            toggle(ui, &mut settings.mouse.invert_x);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Invert mouse X", "Inverser souris X", "Invertir ratón X", "Inverti mouse X", "Maus X umkehren"),
+                                            t(
+                                                lang,
+                                                "Invert horizontal mouse camera orbit.",
+                                                "Inverse la rotation horizontale de la caméra.",
+                                                "Invierte la rotación horizontal de la cámara.",
+                                                "Inverte la rotazione orizzontale della telecamera.",
+                                                "Horizontale Kameradrehung per Maus umkehren.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.mouse.invert_x);
+                                            },
+                                        );
                                         let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.controller.camera_sensitivity, d * 0.10, 0.4, 2.2);
@@ -4479,8 +5944,15 @@ impl LevelView {
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
-                                            "Controller look speed",
-                                            "Right Stick orbit, Look Mode & Shock Rocket steering.",
+                                            t(lang, "Controller look speed", "Sensibilité manette", "Velocidad del mando", "Velocità visuale controller", "Controller-Kameratempo"),
+                                            t(
+                                                lang,
+                                                "Right Stick orbit, Look Mode & Shock Rocket steering.",
+                                                "Caméra stick droit, vue 1re pers. et guidage Roquette.",
+                                                "Stick derecho para cámara, vista y dirección del Cohete.",
+                                                "Stick destro per camera, visuale e guida del Razzo.",
+                                                "Rechter Stick für Kamera, Sicht & Schockrakete.",
+                                            ),
                                             &mut settings.controller.camera_sensitivity,
                                             0.4..=2.2,
                                             f,
@@ -4489,9 +5961,23 @@ impl LevelView {
                                         if f.toggled() {
                                             settings.controller.invert_y = !settings.controller.invert_y;
                                         }
-                                        pause_setting_row(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", f, |ui| {
-                                            toggle(ui, &mut settings.controller.invert_y);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Invert controller Y", "Inverser manette Y", "Invertir mando Y", "Inverti controller Y", "Controller Y umkehren"),
+                                            t(
+                                                lang,
+                                                "Invert vertical Right Stick pitch.",
+                                                "Inverse l'axe vertical du stick droit.",
+                                                "Invierte el eje vertical del stick derecho.",
+                                                "Inverte l'asse verticale dello stick destro.",
+                                                "Vertikale Achse des rechten Sticks umkehren.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.controller.invert_y);
+                                            },
+                                        );
                                         let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.controller.deadzone, d * 0.02, 0.05, 0.35);
@@ -4499,8 +5985,15 @@ impl LevelView {
                                         pause_range_slider_row(
                                             ui,
                                             row_w,
-                                            "Stick deadzone",
-                                            "Radial deadzone for Left & Right Sticks.",
+                                            t(lang, "Stick deadzone", "Zone morte des sticks", "Zona muerta de sticks", "Zona morta stick", "Stick-Totzone"),
+                                            t(
+                                                lang,
+                                                "Radial deadzone for Left & Right Sticks.",
+                                                "Zone morte radiale des sticks gauche et droit.",
+                                                "Zona muerta radial para ambos sticks.",
+                                                "Zona morta radiale per stick sinistro e destro.",
+                                                "Radiale Totzone für linken & rechten Stick.",
+                                            ),
                                             &mut settings.controller.deadzone,
                                             0.05..=0.35,
                                             f,
@@ -4509,9 +6002,23 @@ impl LevelView {
                                         if f.toggled() {
                                             settings.controller.rumble = !settings.controller.rumble;
                                         }
-                                        pause_setting_row(ui, row_w, "Controller rumble", "Tactile vibration on hits, punches, landings & boosts.", f, |ui| {
-                                            toggle(ui, &mut settings.controller.rumble);
-                                        });
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Controller rumble", "Vibrations manette", "Vibración del mando", "Vibrazione controller", "Controller-Vibration"),
+                                            t(
+                                                lang,
+                                                "Tactile vibration on hits, punches, landings & boosts.",
+                                                "Vibrations lors des coups, sauts, impacts et turbos.",
+                                                "Vibración táctil en golpes, impactos y turbos.",
+                                                "Vibrazione tattile su colpi, atterraggi e turbo.",
+                                                "Vibration bei Treffern, Schlägen, Landungen & Boosts.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.controller.rumble);
+                                            },
+                                        );
                                         if settings.controller.rumble {
                                             let f = nav.slot();
                                             if let Some(d) = f.slider_delta() {
@@ -4520,15 +6027,33 @@ impl LevelView {
                                             pause_slider_row(
                                                 ui,
                                                 row_w,
-                                                "Rumble strength",
-                                                "Overall force-feedback motor intensity.",
+                                                t(lang, "Rumble strength", "Intensité vibrations", "Fuerza de vibración", "Intensità vibrazione", "Vibrationsstärke"),
+                                                t(
+                                                    lang,
+                                                    "Overall force-feedback motor intensity.",
+                                                    "Puissance globale des moteurs de vibration.",
+                                                    "Intensidad general de los motores de vibración.",
+                                                    "Intensità complessiva della vibrazione.",
+                                                    "Gesamtstärke der Vibrationsmotoren.",
+                                                ),
                                                 &mut settings.controller.rumble_strength,
                                                 f,
                                             );
                                         }
                                         ui.add_space(10.0);
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(15.5)).color(p.ink));
+                                            ui.label(
+                                                egui::RichText::new(t(
+                                                    lang,
+                                                    "Keyboard Bindings",
+                                                    "Raccourcis clavier",
+                                                    "Controles de teclado",
+                                                    "Tasti tastiera",
+                                                    "Tastenbelegung",
+                                                ))
+                                                .font(semibold(15.5))
+                                                .color(p.ink),
+                                            );
                                             ui.add_space(8.0);
                                             let f_w = nav.slot();
                                             nav.horizontal_step(f_w, false, true);
@@ -4550,9 +6075,21 @@ impl LevelView {
                                             let f = nav.slot();
                                             let listening = self.rebinding_action == Some(act);
                                             let key_text = if listening {
-                                                "Press a key… (Esc cancel)".to_owned()
+                                                t(
+                                                    lang,
+                                                    "Press a key… (Esc cancel)",
+                                                    "Appuyez… (Échap annuler)",
+                                                    "Pulsa una tecla… (Esc)",
+                                                    "Premi un tasto… (Esc)",
+                                                    "Taste drücken… (Esc)",
+                                                )
+                                                .to_owned()
                                             } else {
-                                                format!("{}{}", act.get(&settings.keybinds).label(), act.mouse_note())
+                                                format!(
+                                                    "{}{}",
+                                                    act.get(&settings.keybinds).label(),
+                                                    i18n::bind_action_mouse_note(act, lang)
+                                                )
                                             };
                                             let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, 34.0));
                                             f.paint_row_bg(ui, row);
@@ -4566,7 +6103,11 @@ impl LevelView {
                                                     .max_rect(egui::Rect::from_min_max(row.min + egui::vec2(8.0, 0.0), egui::pos2(split - 8.0, row.max.y)))
                                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                                 |ui| {
-                                                    ui.label(egui::RichText::new(act.label()).font(body(13.5)).color(if f.highlight { p.accent } else { p.ink }));
+                                                    ui.label(
+                                                        egui::RichText::new(i18n::bind_action_label(act, lang))
+                                                            .font(body(13.5))
+                                                            .color(if f.highlight { p.accent } else { p.ink }),
+                                                    );
                                                 },
                                             );
                                             ui.scope_builder(
@@ -4592,29 +6133,62 @@ impl LevelView {
                                         }
                                         ui.add_space(6.0);
                                         let ps = detected_kind == ControllerKind::PlayStation;
-                                        let binds: [(&str, &str, &str); 8] = if ps {
-                                            [
-                                                ("Skip Cutscene", "Cross", "Enter / Tab"),
-                                                ("Camera Distance", "D-Pad ↑ / ↓", "Scroll Wheel"),
-                                                ("Free Camera", "D-Pad ←", "P"),
-                                                ("Classic / Remastered", "D-Pad →", "F1"),
-                                                ("Classic / Modern UI", "—", "F2"),
-                                                ("Photo Mode", "Create / Select", "F6"),
-                                                ("Pause Menu", "Options / Start", "Esc"),
-                                                ("Camera Recenter", "R3", "Auto-drift"),
-                                            ]
+                                        let scroll_lbl = t(lang, "Scroll Wheel", "Molette", "Rueda ratón", "Rotella mouse", "Mausrad");
+                                        let auto_drift = t(lang, "Auto-drift", "Auto", "Auto", "Auto", "Automatisch");
+                                        let enter_tab = t(lang, "Enter / Tab", "Entrée / Tab", "Intro / Tab", "Invio / Tab", "Enter / Tab");
+                                        let esc_lbl = t(lang, "Esc", "Échap", "Esc", "Esc", "Esc");
+                                        let dpad_ud = t(lang, "D-Pad ↑ / ↓", "Croix ↑ / ↓", "Cruceta ↑ / ↓", "Croce ↑ / ↓", "Steuerkreuz ↑ / ↓");
+                                        let dpad_l = t(lang, "D-Pad ←", "Croix ←", "Cruceta ←", "Croce ←", "Steuerkreuz ←");
+                                        let dpad_r = t(lang, "D-Pad →", "Croix →", "Cruceta →", "Croce →", "Steuerkreuz →");
+                                        let skip_pad = if ps {
+                                            t(lang, "Cross", "Croix", "Cruz", "Croce", "Kreuz")
                                         } else {
-                                            [
-                                                ("Skip Cutscene", "A / Cross", "Enter / Tab"),
-                                                ("Camera Distance", "D-Pad ↑ / ↓", "Scroll Wheel"),
-                                                ("Free Camera", "D-Pad ←", "P"),
-                                                ("Classic / Remastered", "D-Pad →", "F1"),
-                                                ("Classic / Modern UI", "—", "F2"),
-                                                ("Photo Mode", "View / Select", "F6"),
-                                                ("Pause Menu", "Menu / Start", "Esc"),
-                                                ("Camera Recenter", "R3", "Auto-drift"),
-                                            ]
+                                            t(lang, "A / Cross", "A / Croix", "A / Cruz", "A / Croce", "A / Kreuz")
                                         };
+                                        let photo_pad = if ps { "Create / Select" } else { "View / Select" };
+                                        let pause_pad = if ps { "Options / Start" } else { "Menu / Start" };
+                                        let binds: [(&str, &str, &str); 8] = [
+                                            (
+                                                t(lang, "Skip Cutscene", "Passer cinématique", "Saltar cinemática", "Salta filmato", "Sequenz überspringen"),
+                                                skip_pad,
+                                                enter_tab,
+                                            ),
+                                            (
+                                                t(lang, "Camera Distance", "Distance caméra", "Distancia cámara", "Distanza telecamera", "Kameraabstand"),
+                                                dpad_ud,
+                                                scroll_lbl,
+                                            ),
+                                            (
+                                                t(lang, "Free Camera", "Caméra libre", "Cámara libre", "Telecamera libera", "Freie Kamera"),
+                                                dpad_l,
+                                                "P",
+                                            ),
+                                            (
+                                                t(lang, "Classic / Remastered", "Classique / Remastered", "Clásico / Remastered", "Classica / Remastered", "Klassisch / Remastered"),
+                                                dpad_r,
+                                                "F1",
+                                            ),
+                                            (
+                                                t(lang, "Classic / Modern UI", "UI Classique / Moderne", "UI Clásica / Moderna", "UI Classica / Moderna", "Klassische / Moderne UI"),
+                                                "—",
+                                                "F2",
+                                            ),
+                                            (
+                                                t(lang, "Photo Mode", "Mode Photo", "Modo Foto", "Modalità Foto", "Fotomodus"),
+                                                photo_pad,
+                                                "F6",
+                                            ),
+                                            (
+                                                t(lang, "Pause Menu", "Menu Pause", "Menú Pausa", "Menu Pausa", "Pausenmenü"),
+                                                pause_pad,
+                                                esc_lbl,
+                                            ),
+                                            (
+                                                t(lang, "Camera Recenter", "Recentrer caméra", "Centrar cámara", "Centra telecamera", "Kamera zentrieren"),
+                                                "R3",
+                                                auto_drift,
+                                            ),
+                                        ];
                                         for (label, pad_bind, kb_bind) in binds {
                                             pause_control_row(ui, row_w, label, pad_bind, kb_bind);
                                         }
@@ -4624,12 +6198,40 @@ impl LevelView {
                         ui.add_space(8.0);
                         let hint = if pad.connected {
                             match pad.kind {
-                                ControllerKind::PlayStation => "L1/R1 Tab · D-Pad ↑↓ Row · ←→ Adjust · Cross Toggle · Circle Back",
-                                ControllerKind::Nintendo => "L/R Tab · D-Pad ↑↓ Row · ←→ Adjust · B Toggle · A Back",
-                                _ => "LB/RB Tab · D-Pad ↑↓ Row · ←→ Adjust · A Toggle · B Back",
+                                ControllerKind::PlayStation => t(
+                                    lang,
+                                    "L1/R1 Tab · D-Pad ↑↓ Row · ←→ Adjust · Cross Toggle · Circle Back",
+                                    "L1/R1 Onglet · Croix ↑↓ Ligne · ←→ Ajuster · Croix Activer · Rond Retour",
+                                    "L1/R1 Pestaña · Cruceta ↑↓ Fila · ←→ Ajustar · Cruz Cambiar · Círculo Volver",
+                                    "L1/R1 Scheda · Croce ↑↓ Riga · ←→ Regola · Croce Cambia · Cerchio Indietro",
+                                    "L1/R1 Tab · Steuerkreuz ↑↓ Zeile · ←→ Ändern · Kreuz Umschalten · Kreis Zurück",
+                                ),
+                                ControllerKind::Nintendo => t(
+                                    lang,
+                                    "L/R Tab · D-Pad ↑↓ Row · ←→ Adjust · B Toggle · A Back",
+                                    "L/R Onglet · Croix ↑↓ Ligne · ←→ Ajuster · B Activer · A Retour",
+                                    "L/R Pestaña · Cruceta ↑↓ Fila · ←→ Ajustar · B Cambiar · A Volver",
+                                    "L/R Scheda · Croce ↑↓ Riga · ←→ Regola · B Cambia · A Indietro",
+                                    "L/R Tab · Steuerkreuz ↑↓ Zeile · ←→ Ändern · B Umschalten · A Zurück",
+                                ),
+                                _ => t(
+                                    lang,
+                                    "LB/RB Tab · D-Pad ↑↓ Row · ←→ Adjust · A Toggle · B Back",
+                                    "LB/RB Onglet · Croix ↑↓ Ligne · ←→ Ajuster · A Activer · B Retour",
+                                    "LB/RB Pestaña · Cruceta ↑↓ Fila · ←→ Ajustar · A Cambiar · B Volver",
+                                    "LB/RB Scheda · Croce ↑↓ Riga · ←→ Regola · A Cambia · B Indietro",
+                                    "LB/RB Tab · Steuerkreuz ↑↓ Zeile · ←→ Ändern · A Umschalten · B Zurück",
+                                ),
                             }
                         } else {
-                            "↑↓ Select · ←→ Adjust · Enter Toggle · Esc Back"
+                            t(
+                                lang,
+                                "↑↓ Select · ←→ Adjust · Enter Toggle · Esc Back",
+                                "↑↓ Choisir · ←→ Ajuster · Entrée Activer · Échap Retour",
+                                "↑↓ Elegir · ←→ Ajustar · Intro Cambiar · Esc Volver",
+                                "↑↓ Scegli · ←→ Regola · Invio Cambia · Esc Indietro",
+                                "↑↓ Wählen · ←→ Ändern · Enter Umschalten · Esc Zurück",
+                            )
                         };
                         ui.label(egui::RichText::new(hint).font(body(12.0)).color(p.ink_muted.gamma_multiply(0.85)));
                     });
@@ -4653,7 +6255,7 @@ impl LevelView {
     /// toggles (God Mode, One-Hit Kill, Infinite Suit Time, Super Jump, Infinite
     /// Helicopter, Super Speed, Always Max Charge Fist, Infinite Combo Timer,
     /// Secret Finder), Powerup Suit quick-equip, and instant refill/unlock actions.
-    fn pause_cheats_frame(&mut self, ui: &mut egui::Ui, screen: egui::Rect, pad: GamepadFrame) {
+    fn pause_cheats_frame(&mut self, ui: &mut egui::Ui, screen: egui::Rect, pad: GamepadFrame, lang: Language) {
         // 9 toggles + 1 suit selector row + 3 instant action buttons = 13 focus slots
         const TOGGLE_COUNT: usize = 9;
         const ROW_COUNT: usize = TOGGLE_COUNT + 4;
@@ -4729,22 +6331,42 @@ impl LevelView {
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Cheats").font(display(34.0)).color(p.ink));
+                            ui.label(
+                                egui::RichText::new(t(lang, "Cheats", "Codes", "Trucos", "Trucchi", "Cheats"))
+                                    .font(display(34.0))
+                                    .color(p.ink),
+                            );
                             let active = cheats.active_count();
                             if active > 0 {
                                 ui.add_space(10.0);
+                                let active_lbl = match lang {
+                                    Language::English => format!("{active} Active"),
+                                    Language::French => format!("{active} actif(s)"),
+                                    Language::Spanish => format!("{active} activos"),
+                                    Language::Italian => format!("{active} attivi"),
+                                    Language::German => format!("{active} aktiv"),
+                                };
                                 egui::Frame::NONE
                                     .fill(p.surface)
                                     .corner_radius(8.0)
                                     .inner_margin(egui::Margin::symmetric(10, 4))
                                     .show(ui, |ui| {
-                                        ui.label(egui::RichText::new(format!("{active} Active")).font(semibold(13.0)).color(p.accent));
+                                        ui.label(egui::RichText::new(active_lbl).font(semibold(13.0)).color(p.accent));
                                     });
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let back_lbl = if self.using_gamepad {
+                                    match pad.kind {
+                                        ControllerKind::PlayStation => t(lang, "Back (Circle)", "Retour (Rond)", "Volver (Círculo)", "Indietro (Cerchio)", "Zurück (Kreis)"),
+                                        ControllerKind::Nintendo => t(lang, "Back (A)", "Retour (A)", "Volver (A)", "Indietro (A)", "Zurück (A)"),
+                                        _ => t(lang, "Back (B)", "Retour (B)", "Volver (B)", "Indietro (B)", "Zurück (B)"),
+                                    }
+                                } else {
+                                    t(lang, "Back (Esc)", "Retour (Échap)", "Volver (Esc)", "Indietro (Esc)", "Zurück (Esc)")
+                                };
                                 if ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new("Back (Esc)").font(semibold(14.0)).color(p.ink))
+                                        egui::Button::new(egui::RichText::new(back_lbl).font(semibold(14.0)).color(p.ink))
                                             .fill(p.surface)
                                             .corner_radius(8.0)
                                             .min_size(egui::vec2(96.0, 32.0)),
@@ -4757,16 +6379,38 @@ impl LevelView {
                                     ui.add_space(8.0);
                                     if ui
                                         .add(
-                                            egui::Button::new(egui::RichText::new("Disable All").font(semibold(13.5)).color(p.berry))
-                                                .fill(p.recessed)
-                                                .stroke(egui::Stroke::new(1.0, p.border))
-                                                .corner_radius(8.0)
-                                                .min_size(egui::vec2(96.0, 32.0)),
+                                            egui::Button::new(
+                                                egui::RichText::new(t(
+                                                    lang,
+                                                    "Disable All",
+                                                    "Tout désactiver",
+                                                    "Desactivar todo",
+                                                    "Disattiva tutto",
+                                                    "Alle deaktivieren",
+                                                ))
+                                                .font(semibold(13.5))
+                                                .color(p.berry),
+                                            )
+                                            .fill(p.recessed)
+                                            .stroke(egui::Stroke::new(1.0, p.border))
+                                            .corner_radius(8.0)
+                                            .min_size(egui::vec2(96.0, 32.0)),
                                         )
                                         .clicked()
                                     {
                                         cheats = r3_sim::Cheats::default();
-                                        self.cheat_note = Some(("All cheats disabled.".to_owned(), Instant::now()));
+                                        self.cheat_note = Some((
+                                            t(
+                                                lang,
+                                                "All cheats disabled.",
+                                                "Tous les codes désactivés.",
+                                                "Todos los trucos desactivados.",
+                                                "Tutti i trucchi disattivati.",
+                                                "Alle Cheats deaktiviert.",
+                                            )
+                                            .to_owned(),
+                                            Instant::now(),
+                                        ));
                                     }
                                 }
                             });
@@ -4774,9 +6418,14 @@ impl LevelView {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(t(
+                                    lang,
                                     "Toggles persist across stages; suits still reset on collecting a new one, death, or new level.",
-                                )
+                                    "Les options restent actives entre les niveaux ; les tenues changent si vous en prenez une autre, mourez ou changez de niveau.",
+                                    "Los ajustes persisten entre fases; los trajes se reinician al coger otro, morir o cambiar de nivel.",
+                                    "Le opzioni restano attive tra i livelli; i costumi si azzerano cambiandoli, morendo o cambiando livello.",
+                                    "Optionen bleiben über Abschnitte erhalten; Anzüge werden bei neuem Anzug, Tod oder Levelwechsel zurückgesetzt.",
+                                ))
                                 .font(body(12.5))
                                 .color(p.ink_muted),
                             );
@@ -4799,54 +6448,117 @@ impl LevelView {
                                 ui.set_width(row_w);
                                 let rows: [(&str, &str, &mut bool); TOGGLE_COUNT] = [
                                     (
-                                        "God Mode",
-                                        "Invincible to enemy damage, hazards, and HP loss.",
+                                        t(lang, "God Mode", "Invincibilité", "Modo Dios", "Invincibilità", "Unverwundbarkeit"),
+                                        t(
+                                            lang,
+                                            "Invincible to enemy damage, hazards, and HP loss.",
+                                            "Invincible aux ennemis, pièges et pertes de vie.",
+                                            "Invencible ante enemigos, peligros y pérdida de salud.",
+                                            "Invincibile ai danni nemici, trappole e perdita di vita.",
+                                            "Unverwundbar gegen Gegner, Gefahren und LP-Verlust.",
+                                        ),
                                         &mut cheats.god_mode,
                                     ),
                                     (
-                                        "One-Hit Kill",
-                                        "Any attack defeats enemies, bosses, and cages in one hit.",
+                                        t(lang, "One-Hit Kill", "KO en un coup", "Muerte de un golpe", "KO in un colpo", "Ein-Treffer-KO"),
+                                        t(
+                                            lang,
+                                            "Any attack defeats enemies, bosses, and cages in one hit.",
+                                            "Toute attaque vainc ennemis, boss et cages en un coup.",
+                                            "Cualquier ataque derrota enemigos, jefes y jaulas de un golpe.",
+                                            "Ogni attacco sconfigge nemici, boss e gabbie in un colpo.",
+                                            "Jeder Angriff besiegt Gegner, Bosse und Käfige mit einem Treffer.",
+                                        ),
                                         &mut cheats.one_hit_kill,
                                     ),
                                     (
-                                        "Infinite Suit Time",
-                                        "Current powerup suit never times out (until swapped, death, or new level).",
+                                        t(lang, "Infinite Suit Time", "Tenue infinie", "Traje infinito", "Costume infinito", "Unendliche Anzugdauer"),
+                                        t(
+                                            lang,
+                                            "Current powerup suit never times out (until swapped, death, or new level).",
+                                            "La tenue active n'expire jamais (jusqu'au changement, mort ou nouveau niveau).",
+                                            "El traje actual nunca se agota (hasta cambiarlo, morir o pasar de nivel).",
+                                            "Il costume attivo non scade mai (finché non cambia, muori o cambi livello).",
+                                            "Der aktive Power-up-Anzug läuft nie ab (bis Wechsel, Tod oder neues Level).",
+                                        ),
                                         &mut cheats.infinite_suit_time,
                                     ),
                                     (
-                                        "Super Jump",
-                                        "Boosts Rayman's vertical jump impulse by ~1.65x.",
+                                        t(lang, "Super Jump", "Super saut", "Super salto", "Super salto", "Supersprung"),
+                                        t(
+                                            lang,
+                                            "Boosts Rayman's vertical jump impulse by ~1.65x.",
+                                            "Augmente l'impulsion de saut vertical de Rayman d'environ ×1,65.",
+                                            "Aumenta el impulso de salto vertical de Rayman en ~1,65×.",
+                                            "Aumenta la spinta di salto verticale di Rayman di circa 1,65×.",
+                                            "Verstärkt Raymans vertikale Sprungkraft um ca. 1,65×.",
+                                        ),
                                         &mut cheats.super_jump,
                                     ),
                                     (
-                                        "Infinite Helicopter",
-                                        "Hold Jump while gliding to hover and fly upward indefinitely.",
+                                        t(lang, "Infinite Helicopter", "Hélicoptère infini", "Helicóptero infinito", "Elicottero infinito", "Unendlicher Helikopter"),
+                                        t(
+                                            lang,
+                                            "Hold Jump while gliding to hover and fly upward indefinitely.",
+                                            "Maintenez Sauter en planant pour voler vers le haut indéfiniment.",
+                                            "Mantén Saltar al planear para flotar y ascender sin límite.",
+                                            "Tieni premuto Salta planando per volare verso l'alto all'infinito.",
+                                            "Springen beim Gleiten halten, um unbegrenzt aufzusteigen.",
+                                        ),
                                         &mut cheats.infinite_helicopter,
                                     ),
                                     (
-                                        "Super Speed",
-                                        "Increases running and air movement speed by ~1.55x.",
+                                        t(lang, "Super Speed", "Super vitesse", "Super velocidad", "Super velocità", "Supertempo"),
+                                        t(
+                                            lang,
+                                            "Increases running and air movement speed by ~1.55x.",
+                                            "Augmente la vitesse de course et de déplacement aérien d'environ ×1,55.",
+                                            "Aumenta la velocidad al correr y en el aire en ~1,55×.",
+                                            "Aumenta la velocità di corsa e in volo di circa 1,55×.",
+                                            "Erhöht Lauf- und Luftgeschwindigkeit um ca. 1,55×.",
+                                        ),
                                         &mut cheats.super_speed,
                                     ),
                                     (
-                                        "Always Max Charge Fist",
-                                        "Every punch fires at full golden max charge immediately.",
+                                        t(lang, "Always Max Charge Fist", "Poing chargé au max", "Puño siempre al máximo", "Pugno sempre al massimo", "Immer volle Faustladung"),
+                                        t(
+                                            lang,
+                                            "Every punch fires at full golden max charge immediately.",
+                                            "Chaque coup part immédiatement à charge dorée maximale.",
+                                            "Cada golpe sale inmediatamente con carga dorada máxima.",
+                                            "Ogni pugno parte subito alla massima carica dorata.",
+                                            "Jeder Schlag wird sofort mit voller goldener Maximalladung abgefeuert.",
+                                        ),
                                         &mut cheats.instant_charge_fist,
                                     ),
                                     (
-                                        "Infinite Combo Timer",
-                                        "Active combo gauge never runs out while chaining points.",
+                                        t(lang, "Infinite Combo Timer", "Chrono combo infini", "Temporizador de combo infinito", "Timer combo infinito", "Unendlicher Kombo-Timer"),
+                                        t(
+                                            lang,
+                                            "Active combo gauge never runs out while chaining points.",
+                                            "La jauge de combo ne s'épuise jamais en enchaînant les points.",
+                                            "La barra de combo nunca se agota al encadenar puntos.",
+                                            "La barra combo non si esaurisce mai concatenando punti.",
+                                            "Die aktive Kombo-Anzeige läuft beim Punktesammeln nie ab.",
+                                        ),
                                         &mut cheats.infinite_combo,
                                     ),
                                     (
-                                        "Secret Finder",
-                                        "Renders glowing outlines around uncollected Matuvus, Tribelles, Teensie Cages, and secrets.",
+                                        t(lang, "Secret Finder", "Détecteur de secrets", "Buscador de secretos", "Trova segreti", "Geheimnis-Finder"),
+                                        t(
+                                            lang,
+                                            "Renders glowing outlines around uncollected Matuvus, Tribelles, Teensie Cages, and secrets.",
+                                            "Affiche un contour lumineux autour des Matuvus, Tribelles, cages et secrets manquants.",
+                                            "Muestra contornos brillantes en Matuvus, Tribelles, jaulas y secretos pendientes.",
+                                            "Evidenzia con contorni luminosi Matuvu, Tribelle, gabbie e segreti mancanti.",
+                                            "Zeigt leuchtende Umrisse um unentdeckte Matuvus, Tribelles, Käfige und Geheimnisse.",
+                                        ),
                                         &mut cheats.secret_finder,
                                     ),
                                 ];
                                 for (idx, (label, note, val)) in rows.into_iter().enumerate() {
                                     let focused = self.using_gamepad && self.pause_cheats_focus == idx;
-                                    if pause_cheat_toggle_row(ui, row_w, label, note, val, focused) {
+                                    if pause_cheat_toggle_row(ui, row_w, label, note, val, focused, lang) {
                                         self.pause_cheats_focus = idx;
                                     }
                                 }
@@ -4855,25 +6567,39 @@ impl LevelView {
                                 let suit_focused = self.using_gamepad && self.pause_cheats_focus == 9;
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Equip Laser-Washing Powder Suit")
-                                            .font(semibold(15.0))
-                                            .color(if suit_focused { p.accent } else { p.ink }),
+                                        egui::RichText::new(t(
+                                            lang,
+                                            "Equip Laser-Washing Powder Suit",
+                                            "Équiper une tenue Lessive Laser",
+                                            "Equipar traje de Detergente Láser",
+                                            "Equipaggia costume Detersivo Laser",
+                                            "Laser-Waschpulver-Anzug ausrüsten",
+                                        ))
+                                        .font(semibold(15.0))
+                                        .color(if suit_focused { p.accent } else { p.ink }),
                                     );
                                     ui.add_space(8.0);
                                     ui.label(
-                                        egui::RichText::new("Instantly equips a suit on Rayman")
-                                            .font(body(12.5))
-                                            .color(p.ink_muted),
+                                        egui::RichText::new(t(
+                                            lang,
+                                            "Instantly equips a suit on Rayman",
+                                            "Équipe instantanément une tenue sur Rayman",
+                                            "Equipa al instante un traje en Rayman",
+                                            "Equipaggia subito un costume su Rayman",
+                                            "Rüstet sofort einen Anzug bei Rayman aus",
+                                        ))
+                                        .font(body(12.5))
+                                        .color(p.ink_muted),
                                     );
                                 });
                                 ui.add_space(6.0);
                                 let suits: [(&str, Option<u8>); 6] = [
-                                    ("Heavy Metal", Some(4)),
-                                    ("Throttle", Some(1)),
-                                    ("LockJaw", Some(2)),
-                                    ("Shock Rocket", Some(3)),
-                                    ("Vortex", Some(0)),
-                                    ("Clear", None),
+                                    (t(lang, "Heavy Metal", "Poing de Fer", "Puño Hierro", "Pugno Ferro", "Eisenfaust"), Some(4)),
+                                    (t(lang, "Throttle", "Hélice", "Helicóptero", "Elicottero", "Helikopter"), Some(1)),
+                                    (t(lang, "LockJaw", "Grappin", "Garra", "Chela", "Klammerfaust"), Some(2)),
+                                    (t(lang, "Shock Rocket", "Roquette", "Cohete", "Razzo", "Schockrakete"), Some(3)),
+                                    (t(lang, "Vortex", "Tourbillon", "Torbellino", "Vortice", "Wirbelwind"), Some(0)),
+                                    (t(lang, "Clear", "Retirer", "Quitar", "Rimuovi", "Entfernen"), None),
                                 ];
                                 ui.horizontal_wrapped(|ui| {
                                     for (s_label, s_kind) in suits {
@@ -4902,21 +6628,72 @@ impl LevelView {
                                 ui.add_space(12.0);
                                 ui.separator();
                                 ui.add_space(10.0);
-                                ui.label(egui::RichText::new("Instant Actions").font(semibold(15.0)).color(p.ink));
+                                ui.label(
+                                    egui::RichText::new(t(
+                                        lang,
+                                        "Instant Actions",
+                                        "Actions instantanées",
+                                        "Acciones instantáneas",
+                                        "Azioni istantanee",
+                                        "Sofortaktionen",
+                                    ))
+                                    .font(semibold(15.0))
+                                    .color(p.ink),
+                                );
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let actions: [(usize, String, bool); 3] = [
-                                        (10, "Full & Max Health".to_owned(), false),
+                                        (
+                                            10,
+                                            t(
+                                                lang,
+                                                "Full & Max Health",
+                                                "Santé pleine et max",
+                                                "Salud completa y máx.",
+                                                "Salute piena e max",
+                                                "Volle & max. Gesundheit",
+                                            )
+                                            .to_owned(),
+                                            false,
+                                        ),
                                         (
                                             11,
                                             if grimace_unlocked {
-                                                "Grimace Unlocked".to_owned()
+                                                t(
+                                                    lang,
+                                                    "Grimace Unlocked",
+                                                    "Grimace débloquée",
+                                                    "Mueca desbloqueada",
+                                                    "Smorfia sbloccata",
+                                                    "Grimasse freigeschaltet",
+                                                )
+                                                .to_owned()
                                             } else {
-                                                "Unlock Grimace".to_owned()
+                                                t(
+                                                    lang,
+                                                    "Unlock Grimace",
+                                                    "Débloquer Grimace",
+                                                    "Desbloquear Mueca",
+                                                    "Sblocca Smorfia",
+                                                    "Grimasse freischalten",
+                                                )
+                                                .to_owned()
                                             },
                                             grimace_unlocked,
                                         ),
-                                        (12, "+10,000 Score".to_owned(), false),
+                                        (
+                                            12,
+                                            t(
+                                                lang,
+                                                "+10,000 Score",
+                                                "+10 000 Score",
+                                                "+10 000 Puntos",
+                                                "+10.000 Punti",
+                                                "+10.000 Punkte",
+                                            )
+                                            .to_owned(),
+                                            false,
+                                        ),
                                     ];
                                     for (idx, lbl, done) in actions {
                                         let focused = self.using_gamepad && self.pause_cheats_focus == idx;
@@ -4967,15 +6744,27 @@ impl LevelView {
                     world.equip_suit(suit_choice);
                 }
             }
-            let msg = match suit_choice {
-                Some(4) => "Equipped Heavy Metal Fist!",
-                Some(1) => "Equipped Throttle Copter!",
-                Some(2) => "Equipped LockJaw!",
-                Some(3) => "Equipped Shock Rocket!",
-                Some(0) => "Equipped Vortex!",
-                _ => "Cleared active suit.",
+            let msg = if suit_choice.is_some() {
+                let sname = i18n::suit_name(cpa_suit_to_i18n_code(suit_choice), lang);
+                match lang {
+                    Language::English => format!("Equipped {sname}!"),
+                    Language::French => format!("{sname} équipé !"),
+                    Language::Spanish => format!("¡{sname} equipado!"),
+                    Language::Italian => format!("{sname} equipaggiato!"),
+                    Language::German => format!("{sname} ausgerüstet!"),
+                }
+            } else {
+                t(
+                    lang,
+                    "Cleared active suit.",
+                    "Tenue active retirée.",
+                    "Traje activo retirado.",
+                    "Costume attivo rimosso.",
+                    "Aktiven Anzug entfernt.",
+                )
+                .to_owned()
             };
-            self.cheat_note = Some((msg.to_owned(), Instant::now()));
+            self.cheat_note = Some((msg, Instant::now()));
         }
         if do_max_hp {
             self.ach_events.cheats_used = true;
@@ -4984,7 +6773,18 @@ impl LevelView {
                     world.refill_and_max_health();
                 }
             }
-            self.cheat_note = Some(("Health restored and maximized!".to_owned(), Instant::now()));
+            self.cheat_note = Some((
+                t(
+                    lang,
+                    "Health restored and maximized!",
+                    "Santé restaurée et maximisée !",
+                    "¡Salud restaurada y maximizada!",
+                    "Salute ripristinata e massimizzata!",
+                    "Gesundheit wiederhergestellt & maximiert!",
+                )
+                .to_owned(),
+                Instant::now(),
+            ));
         }
         if do_grimace {
             self.ach_events.cheats_used = true;
@@ -4993,7 +6793,18 @@ impl LevelView {
                     world.unlock_grimace();
                 }
             }
-            self.cheat_note = Some(("Grimace unlocked!".to_owned(), Instant::now()));
+            self.cheat_note = Some((
+                t(
+                    lang,
+                    "Grimace unlocked!",
+                    "Grimace débloquée !",
+                    "¡Mueca desbloqueada!",
+                    "Smorfia sbloccata!",
+                    "Grimasse freigeschaltet!",
+                )
+                .to_owned(),
+                Instant::now(),
+            ));
         }
         if do_score {
             self.ach_events.cheats_used = true;
@@ -5002,14 +6813,25 @@ impl LevelView {
                     world.add_cheat_score(10_000);
                 }
             }
-            self.cheat_note = Some(("Added +10,000 bonus score!".to_owned(), Instant::now()));
+            self.cheat_note = Some((
+                t(
+                    lang,
+                    "Added +10,000 bonus score!",
+                    "+10 000 points bonus ajoutés !",
+                    "¡+10 000 puntos extra añadidos!",
+                    "+10.000 punti bonus aggiunti!",
+                    "+10.000 Bonuspunkte hinzugefügt!",
+                )
+                .to_owned(),
+                Instant::now(),
+            ));
         }
         if go_back {
             self.pause_cheats_open = false;
         }
     }
 
-    /// A frame of interactive Photo Mode (`F2` / `Select`): free-fly camera, frozen sim,
+    /// A frame of interactive Photo Mode (`F6` / `Select`): free-fly camera, frozen sim,
     /// live FOV / Bokeh DoF / Sun Angle / Classic graphics controls, `H` hide HUD, `F12` save PNG.
     fn photo_frame(
         &mut self,
@@ -5019,6 +6841,7 @@ impl LevelView {
         display: &mut Display,
         pad: GamepadFrame,
         cam_sens: f32,
+        lang: Language,
     ) -> (Option<ViewAction>, bool) {
         let mut display_changed = false;
         let egui_wants_kb = ui.ctx().egui_wants_keyboard_input();
@@ -5107,15 +6930,39 @@ impl LevelView {
             .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(10.0)
             .inner_margin(12.0);
-        egui::Window::new("Photo Mode")
+        egui::Window::new(t(lang, "Photo Mode", "Mode Photo", "Modo Foto", "Modalità Foto", "Fotomodus"))
+            .id(egui::Id::unique("photo_mode_window"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-pad_px, pad_px))
             .resizable(false)
             .collapsible(false)
-            .default_width(275.0)
+            .default_width(305.0)
             .frame(frame)
             .show(&ctx, |ui| {
-                ui.checkbox(&mut self.photo.frozen, "Freeze simulation (Space)");
-                if ui.checkbox(&mut display.classic_graphics, "Classic 2003 graphics (F1)").changed() {
+                ui.checkbox(
+                    &mut self.photo.frozen,
+                    t(
+                        lang,
+                        "Freeze simulation (Space)",
+                        "Figer la simulation (Espace)",
+                        "Pausar simulación (Espacio)",
+                        "Blocca simulazione (Spazio)",
+                        "Simulation einfrieren (Leertaste)",
+                    ),
+                );
+                if ui
+                    .checkbox(
+                        &mut display.classic_graphics,
+                        t(
+                            lang,
+                            "Classic 2003 graphics (F1)",
+                            "Graphismes Classiques 2003 (F1)",
+                            "Gráficos Clásicos 2003 (F1)",
+                            "Grafica Classica 2003 (F1)",
+                            "Klassische 2003-Grafik (F1)",
+                        ),
+                    )
+                    .changed()
+                {
                     self.graphics_toast = Some((display.classic_graphics, Instant::now()));
                     display_changed = true;
                     log::info!(
@@ -5124,31 +6971,78 @@ impl LevelView {
                         if display.classic_graphics { "Classic (2003)" } else { "Remastered" }
                     );
                 }
-                ui.add(egui::Slider::new(&mut self.photo.fov_deg, 25.0..=100.0).text("FOV (°)"));
+                ui.add(
+                    egui::Slider::new(&mut self.photo.fov_deg, 25.0..=100.0)
+                        .text(t(lang, "FOV (°)", "Champ (°)", "FOV (°)", "FOV (°)", "FOV (°)")),
+                );
                 ui.separator();
-                ui.checkbox(&mut self.photo.dof_enabled, "Bokeh Depth of Field");
+                ui.checkbox(
+                    &mut self.photo.dof_enabled,
+                    t(
+                        lang,
+                        "Bokeh Depth of Field",
+                        "Profondeur de champ (Bokeh)",
+                        "Profundidad de campo (Bokeh)",
+                        "Profondità di campo (Bokeh)",
+                        "Bokeh-Tiefenschärfe",
+                    ),
+                );
                 if self.photo.dof_enabled {
                     ui.add(
-                        egui::Slider::new(&mut self.photo.dof_focus, 0.0..=55.0)
-                            .text("Focus (0=Auto)"),
+                        egui::Slider::new(&mut self.photo.dof_focus, 0.0..=55.0).text(t(
+                            lang,
+                            "Focus (0=Auto)",
+                            "Mise au point (0=Auto)",
+                            "Enfoque (0=Auto)",
+                            "Fuoco (0=Auto)",
+                            "Fokus (0=Auto)",
+                        )),
                     );
-                    ui.add(egui::Slider::new(&mut self.photo.dof_aperture, 0.0..=1.6).text("Aperture"));
+                    ui.add(
+                        egui::Slider::new(&mut self.photo.dof_aperture, 0.0..=1.6)
+                            .text(t(lang, "Aperture", "Ouverture", "Apertura", "Apertura", "Blende")),
+                    );
                 }
                 ui.separator();
-                ui.checkbox(&mut self.photo.sun_override, "Custom Sun Angle");
+                ui.checkbox(
+                    &mut self.photo.sun_override,
+                    t(
+                        lang,
+                        "Custom Sun Angle",
+                        "Angle du soleil personnalisé",
+                        "Ángulo solar personalizado",
+                        "Angolo solare personalizzato",
+                        "Eigener Sonnenwinkel",
+                    ),
+                );
                 if self.photo.sun_override {
-                    ui.add(egui::Slider::new(&mut self.photo.sun_azimuth_deg, 0.0..=360.0).text("Azimuth °"));
-                    ui.add(egui::Slider::new(&mut self.photo.sun_elevation_deg, 10.0..=85.0).text("Elevation °"));
+                    ui.add(
+                        egui::Slider::new(&mut self.photo.sun_azimuth_deg, 0.0..=360.0)
+                            .text(t(lang, "Azimuth °", "Azimut °", "Acimut °", "Azimut °", "Azimut °")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.photo.sun_elevation_deg, 10.0..=85.0)
+                            .text(t(lang, "Elevation °", "Élévation °", "Elevación °", "Elevazione °", "Höhe °")),
+                    );
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Save PNG (F12)").clicked() {
+                    if ui
+                        .button(t(lang, "Save PNG (F12)", "PNG (F12)", "PNG (F12)", "Salva PNG (F12)", "PNG (F12)"))
+                        .clicked()
+                    {
                         capture_now = true;
                     }
-                    if ui.button("Hide UI (H)").clicked() {
+                    if ui
+                        .button(t(lang, "Hide UI (H)", "Masquer (H)", "Ocultar (H)", "Nascondi (H)", "UI aus (H)"))
+                        .clicked()
+                    {
                         self.photo.hide_hud = true;
                     }
-                    if ui.button("Exit (F6)").clicked() {
+                    if ui
+                        .button(t(lang, "Exit (F6)", "Quitter (F6)", "Salir (F6)", "Esci (F6)", "Beenden (F6)"))
+                        .clicked()
+                    {
                         exit_now = true;
                     }
                 });
@@ -5165,16 +7059,37 @@ impl LevelView {
             self.toggle_photo_mode();
         }
 
-        self.draw_graphics_toast(&painter, screen);
+        self.draw_graphics_toast(&painter, screen, lang);
         self.draw_quicksave_toast(&painter, screen);
         let hint_text = if self.using_gamepad {
             if pad.kind == ControllerKind::PlayStation {
-                "Photo Mode · L-Stick move · R-Stick look · Cross freeze · Square hide UI · Triangle save PNG · Circle exit"
+                t(
+                    lang,
+                    "Photo Mode · L-Stick move · R-Stick look · Cross freeze · Square hide UI · Triangle save PNG · Circle exit",
+                    "Mode Photo · Stick G bouger · Stick D vue · Croix figer · Carré masquer · Triangle PNG · Rond quitter",
+                    "Modo Foto · Stick I mover · Stick D vista · Cruz pausar · Cuadrado ocultar · Triángulo PNG · Círculo salir",
+                    "Modalità Foto · Stick S muovi · Stick D visuale · Croce blocca · Quadrato nascondi · Triangolo PNG · Cerchio esci",
+                    "Fotomodus · L-Stick bewegen · R-Stick umsehen · Kreuz einfrieren · Quadrat UI aus · Dreieck PNG · Kreis beenden",
+                )
             } else {
-                "Photo Mode · L-Stick move · R-Stick look · A freeze · X hide UI · Y save PNG · B exit"
+                t(
+                    lang,
+                    "Photo Mode · L-Stick move · R-Stick look · A freeze · X hide UI · Y save PNG · B exit",
+                    "Mode Photo · Stick G bouger · Stick D vue · A figer · X masquer · Y PNG · B quitter",
+                    "Modo Foto · Stick I mover · Stick D vista · A pausar · X ocultar · Y PNG · B salir",
+                    "Modalità Foto · Stick S muovi · Stick D visuale · A blocca · X nascondi · Y PNG · B esci",
+                    "Fotomodus · L-Stick bewegen · R-Stick umsehen · A einfrieren · X UI aus · Y PNG · B beenden",
+                )
             }
         } else {
-            "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12/Enter save PNG · F6/Esc exit"
+            t(
+                lang,
+                "Photo Mode · Drag look · WASD/E/Q move · Space freeze · F1 graphics · H hide UI · F12/Enter save PNG · F6/Esc exit",
+                "Mode Photo · Glisser vue · ZQSD/E/Q bouger · Espace figer · F1 graphismes · H masquer · F12/Entrée PNG · F6/Échap quitter",
+                "Modo Foto · Arrastrar vista · WASD/E/Q mover · Espacio pausar · F1 gráficos · H ocultar · F12/Intro PNG · F6/Esc salir",
+                "Modalità Foto · Trascina visuale · WASD/E/Q muovi · Spazio blocca · F1 grafica · H nascondi · F12/Invio PNG · F6/Esc esci",
+                "Fotomodus · Ziehen umsehen · WASD/E/Q bewegen · Leertaste einfrieren · F1 Grafik · H UI aus · F12/Enter PNG · F6/Esc beenden",
+            )
         };
         let hint = painter.layout_no_wrap(
             hint_text.to_owned(),
@@ -5373,6 +7288,7 @@ fn pause_cheat_toggle_row(
     note: &str,
     value: &mut bool,
     focused: bool,
+    lang: Language,
 ) -> bool {
     let p = current();
     let row_h = 43.0;
@@ -5384,7 +7300,7 @@ fn pause_cheat_toggle_row(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
         egui::Stroke::new(1.0, p.divider),
     );
-    let split = row.max.x - 110.0;
+    let split = row.max.x - 124.0;
     let text = egui::Rect::from_min_max(row.min + egui::vec2(6.0, 0.0), egui::pos2(split - 10.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         ui.add_space(3.0);
@@ -5399,14 +7315,14 @@ fn pause_cheat_toggle_row(
     let mut hovered = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         let on_btn = egui::Button::new(
-            egui::RichText::new(if *value { "ON" } else { "OFF" })
+            egui::RichText::new(i18n::on_off(*value, lang))
                 .font(semibold(13.0))
                 .color(if *value { p.on_accent } else { p.ink_muted }),
         )
         .fill(if *value { p.accent } else { p.recessed })
         .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { p.ink } else { p.border }))
         .corner_radius(7.0)
-        .min_size(egui::vec2(74.0, 28.0));
+        .min_size(egui::vec2(86.0, 28.0));
         let resp = ui.add(on_btn);
         hovered = resp.hovered();
         if resp.clicked() {
@@ -5515,4 +7431,158 @@ fn pause_control_row(ui: &mut egui::Ui, row_w: f32, label: &str, pad_binding: &s
     });
     ui.advance_cursor_after_rect(row);
     ui.add_space(2.0);
+}
+
+fn localize_stage_label(name: &str, lang: Language) -> String {
+    if let Some((_, world, stage)) = r3_sim::campaign::find_stage(name) {
+        format!(
+            "{} · {}",
+            i18n::world_name(world.env, lang),
+            i18n::stage_title(stage.id, stage.title, lang)
+        )
+    } else {
+        name.to_owned()
+    }
+}
+
+fn localize_stage_title(name: &str, lang: Language) -> String {
+    if let Some((_, _, stage)) = r3_sim::campaign::find_stage(name) {
+        i18n::stage_title(stage.id, stage.title, lang).to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Maps CPA `global.Int_0` suit kind (`0=Vortex, 1=Throttle, 2=LockJaw, 3=Shock Rocket, 4=Heavy Metal`)
+/// to `crate::i18n::suit_name` code (`0=None, 1=Vortex, 2=Heavy Metal, 3=LockJaw, 4=Shock Rocket, 5=Throttle`).
+fn cpa_suit_to_i18n_code(suit_choice: Option<u8>) -> u8 {
+    match suit_choice {
+        Some(0) => 1,
+        Some(4) => 2,
+        Some(2) => 3,
+        Some(3) => 4,
+        Some(1) => 5,
+        _ => 0,
+    }
+}
+
+fn localize_quicksave_block_reason(reason: &'static str, lang: Language) -> &'static str {
+    if lang == Language::English {
+        return reason;
+    }
+    match reason {
+        "Quicksave is not available here" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible ici",
+            "Guardado rápido no disponible aquí",
+            "Salvataggio rapido non disponibile qui",
+            "Schnellspeichern ist hier nicht verfügbar",
+        ),
+        "Quicksave is not available right now" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible pour le moment",
+            "Guardado rápido no disponible ahora mismo",
+            "Salvataggio rapido non disponibile al momento",
+            "Schnellspeichern ist momentan nicht verfügbar",
+        ),
+        "Quicksave is not available during cutscenes" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible pendant les cinématiques",
+            "Guardado rápido no disponible durante cinemáticas",
+            "Salvataggio rapido non disponibile durante i filmati",
+            "Schnellspeichern in Zwischensequenzen nicht verfügbar",
+        ),
+        "Quicksave is not available during vehicle sections" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible en véhicule",
+            "Guardado rápido no disponible en vehículos",
+            "Salvataggio rapido non disponibile sui veicoli",
+            "Schnellspeichern in Fahrzeugabschnitten nicht verfügbar",
+        ),
+        "Quicksave is not available while guiding a Shock Rocket" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible en guidant une Roquette",
+            "Guardado rápido no disponible guiando un Cohete",
+            "Salvataggio rapido non disponibile guidando un Razzo",
+            "Schnellspeichern beim Steuern einer Schockrakete nicht verfügbar",
+        ),
+        "Quicksave is not available while grappling" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible pendant le grappin",
+            "Guardado rápido no disponible usando la Garra",
+            "Salvataggio rapido non disponibile con la Chela",
+            "Schnellspeichern beim Greifen nicht verfügbar",
+        ),
+        "Quicksave is not available while swimming up the waterfall" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible dans la cascade",
+            "Guardado rápido no disponible en la cascada",
+            "Salvataggio rapido non disponibile nella cascata",
+            "Schnellspeichern im Wasserfall nicht verfügbar",
+        ),
+        "Quicksave is not available during special gameplay" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible dans cette séquence",
+            "Guardado rápido no disponible en esta secuencia",
+            "Salvataggio rapido non disponibile in questa sequenza",
+            "Schnellspeichern in diesem Spezialabschnitt nicht verfügbar",
+        ),
+        "Cannot quicksave in mid-air" => t(
+            lang,
+            reason,
+            "Impossible de sauvegarder en plein air",
+            "No se puede guardar en el aire",
+            "Impossibile salvare a mezz'aria",
+            "Schnellspeichern in der Luft nicht möglich",
+        ),
+        "Quicksave is not available while taking damage" => t(
+            lang,
+            reason,
+            "Sauvegarde rapide indisponible en subissant des dégâts",
+            "Guardado rápido no disponible al recibir daño",
+            "Salvataggio rapido non disponibile mentre subisci danni",
+            "Schnellspeichern bei Schaden nicht verfügbar",
+        ),
+        "Cannot quicksave while climbing or hanging" => t(
+            lang,
+            reason,
+            "Impossible de sauvegarder en grimpant ou suspendu",
+            "No se puede guardar trepando o colgado",
+            "Impossibile salvare arrampicandosi o appesi",
+            "Schnellspeichern beim Klettern oder Hängen nicht möglich",
+        ),
+        "Cannot quicksave while sliding" => t(
+            lang,
+            reason,
+            "Impossible de sauvegarder en glissant",
+            "No se puede guardar deslizando",
+            "Impossibile salvare scivolando",
+            "Schnellspeichern beim Rutschen nicht möglich",
+        ),
+        "Cannot quicksave while swimming" => t(
+            lang,
+            reason,
+            "Impossible de sauvegarder en nageant",
+            "No se puede guardar nadando",
+            "Impossibile salvare nuotando",
+            "Schnellspeichern beim Schwimmen nicht möglich",
+        ),
+        "Cannot quicksave on hazardous ground" => t(
+            lang,
+            reason,
+            "Impossible de sauvegarder sur un sol dangereux",
+            "No se puede guardar en suelo peligroso",
+            "Impossibile salvare su terreno pericoloso",
+            "Schnellspeichern auf gefährlichem Untergrund nicht möglich",
+        ),
+        _ => reason,
+    }
 }

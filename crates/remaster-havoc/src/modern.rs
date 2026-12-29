@@ -173,6 +173,21 @@ pub struct HeatHazeLook {
     pub warmth: f32,
 }
 
+/// Volumetric 3D raymarched emerald cyclone, cyclonic optical refraction, and
+/// helical slipstream wind ribbons (`crystal.wgsl` mode 9, `water2.x == 9.0`)
+/// for Rayman's green Vortex powerup attack (`LaunchAGO(10022)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VortexTornadoLook {
+    /// Cyclonic tangential screen-space UV refraction amplitude (typical `0.016..0.026`).
+    pub refract_strength: f32,
+    /// Volumetric emerald cloud optical density multiplier (typical `1.0..1.8`).
+    pub density: f32,
+    /// Helical vortex rotation & upward flow speed multiplier (typical `1.0`).
+    pub spin_speed: f32,
+    /// HDR inner-eye filament & backlit turquoise rim glow multiplier (typical `1.0..1.6`).
+    pub glow: f32,
+}
+
 /// Gleaming reflective metallic 24k gold (e.g. Teensie Highway / Fairy Council crowns).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GoldLook {
@@ -324,6 +339,7 @@ pub enum ModernLook {
     Shockwave(ShockwaveLook),
     RuneShield(RuneShieldLook),
     HeatHaze(HeatHazeLook),
+    VortexTornado(VortexTornadoLook),
     Gold(GoldLook),
     Metal(MetalLook),
     Cobweb(CobwebLook),

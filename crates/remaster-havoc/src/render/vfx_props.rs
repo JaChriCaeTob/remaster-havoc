@@ -25,8 +25,10 @@
 //!    RGB dispersion/refraction shader (`crystal.wgsl::shade_ghost_spirit`) + 3 softly waving
 //!    short trailing spectral streak ribbons skinned to spine/robe bones (`bone[0]/bone[4]/bone[5]`).
 //! 7. **Bay #108 — Giant Rolling Snowball (`SET_mGenSnowBall`, `mountain/snowball.gf`):**
-//!    1,280-tri pole-free organic lumpy snow-clump icosphere (`assets/snowball_seamless.obj`)
-//!    paired with our 360° Triplanar Sparkly Fluffy SSS Snow Shader in `level.wgsl` (`sss = -2.0`).
+//!    1,568-tri pole-free organic lumpy octahedral snow-clump sphere with exact per-octant
+//!    octahedral `uv0` encoding paired with our 360° Object-Space Triplanar Sparkly Fluffy
+//!    SSS Snow Shader in `level.wgsl` (`sss = -2.0`) so snow clumps, bumpy normal relief,
+//!    and micro-crystalline glitter roll 100% rigidly with the snowball!
 //!
 //! **100% Optional & Toggleable:** toggles cleanly back to Ubisoft's original 2003 meshes
 //! whenever **Updated Models (`M`)** or **Classic 2003 (`F1`)** is disabled.
@@ -54,7 +56,6 @@ const ICE_BLOCK_OBJ: &str = include_str!("../../assets/ice_block_globox.obj");
 const SHIP_FLAG_OBJ: &str = include_str!("../../assets/ship_flag.obj");
 const SHIP_FLAG_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/ship_flag_albedo.png");
 const SHIP_FLAG_PBR_PNG: &[u8] = include_bytes!("../../assets/ship_flag_pbr.png");
-const SNOWBALL_OBJ: &str = include_str!("../../assets/snowball_seamless.obj");
 const CAG_PROJECTILE_OBJ: &str = include_str!("../../assets/cag_projectile_vfx.obj");
 
 const FLAG_ATLAS_SIZE: u32 = 1024;
@@ -157,11 +158,6 @@ fn parsed_ship_flag() -> &'static ParsedObj {
     CACHE.get_or_init(|| parse_obj(SHIP_FLAG_OBJ))
 }
 
-fn parsed_snowball() -> &'static ParsedObj {
-    static CACHE: OnceLock<ParsedObj> = OnceLock::new();
-    CACHE.get_or_init(|| parse_obj(SNOWBALL_OBJ))
-}
-
 fn parsed_cag_projectile() -> &'static ParsedObj {
     static CACHE: OnceLock<ParsedObj> = OnceLock::new();
     CACHE.get_or_init(|| parse_obj(CAG_PROJECTILE_OBJ))
@@ -205,7 +201,6 @@ fn baked_ship_flag_textures() -> &'static BakedFlagTextures {
 pub(crate) fn prewarm() {
     let _ = parsed_ice_block();
     let _ = parsed_ship_flag();
-    let _ = parsed_snowball();
     let _ = parsed_cag_projectile();
     let _ = baked_ship_flag_textures();
 }
@@ -1335,9 +1330,148 @@ pub(super) fn try_build_evil_shadow_rework(
 // 7. Bay #108 — Giant Rolling Snowball (`SET_mGenSnowBall`, `mountain/snowball.gf`)
 // =============================================================================
 
+/// Subdivisions per octahedron face edge (`8 * N^2 = 1,568` triangles, `4 * N^2 + 2 = 786` shared vertices).
+/// Every triangle lies strictly inside a single octant, so GPU linear interpolation of octahedral `uv0`
+/// never crosses an octahedral boundary fold and `snowball_oct_decode(uv0)` in `level.wgsl` reconstructs
+/// the exact continuous 3D object-space unit sphere direction with zero poles and zero seams.
+const SNOWBALL_OCT_SUBDIVS: usize = 14;
+
+/// Smooth C∞ isotropic multi-octave snow-clump radius multiplier (`~0.88..1.12`) on `S^2`,
+/// giving the rolling snowball organic hand-packed snow mounds with zero poles or axis bias.
+fn snowball_lump_radius(d: Vec3) -> f32 {
+    let m1 = (d.x * 2.15 + d.y * 1.45 - d.z * 1.75 + 0.4).sin()
+        * (d.y * 1.85 + d.z * 2.25 + 1.1).cos();
+    let m2 = (d.z * 2.60 - d.x * 1.90 + d.y * 1.35 + 2.3).sin()
+        * (d.x * 2.10 + d.z * 1.55 - 0.8).cos();
+    let c1 = (d.x * 4.35 - d.y * 3.80 + d.z * 2.95 + 0.7).sin()
+        * (d.y * 4.10 + d.z * 3.60 - d.x * 2.40 + 1.9).cos();
+    let c2 = (d.z * 4.90 + d.x * 3.45 + d.y * 3.15 - 1.4).sin()
+        * (d.x * 3.70 - d.z * 4.25 + d.y * 2.85 + 0.3).cos();
+    let f1 = (d.x * 7.60 + d.y * 6.40 - d.z * 5.80 + 2.7).sin()
+        * (d.y * 6.90 - d.z * 7.20 + d.x * 5.10 - 0.9).cos();
+    1.0 + 0.052 * m1 + 0.040 * m2 + 0.028 * c1 + 0.022 * c2 + 0.012 * f1
+}
+
+/// Maps barycentric integer coordinates `(i, j)` (`i + j <= n`) inside octant `(sx, sy, sz)`
+/// (`sx, sy, sz ∈ {-1, +1}`) to octahedral UV in `[0, 1]^2`.
+///
+/// Within each octant, `(ou, ov)` is affine in `(i, j)`, so GPU linear interpolation of `uv0`
+/// across any sub-triangle decodes via `snowball_oct_decode` to exact continuous L1-projected
+/// unit sphere directions with zero cut crossings anywhere on `S^2`.
+fn snowball_octant_uv(sx: i32, sy: i32, sz: i32, i: usize, j: usize, n: usize) -> [f32; 2] {
+    let fi = i as f32 / n as f32;
+    let fj = j as f32 / n as f32;
+    let (ou, ov) = if sz > 0 {
+        (sx as f32 * fi, sy as f32 * fj)
+    } else {
+        (sx as f32 * (1.0 - fj), sy as f32 * (1.0 - fi))
+    };
+    [ou * 0.5 + 0.5, ov * 0.5 + 0.5]
+}
+
+/// Builds the 1,568-tri octahedral lumpy snowball mesh with shared manifold vertices across
+/// octant edges (guaranteeing 100% seamless smooth area-weighted normals) and per-corner
+/// octant-local octahedral `uv0` coordinates.
+fn build_octahedral_snowball_mesh(
+    orig_ctr: Vec3,
+    orig_sz: Vec3,
+) -> (Vec<Vec3>, Vec<Vec3>, Vec<(u32, [f32; 2])>) {
+    let n = SNOWBALL_OCT_SUBDIVS;
+    let mut vert_map: std::collections::HashMap<(i32, i32, i32), u32> =
+        std::collections::HashMap::with_capacity(4 * n * n + 2);
+    let mut raw_pos: Vec<Vec3> = Vec::with_capacity(4 * n * n + 2);
+    let mut tri_indices: Vec<[u32; 3]> = Vec::with_capacity(8 * n * n);
+    let mut corners: Vec<(u32, [f32; 2])> = Vec::with_capacity(8 * n * n * 3);
+
+    let mut get_or_insert = |key: (i32, i32, i32)| -> u32 {
+        *vert_map.entry(key).or_insert_with(|| {
+            let idx = raw_pos.len() as u32;
+            let d = Vec3::new(key.0 as f32, key.1 as f32, key.2 as f32).normalize();
+            raw_pos.push(d * snowball_lump_radius(d));
+            idx
+        })
+    };
+
+    for sx in [-1i32, 1i32] {
+        for sy in [-1i32, 1i32] {
+            for sz in [-1i32, 1i32] {
+                let outward = sx * sy * sz > 0;
+                let mut emit_tri = |a: (usize, usize), b: (usize, usize), c: (usize, usize)| {
+                    let key_of = |(i, j): (usize, usize)| -> (i32, i32, i32) {
+                        let k = n - i - j;
+                        (sx * i as i32, sy * j as i32, sz * k as i32)
+                    };
+                    let va = get_or_insert(key_of(a));
+                    let vb = get_or_insert(key_of(b));
+                    let vc = get_or_insert(key_of(c));
+                    let uva = snowball_octant_uv(sx, sy, sz, a.0, a.1, n);
+                    let uvb = snowball_octant_uv(sx, sy, sz, b.0, b.1, n);
+                    let uvc = snowball_octant_uv(sx, sy, sz, c.0, c.1, n);
+                    if outward {
+                        tri_indices.push([va, vb, vc]);
+                        corners.push((va, uva));
+                        corners.push((vb, uvb));
+                        corners.push((vc, uvc));
+                    } else {
+                        tri_indices.push([va, vc, vb]);
+                        corners.push((va, uva));
+                        corners.push((vc, uvc));
+                        corners.push((vb, uvb));
+                    }
+                };
+
+                for i in 0..n {
+                    for j in 0..(n - i) {
+                        emit_tri((i, j), (i + 1, j), (i, j + 1));
+                        if i + j + 1 < n {
+                            emit_tri((i + 1, j), (i + 1, j + 1), (i, j + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fit displaced snowball span cleanly to the original mesh dimensions while keeping
+    // the rotation pivot centered at `orig_ctr` so the rolling ball never wobbles off-axis.
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for &p in &raw_pos {
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    let raw_span = (hi - lo).max(Vec3::splat(0.5));
+    let scale = orig_sz / raw_span;
+    let vertices: Vec<Vec3> = raw_pos.iter().map(|&p| orig_ctr + p * scale).collect();
+
+    // Smooth area-weighted vertex normals across the closed shared-vertex manifold so
+    // lighting is 100% seamless across every octant boundary and both poles.
+    let mut norm_acc = vec![Vec3::ZERO; vertices.len()];
+    for &[a, b, c] in &tri_indices {
+        let pa = vertices[a as usize];
+        let pb = vertices[b as usize];
+        let pc = vertices[c as usize];
+        let fn_area = (pb - pa).cross(pc - pa);
+        norm_acc[a as usize] += fn_area;
+        norm_acc[b as usize] += fn_area;
+        norm_acc[c as usize] += fn_area;
+    }
+    let normals: Vec<Vec3> = norm_acc
+        .into_iter()
+        .enumerate()
+        .map(|(i, acc)| {
+            let fallback = (vertices[i] - orig_ctr).normalize_or(Vec3::Z);
+            acc.normalize_or(fallback)
+        })
+        .collect();
+
+    (vertices, normals, corners)
+}
+
 /// Replaces the pole-stretched low-poly 2003 UV-sphere (`mountain/snowball.gf`, 160 tris)
-/// with a 1,280-tri pole-free organic lumpy snow-clump icosphere (`assets/snowball_seamless.obj`)
-/// shaded by our 360° Triplanar Sparkly Fluffy SSS Snow Shader in `level.wgsl` (`sss = -2.0`).
+/// with a 1,568-tri pole-free organic lumpy octahedral snow-clump sphere carrying exact
+/// per-octant octahedral `uv0` object-space coordinates for our rolling 360° Object-Space
+/// Triplanar Sparkly Fluffy SSS Snow Shader in `level.wgsl` (`sss = -2.0`).
 pub(super) fn try_build_snowball_rework(
     mesh: &Mesh,
     parts: &[MeshPart],
@@ -1353,27 +1487,14 @@ pub(super) fn try_build_snowball_rework(
 
     let spec = char_pbr_spec_for_texture("mountain/snowball.gf")?;
     let snow_mat = register_char_pbr_material(parts[0].material, &spec, scene)?;
-
-    let obj = parsed_snowball();
-    let op = obj.parts.first()?;
-    let obj_ctr = (obj.lo + obj.hi) * 0.5;
-    let obj_sz = (obj.hi - obj.lo).max(Vec3::splat(0.5));
-    let scale = orig_sz / obj_sz;
-    let inv_scale = Vec3::new(1.0 / scale.x, 1.0 / scale.y, 1.0 / scale.z);
-
-    let mut vertices = Vec::with_capacity(op.tris.len() * 3);
-    let mut normals = Vec::with_capacity(op.tris.len() * 3);
-    let mut corners = Vec::with_capacity(op.tris.len() * 3);
-    for tri in &op.tris {
-        for &(vi, ti, ni) in tri {
-            let idx = vertices.len() as u32;
-            let p = orig_ctr + (obj.positions[vi] - obj_ctr) * scale;
-            let n = (obj.normals[ni] * inv_scale).normalize_or(obj.normals[ni]);
-            vertices.push(p);
-            normals.push(n);
-            corners.push((idx, obj.uvs[ti]));
+    // Keep octahedral object-space UVs strictly locked to the mesh (no inherited UV scroll).
+    if let Some(m) = scene.materials.get_mut(snow_mat) {
+        for layer in &mut m.layers {
+            layer.scroll = [0.0; 2];
         }
     }
+
+    let (vertices, normals, corners) = build_octahedral_snowball_mesh(orig_ctr, orig_sz);
     Some(ReworkedCharacterMesh {
         vertices,
         normals,
@@ -1539,6 +1660,129 @@ mod tests {
             let f = b108.focus;
             render("bay108_snowball_closeup", f + (b108.inspect_eye - f) * 0.62, f, 1.5);
             render("bay108_snowball_full", b108.inspect_eye, f, 1.5);
+        }
+    }
+
+    /// Exact CPU mirror of `level.wgsl::snowball_oct_decode` for mesh UV/seam verification.
+    fn oct_decode_cpu(uv: [f32; 2]) -> Vec3 {
+        let fold = |x: f32| -> f32 {
+            let f = (x * 0.5).rem_euclid(1.0) * 2.0 - 1.0;
+            1.0 - f.abs() * 2.0
+        };
+        let e0 = fold(uv[0]);
+        let e1 = fold(uv[1]);
+        let z = 1.0 - e0.abs() - e1.abs();
+        let t = (-z).max(0.0);
+        let x = e0 + if e0 >= 0.0 { -t } else { t };
+        let y = e1 + if e1 >= 0.0 { -t } else { t };
+        Vec3::new(x, y, z).normalize()
+    }
+
+    /// Verifies that the octahedral snowball mesh has:
+    /// 1. Exact closed-manifold vertex & triangle counts (`4*N^2 + 2` verts, `8*N^2` tris),
+    /// 2. Zero triangles crossing an octahedral boundary fold (every corner & interior barycentric
+    ///    sample decodes smoothly to the exact unit sphere direction with `dot > 0.999`),
+    /// 3. Strictly outward-wound triangles and seamless smooth unit normals across all octant edges!
+    #[test]
+    fn octahedral_snowball_mesh_is_seamless_and_cut_free() {
+        let ctr = Vec3::new(1.5, -2.25, 0.75);
+        let sz = Vec3::splat(11.4);
+        let (verts, norms, corners) = super::build_octahedral_snowball_mesh(ctr, sz);
+
+        let n = super::SNOWBALL_OCT_SUBDIVS;
+        assert_eq!(verts.len(), 4 * n * n + 2, "closed octahedral sphere vertex count");
+        assert_eq!(corners.len(), 8 * n * n * 3, "octahedral sphere triangle corner count");
+        assert_eq!(norms.len(), verts.len());
+
+        // Every vertex has a clean outward unit normal (shared seamlessly across octant edges!).
+        for (vi, (&p, &nm)) in verts.iter().zip(norms.iter()).enumerate() {
+            let dir = (p - ctr).normalize();
+            assert!((nm.length() - 1.0).abs() < 1e-5, "vert {vi} normal must be unit length");
+            assert!(nm.dot(dir) > 0.80, "vert {vi} smooth normal must point outward (dot={})", nm.dot(dir));
+        }
+
+        // Check every single triangle: no octahedral boundary crossings, continuous interior UV decode,
+        // outward winding, and consistent decoded directions across coincident octant-edge corners.
+        let mut decoded_by_vert: Vec<Option<Vec3>> = vec![None; verts.len()];
+        for (ti, tri) in corners.chunks_exact(3).enumerate() {
+            let p0 = verts[tri[0].0 as usize] - ctr;
+            let p1 = verts[tri[1].0 as usize] - ctr;
+            let p2 = verts[tri[2].0 as usize] - ctr;
+
+            // Outward winding check
+            let fn_vec = (p1 - p0).cross(p2 - p0);
+            let centroid = p0 + p1 + p2;
+            assert!(fn_vec.dot(centroid) > 0.0, "tri {ti} must be outward wound");
+
+            // All 3 corners must lie within [0, 1]^2 and never cross an octahedral cut!
+            // In octahedral [-1, 1]^2 space, the fold edges are the diamond diagonals |u|+|v|=1
+            // and the axes u=0, v=0. A single octant never spans opposite signs of u or v,
+            // nor mixes northern (|u|+|v| < 1) and southern (|u|+|v| > 1) interiors.
+            let mut min_eu = f32::INFINITY;
+            let mut max_eu = f32::NEG_INFINITY;
+            let mut min_ev = f32::INFINITY;
+            let mut max_ev = f32::NEG_INFINITY;
+            let mut min_l1 = f32::INFINITY;
+            let mut max_l1 = f32::NEG_INFINITY;
+
+            for &(vi, uv) in tri {
+                assert!((0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]), "tri {ti} uv out of [0,1]");
+                let eu = uv[0] * 2.0 - 1.0;
+                let ev = uv[1] * 2.0 - 1.0;
+                min_eu = min_eu.min(eu);
+                max_eu = max_eu.max(eu);
+                min_ev = min_ev.min(ev);
+                max_ev = max_ev.max(ev);
+                let l1 = eu.abs() + ev.abs();
+                min_l1 = min_l1.min(l1);
+                max_l1 = max_l1.max(l1);
+
+                let dec = oct_decode_cpu(uv);
+                let pos_dir = (verts[vi as usize] - ctr).normalize();
+                // Account for tiny per-axis span normalization difference (`< 1%`) on `orig_sz`.
+                assert!(
+                    dec.dot(pos_dir) > 0.999,
+                    "tri {ti} vert {vi}: oct_decode(uv)={dec:?} vs pos_dir={pos_dir:?} (dot={})",
+                    dec.dot(pos_dir)
+                );
+
+                // Every corner sharing an octant-boundary vertex must decode to the EXACT same 3D direction!
+                if let Some(prev) = decoded_by_vert[vi as usize] {
+                    assert!(
+                        prev.dot(dec) > 0.999999,
+                        "vert {vi} octant seam mismatch: prev={prev:?} vs dec={dec:?}"
+                    );
+                } else {
+                    decoded_by_vert[vi as usize] = Some(dec);
+                }
+            }
+
+            assert!(
+                !(min_eu < -1e-5 && max_eu > 1e-5),
+                "tri {ti} crosses octahedral u=0 cut: eu in [{min_eu}, {max_eu}]"
+            );
+            assert!(
+                !(min_ev < -1e-5 && max_ev > 1e-5),
+                "tri {ti} crosses octahedral v=0 cut: ev in [{min_ev}, {max_ev}]"
+            );
+            assert!(
+                !(min_l1 < 1.0 - 1e-5 && max_l1 > 1.0 + 1e-5),
+                "tri {ti} crosses octahedral equator fold |u|+|v|=1: l1 in [{min_l1}, {max_l1}]"
+            );
+
+            // Interior barycentric interpolation test: hardware linear UV interpolation inside the
+            // triangle must decode continuously right onto the triangle's spherical direction!
+            let uv_mid = [
+                (tri[0].1[0] + tri[1].1[0] + tri[2].1[0]) / 3.0,
+                (tri[0].1[1] + tri[1].1[1] + tri[2].1[1]) / 3.0,
+            ];
+            let dec_mid = oct_decode_cpu(uv_mid);
+            let dir_mid = (p0 + p1 + p2).normalize();
+            assert!(
+                dec_mid.dot(dir_mid) > 0.999,
+                "tri {ti} interior interpolated oct_decode={dec_mid:?} vs dir_mid={dir_mid:?} (dot={})",
+                dec_mid.dot(dir_mid)
+            );
         }
     }
 }

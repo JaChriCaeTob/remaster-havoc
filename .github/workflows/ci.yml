@@ -20,8 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Use macos-14 (highest-capacity Apple Silicon M1 pool, ~2.5x faster than Intel).
-        os: [ubuntu-latest, windows-latest, macos-14]
+        # Use macos-15 (active Apple Silicon pool; macos-14 is retired).
+        os: [ubuntu-latest, windows-latest, macos-15]
 
     steps:
       - uses: actions/checkout@v4

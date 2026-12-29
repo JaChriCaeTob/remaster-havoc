@@ -48,6 +48,7 @@ pub enum SecretFinderKind {
 }
 
 impl SecretFinderKind {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Matuvu => "Matuvu",

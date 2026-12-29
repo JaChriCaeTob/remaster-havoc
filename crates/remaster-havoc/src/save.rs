@@ -525,6 +525,7 @@ pub fn format_play_time(secs: f64) -> String {
 }
 
 /// Formats a Unix epoch timestamp into a concise relative string (`"Just now"`, `"5m ago"`, etc.).
+#[allow(dead_code)]
 pub fn format_saved_age(epoch_secs: u64) -> String {
     if epoch_secs == 0 {
         return String::new();
@@ -688,17 +689,20 @@ pub struct QuicksaveMeta {
 
 impl QuicksaveMeta {
     /// Display-friendly stage label (e.g. `"Clearleaf Forest · The Fairy Glade"` or `"Clearleaf Forest"`).
+    #[allow(dead_code)]
     pub fn stage_title(&self) -> String {
         r3_sim::campaign::find_stage(&self.level)
             .map(|(_, _, st)| st.title.to_owned())
             .unwrap_or_else(|| self.level.clone())
     }
 
+    #[allow(dead_code)]
     pub fn world_and_stage(&self) -> String {
         r3_sim::campaign::display_stage_label(&self.level)
     }
 
     /// Concise timestamp string combining saved clock time and relative age (e.g. `"Dec 22, 16:45 · 3m ago"`).
+    #[allow(dead_code)]
     pub fn time_label(&self) -> String {
         let base = if !self.saved_time_display.is_empty() {
             self.saved_time_display.clone()

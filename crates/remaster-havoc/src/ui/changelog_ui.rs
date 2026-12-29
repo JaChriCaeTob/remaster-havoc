@@ -6,10 +6,20 @@ use std::path::PathBuf;
 use egui::{Align, Color32, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 
 use crate::changelog::{self, ChangeKind, ReleaseNotes, RELEASES};
+use crate::i18n::t;
+use crate::settings::Language;
 use crate::updater::{self, UpdateInfo, UpdateState, Updater};
 
 use super::theme::*;
 use super::{open_external_url, paint_focus_ring, primary_button, status_pill, Action, PageNav, RowNav};
+
+fn change_kind_label(kind: ChangeKind, lang: Language) -> &'static str {
+    match kind {
+        ChangeKind::Added => t(lang, "Added", "Ajouté", "Añadido", "Aggiunto", "Neu"),
+        ChangeKind::Improved => t(lang, "Improved", "Amélioré", "Mejorado", "Migliorato", "Verbessert"),
+        ChangeKind::Fixed => t(lang, "Fixed", "Corrigé", "Corregido", "Corretto", "Behoben"),
+    }
+}
 
 /// Which version entry is currently selected on the Version History screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +76,7 @@ impl ChangelogView {
         ui: &mut egui::Ui,
         updater: &mut Updater,
         page_nav: PageNav,
+        lang: Language,
         actions: &mut Vec<Action>,
     ) -> bool {
         let p = current();
@@ -111,17 +122,40 @@ impl ChangelogView {
             Vec2::new(panel_w, 42.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(RichText::new("Version History").font(display(34.0)).color(p.ink));
+                ui.label(
+                    RichText::new(t(
+                        lang,
+                        "Version History",
+                        "Historique des versions",
+                        "Historial de versiones",
+                        "Cronologia versioni",
+                        "Versionsverlauf",
+                    ))
+                    .font(display(34.0))
+                    .color(p.ink),
+                );
                 ui.add_space(10.0);
-                status_pill(ui, &format!("Installed v{}", updater::CURRENT_VERSION), p.emerald);
+                status_pill(
+                    ui,
+                    &format!(
+                        "{} v{}",
+                        t(lang, "Installed", "Installée", "Instalada", "Installata", "Installiert"),
+                        updater::CURRENT_VERSION
+                    ),
+                    p.emerald,
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Back").font(semibold(13.0)).color(p.ink))
-                                .fill(p.surface)
-                                .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
-                                .corner_radius(7.0)
-                                .min_size(Vec2::new(66.0, 28.0)),
+                            egui::Button::new(
+                                RichText::new(t(lang, "Back", "Retour", "Volver", "Indietro", "Zurück"))
+                                    .font(semibold(13.0))
+                                    .color(p.ink),
+                            )
+                            .fill(p.surface)
+                            .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
+                            .corner_radius(7.0)
+                            .min_size(Vec2::new(66.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -129,11 +163,22 @@ impl ChangelogView {
                     }
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("GitHub Releases").font(semibold(12.5)).color(p.ink_muted))
-                                .fill(p.recessed)
-                                .stroke(Stroke::new(1.0, p.border))
-                                .corner_radius(7.0)
-                                .min_size(Vec2::new(0.0, 28.0)),
+                            egui::Button::new(
+                                RichText::new(t(
+                                    lang,
+                                    "GitHub Releases",
+                                    "Releases GitHub",
+                                    "Versiones GitHub",
+                                    "Release GitHub",
+                                    "GitHub-Releases",
+                                ))
+                                .font(semibold(12.5))
+                                .color(p.ink_muted),
+                            )
+                            .fill(p.recessed)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(7.0)
+                            .min_size(Vec2::new(0.0, 28.0)),
                         )
                         .clicked()
                     {
@@ -142,30 +187,38 @@ impl ChangelogView {
                     if !crate::launcher::is_managed() {
                         match &updater.state {
                             UpdateState::ReadyToRestart { exe_path, version } => {
+                                let label = match lang {
+                                    Language::English => format!("Restart to v{version}"),
+                                    Language::French => format!("Redémarrer (v{version})"),
+                                    Language::Spanish => format!("Reiniciar a v{version}"),
+                                    Language::Italian => format!("Riavvia a v{version}"),
+                                    Language::German => format!("Neustart auf v{version}"),
+                                };
                                 let btn = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(format!("Restart to v{version}")).font(semibold(12.5)).color(p.on_emerald),
-                                    )
-                                    .fill(p.emerald)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(7.0)
-                                    .min_size(Vec2::new(0.0, 28.0)),
+                                    egui::Button::new(RichText::new(label).font(semibold(12.5)).color(p.on_emerald))
+                                        .fill(p.emerald)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(7.0)
+                                        .min_size(Vec2::new(0.0, 28.0)),
                                 );
                                 if btn.clicked() {
                                     trigger_restart = Some(exe_path.clone());
                                 }
                             }
                             UpdateState::Available(info) if info.asset.is_some() => {
+                                let label = match lang {
+                                    Language::English => format!("Update to {}", info.tag_name),
+                                    Language::French => format!("Mettre à jour ({})", info.tag_name),
+                                    Language::Spanish => format!("Actualizar a {}", info.tag_name),
+                                    Language::Italian => format!("Aggiorna a {}", info.tag_name),
+                                    Language::German => format!("Update auf {}", info.tag_name),
+                                };
                                 let btn = ui.add(
-                                    egui::Button::new(
-                                        RichText::new(format!("Update to {}", info.tag_name))
-                                            .font(semibold(12.5))
-                                            .color(p.on_accent),
-                                    )
-                                    .fill(p.accent)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(7.0)
-                                    .min_size(Vec2::new(0.0, 28.0)),
+                                    egui::Button::new(RichText::new(label).font(semibold(12.5)).color(p.on_accent))
+                                        .fill(p.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(7.0)
+                                        .min_size(Vec2::new(0.0, 28.0)),
                                 );
                                 if btn.clicked() {
                                     trigger_install = Some(info.clone());
@@ -174,10 +227,10 @@ impl ChangelogView {
                             _ => {
                                 let busy = updater.is_busy();
                                 let label = match &updater.state {
-                                    UpdateState::Checking { .. } => "Checking…",
-                                    UpdateState::Downloading { .. } => "Downloading…",
-                                    UpdateState::Installing { .. } => "Installing…",
-                                    _ => "Check for Updates",
+                                    UpdateState::Checking { .. } => t(lang, "Checking…", "Vérification…", "Comprobando…", "Verifica…", "Suche…"),
+                                    UpdateState::Downloading { .. } => t(lang, "Downloading…", "Téléchargement…", "Descargando…", "Download…", "Lade herunter…"),
+                                    UpdateState::Installing { .. } => t(lang, "Installing…", "Installation…", "Instalando…", "Installazione…", "Installiere…"),
+                                    _ => t(lang, "Check for Updates", "Vérifier les MAJ", "Buscar act.", "Cerca agg.", "Nach Updates suchen"),
                                 };
                                 let btn = ui.add_enabled(
                                     !busy,
@@ -201,35 +254,102 @@ impl ChangelogView {
         // Live update status subtitle line
         let (status_line, status_col) = if crate::launcher::is_managed() {
             (
-                "RecompLauncher keeps Remaster Havoc up to date.".to_owned(),
+                t(
+                    lang,
+                    "RecompLauncher keeps Remaster Havoc up to date.",
+                    "RecompLauncher maintient Remaster Havoc à jour.",
+                    "RecompLauncher mantiene Remaster Havoc actualizado.",
+                    "RecompLauncher mantiene Remaster Havoc aggiornato.",
+                    "RecompLauncher hält Remaster Havoc aktuell.",
+                )
+                .to_owned(),
                 p.emerald.gamma_multiply(0.92),
             )
         } else {
             match &updater.state {
                 UpdateState::Available(info) => (
-                    format!("Newer release {} is available on GitHub — select it on the left to view notes or install.", info.tag_name),
+                    match lang {
+                        Language::English => format!("Newer release {} is available on GitHub — select it on the left to view notes or install.", info.tag_name),
+                        Language::French => format!("La nouvelle version {} est disponible sur GitHub — sélectionnez-la à gauche pour voir les notes ou l'installer.", info.tag_name),
+                        Language::Spanish => format!("La nueva versión {} está disponible en GitHub — selecciónala a la izquierda para ver las notas o instalarla.", info.tag_name),
+                        Language::Italian => format!("La nuova versione {} è disponibile su GitHub — selezionala a sinistra per le note o l'installazione.", info.tag_name),
+                        Language::German => format!("Neue Version {} auf GitHub verfügbar — links auswählen, um Hinweise zu lesen oder zu installieren.", info.tag_name),
+                    },
                     p.accent,
                 ),
                 UpdateState::Downloading { info, downloaded, total } => {
                     let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
-                    (format!("Downloading Remaster Havoc {}… {pct}%", info.tag_name), p.accent)
+                    let msg = match lang {
+                        Language::English => format!("Downloading Remaster Havoc {}… {pct}%", info.tag_name),
+                        Language::French => format!("Téléchargement de Remaster Havoc {}… {pct} %", info.tag_name),
+                        Language::Spanish => format!("Descargando Remaster Havoc {}… {pct}%", info.tag_name),
+                        Language::Italian => format!("Download di Remaster Havoc {}… {pct}%", info.tag_name),
+                        Language::German => format!("Lade Remaster Havoc {} herunter… {pct} %", info.tag_name),
+                    };
+                    (msg, p.accent)
                 }
-                UpdateState::Installing { info } => (format!("Installing Remaster Havoc {}…", info.tag_name), p.accent),
+                UpdateState::Installing { info } => (
+                    match lang {
+                        Language::English => format!("Installing Remaster Havoc {}…", info.tag_name),
+                        Language::French => format!("Installation de Remaster Havoc {}…", info.tag_name),
+                        Language::Spanish => format!("Instalando Remaster Havoc {}…", info.tag_name),
+                        Language::Italian => format!("Installazione di Remaster Havoc {}…", info.tag_name),
+                        Language::German => format!("Installiere Remaster Havoc {}…", info.tag_name),
+                    },
+                    p.accent,
+                ),
                 UpdateState::ReadyToRestart { version, .. } => (
-                    format!("Remaster Havoc v{version} is installed and ready — click Restart to apply."),
+                    match lang {
+                        Language::English => format!("Remaster Havoc v{version} is installed and ready — click Restart to apply."),
+                        Language::French => format!("Remaster Havoc v{version} est installé — cliquez sur Redémarrer pour appliquer."),
+                        Language::Spanish => format!("Remaster Havoc v{version} está instalado — pulsa Reiniciar para aplicarlo."),
+                        Language::Italian => format!("Remaster Havoc v{version} è installato — clicca Riavvia per applicarlo."),
+                        Language::German => format!("Remaster Havoc v{version} ist installiert — zum Anwenden auf Neustart klicken."),
+                    },
                     p.emerald,
                 ),
                 UpdateState::UpToDate { latest, .. } => {
-                    let tail = latest
-                        .as_deref()
-                        .map(|t| format!(" (latest published release: {t})"))
-                        .unwrap_or_default();
-                    (format!("You are running the latest version of Remaster Havoc{tail}."), p.emerald.gamma_multiply(0.92))
+                    let msg = match (lang, latest.as_deref()) {
+                        (Language::English, Some(tag)) => format!("You are running the latest version of Remaster Havoc (latest published release: {tag})."),
+                        (Language::English, None) => "You are running the latest version of Remaster Havoc.".to_owned(),
+                        (Language::French, Some(tag)) => format!("Vous utilisez la dernière version de Remaster Havoc (dernière publication : {tag})."),
+                        (Language::French, None) => "Vous utilisez la dernière version de Remaster Havoc.".to_owned(),
+                        (Language::Spanish, Some(tag)) => format!("Tienes la última versión de Remaster Havoc (última publicación: {tag})."),
+                        (Language::Spanish, None) => "Tienes la última versión de Remaster Havoc.".to_owned(),
+                        (Language::Italian, Some(tag)) => format!("Stai usando l'ultima versione di Remaster Havoc (ultima release: {tag})."),
+                        (Language::Italian, None) => "Stai usando l'ultima versione di Remaster Havoc.".to_owned(),
+                        (Language::German, Some(tag)) => format!("Du nutzt die neueste Version von Remaster Havoc (aktuelles Release: {tag})."),
+                        (Language::German, None) => "Du nutzt die neueste Version von Remaster Havoc.".to_owned(),
+                    };
+                    (msg, p.emerald.gamma_multiply(0.92))
                 }
-                UpdateState::Failed { message, .. } => (format!("Update check note: {message}"), p.berry),
-                UpdateState::Checking { .. } => ("Checking GitHub for newer releases…".to_owned(), p.accent),
+                UpdateState::Failed { message, .. } => (
+                    format!(
+                        "{}: {message}",
+                        t(lang, "Update check note", "Note de mise à jour", "Aviso de actualización", "Nota aggiornamento", "Update-Hinweis")
+                    ),
+                    p.berry,
+                ),
+                UpdateState::Checking { .. } => (
+                    t(
+                        lang,
+                        "Checking GitHub for newer releases…",
+                        "Recherche de nouvelles versions sur GitHub…",
+                        "Buscando nuevas versiones en GitHub…",
+                        "Verifica nuove versioni su GitHub…",
+                        "Suche auf GitHub nach neuen Versionen…",
+                    )
+                    .to_owned(),
+                    p.accent,
+                ),
                 UpdateState::Idle => (
-                    format!("Browse release highlights and full patch notes across all {} versions.", RELEASES.len()),
+                    match lang {
+                        Language::English => format!("Browse release highlights and full patch notes across all {} versions.", RELEASES.len()),
+                        Language::French => format!("Parcourez les points forts et notes de mise à jour des {} versions.", RELEASES.len()),
+                        Language::Spanish => format!("Explora novedades y notas completas de las {} versiones.", RELEASES.len()),
+                        Language::Italian => format!("Sfoglia le novità e le note di rilascio complete di tutte le {} versioni.", RELEASES.len()),
+                        Language::German => format!("Durchstöbere Highlights und vollständige Patchnotes aller {} Versionen.", RELEASES.len()),
+                    },
                     p.ink_muted,
                 ),
             }
@@ -270,9 +390,9 @@ impl ChangelogView {
                                         ui,
                                         card_w,
                                         &info.tag_name,
-                                        "Available Update",
-                                        "GitHub Release",
-                                        Some(("NEW", p.accent)),
+                                        t(lang, "Available Update", "Mise à jour disponible", "Actualización disponible", "Aggiornamento disponibile", "Verfügbares Update"),
+                                        t(lang, "GitHub Release", "Version GitHub", "Lanzamiento GitHub", "Release GitHub", "GitHub-Release"),
+                                        Some((t(lang, "NEW", "NOUVEAU", "NUEVA", "NUOVA", "NEU"), p.accent)),
                                         is_sel,
                                         page_nav.show_focus && is_sel,
                                     );
@@ -289,7 +409,7 @@ impl ChangelogView {
                                     let is_sel = self.selected == VersionSelection::BuiltIn(rel_idx);
                                     let is_current = rel.version == updater::CURRENT_VERSION;
                                     let badge = if is_current {
-                                        Some(("CURRENT", p.emerald))
+                                        Some((t(lang, "CURRENT", "ACTUELLE", "ACTUAL", "ATTUALE", "AKTUELL"), p.emerald))
                                     } else {
                                         None
                                     };
@@ -339,6 +459,7 @@ impl ChangelogView {
                                                 inner_w,
                                                 inner_h,
                                                 info,
+                                                lang,
                                                 &mut trigger_install,
                                                 &mut trigger_open_url,
                                             );
@@ -351,6 +472,7 @@ impl ChangelogView {
                                                 inner_w,
                                                 inner_h,
                                                 rel,
+                                                lang,
                                                 &mut trigger_open_url,
                                             );
                                         }
@@ -380,7 +502,7 @@ impl ChangelogView {
 
 /// Compact "What's New" current-update changelog card rendered directly on `Page::Home`.
 /// Returns `true` when the user activates the "Version History & Patch Notes" button.
-pub(super) fn draw_home_changelog_card(ui: &mut egui::Ui, panel_w: f32, nav: &mut RowNav) -> bool {
+pub(super) fn draw_home_changelog_card(ui: &mut egui::Ui, panel_w: f32, lang: Language, nav: &mut RowNav) -> bool {
     let p = current();
     let rel = changelog::current_release();
     let mut open_history = false;
@@ -399,15 +521,26 @@ pub(super) fn draw_home_changelog_card(ui: &mut egui::Ui, panel_w: f32, nav: &mu
             let inner_w = (panel_w - 36.0).max(240.0);
             ui.set_width(inner_w);
             ui.horizontal(|ui| {
-                badge_chip(ui, &format!("WHAT'S NEW · v{}", rel.version), p.accent);
+                badge_chip(
+                    ui,
+                    &format!("{} · v{}", t(lang, "WHAT'S NEW", "NOUVEAUTÉS", "NOVEDADES", "NOVITÀ", "NEU"), rel.version),
+                    p.accent,
+                );
                 ui.add_space(4.0);
                 ui.label(RichText::new(rel.title).font(semibold(14.5)).color(p.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let resp = ui.add(
                         egui::Button::new(
-                            RichText::new("Version History →")
-                                .font(semibold(12.5))
-                                .color(if f_btn.highlight { p.on_accent } else { p.accent }),
+                            RichText::new(t(
+                                lang,
+                                "Version History →",
+                                "Historique →",
+                                "Historial →",
+                                "Cronologia →",
+                                "Versionsverlauf →",
+                            ))
+                            .font(semibold(12.5))
+                            .color(if f_btn.highlight { p.on_accent } else { p.accent }),
                         )
                         .fill(if f_btn.highlight { p.accent } else { p.surface })
                         .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.55)))
@@ -523,6 +656,7 @@ fn draw_builtin_release_detail(
     inner_w: f32,
     inner_h: f32,
     rel: &ReleaseNotes,
+    lang: Language,
     trigger_open_url: &mut Option<String>,
 ) {
     let p = current();
@@ -531,19 +665,31 @@ fn draw_builtin_release_detail(
         ui.label(RichText::new(format!("v{}", rel.version)).font(display(28.0)).color(p.ink));
         ui.add_space(6.0);
         if is_current {
-            badge_chip(ui, "CURRENT VERSION", p.emerald);
+            badge_chip(
+                ui,
+                t(lang, "CURRENT VERSION", "VERSION ACTUELLE", "VERSIÓN ACTUAL", "VERSIONE ATTUALE", "AKTUELLE VERSION"),
+                p.emerald,
+            );
         } else {
-            badge_chip(ui, "PREVIOUS RELEASE", p.ink_muted);
+            badge_chip(
+                ui,
+                t(lang, "PREVIOUS RELEASE", "VERSION PRÉCÉDENTE", "VERSIÓN ANTERIOR", "VERSIONE PRECEDENTE", "FRÜHERE VERSION"),
+                p.ink_muted,
+            );
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let tag_url = format!("{}/tag/v{}", updater::RELEASES_PAGE_URL, rel.version);
             if ui
                 .add(
-                    egui::Button::new(RichText::new("View on GitHub").font(semibold(12.0)).color(p.ink_muted))
-                        .fill(p.recessed)
-                        .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
-                        .corner_radius(6.0)
-                        .min_size(Vec2::new(0.0, 24.0)),
+                    egui::Button::new(
+                        RichText::new(t(lang, "View on GitHub", "Voir sur GitHub", "Ver en GitHub", "Vedi su GitHub", "Auf GitHub ansehen"))
+                            .font(semibold(12.0))
+                            .color(p.ink_muted),
+                    )
+                    .fill(p.recessed)
+                    .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
+                    .corner_radius(6.0)
+                    .min_size(Vec2::new(0.0, 24.0)),
                 )
                 .clicked()
             {
@@ -578,7 +724,7 @@ fn draw_builtin_release_detail(
                     ChangeKind::Fixed => p.amber,
                 };
                 ui.add_space(4.0);
-                badge_chip(ui, group.kind.label(), col);
+                badge_chip(ui, change_kind_label(group.kind, lang), col);
                 ui.add_space(2.0);
                 for item in group.items {
                     ui.horizontal(|ui| {
@@ -605,6 +751,7 @@ fn draw_incoming_release_detail(
     inner_w: f32,
     inner_h: f32,
     info: &UpdateInfo,
+    lang: Language,
     trigger_install: &mut Option<UpdateInfo>,
     trigger_open_url: &mut Option<String>,
 ) {
@@ -612,16 +759,24 @@ fn draw_incoming_release_detail(
     ui.horizontal(|ui| {
         ui.label(RichText::new(&info.tag_name).font(display(28.0)).color(p.ink));
         ui.add_space(6.0);
-        badge_chip(ui, "AVAILABLE UPDATE", p.accent);
+        badge_chip(
+            ui,
+            t(lang, "AVAILABLE UPDATE", "MISE À JOUR DISPONIBLE", "ACTUALIZACIÓN DISPONIBLE", "AGGIORNAMENTO DISPONIBILE", "VERFÜGBARES UPDATE"),
+            p.accent,
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Open on GitHub").clicked() {
+            if ui
+                .button(t(lang, "Open on GitHub", "Ouvrir sur GitHub", "Abrir en GitHub", "Apri su GitHub", "Auf GitHub öffnen"))
+                .clicked()
+            {
                 *trigger_open_url = Some(info.html_url.clone());
             }
             if let Some(asset) = &info.asset {
+                let base = t(lang, "Update & Restart", "Mettre à jour & redémarrer", "Actualizar y reiniciar", "Aggiorna e riavvia", "Updaten & Neustarten");
                 let label = if asset.size > 0 {
-                    format!("Update & Restart ({})", updater::format_bytes(asset.size))
+                    format!("{base} ({})", updater::format_bytes(asset.size))
                 } else {
-                    "Update & Restart".to_owned()
+                    base.to_owned()
                 };
                 if primary_button(ui, &label).clicked() {
                     *trigger_install = Some(info.clone());
@@ -631,15 +786,14 @@ fn draw_incoming_release_detail(
     });
 
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(format!(
-            "Upgrade from v{} to {} — your saves, settings, and Rayman 3 files are preserved.",
-            updater::CURRENT_VERSION,
-            info.tag_name
-        ))
-        .font(body(13.8))
-        .color(p.ink_muted),
-    );
+    let upgrade_line = match lang {
+        Language::English => format!("Upgrade from v{} to {} — your saves, settings, and Rayman 3 files are preserved.", updater::CURRENT_VERSION, info.tag_name),
+        Language::French => format!("Mise à niveau de v{} vers {} — vos sauvegardes, paramètres et fichiers Rayman 3 sont conservés.", updater::CURRENT_VERSION, info.tag_name),
+        Language::Spanish => format!("Actualiza de v{} a {} — tus partidas, ajustes y archivos de Rayman 3 se conservan.", updater::CURRENT_VERSION, info.tag_name),
+        Language::Italian => format!("Aggiorna da v{} a {} — salvataggi, impostazioni e file di Rayman 3 restano intatti.", updater::CURRENT_VERSION, info.tag_name),
+        Language::German => format!("Upgrade von v{} auf {} — Spielstände, Einstellungen und Rayman-3-Dateien bleiben erhalten.", updater::CURRENT_VERSION, info.tag_name),
+    };
+    ui.label(RichText::new(upgrade_line).font(body(13.8)).color(p.ink_muted));
     ui.add_space(10.0);
     let sep = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover()).0;
     ui.painter().rect_filled(sep, 0.0, p.divider);

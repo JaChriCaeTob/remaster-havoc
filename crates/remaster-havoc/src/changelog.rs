@@ -11,6 +11,7 @@ pub enum ChangeKind {
 }
 
 impl ChangeKind {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             ChangeKind::Added => "Added",
@@ -46,6 +47,42 @@ pub struct ReleaseNotes {
 
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
+    ReleaseNotes {
+        version: "1.13.0",
+        title: "Automatic ubi.ini & Locale Detection, 5-Language Menus & Volumetric Vortex Cyclone",
+        date: "2026-12-29",
+        summary: "Automatically detects the player's language from Rayman 3's ubi.ini (and OS locale fallback) plus custom install paths via ubi.ini Directory= and Windows Registry; translates every Main Menu, Options, Level Select, Pause, Cheats, Photo Mode, HUD, and Achievement screen across English, Français, Español, Italiano, and Deutsch; replaces the 2D Vortex attack with a 3D volumetric raymarched cyclone; fixes rolling snowball object-space snow, mount_50 & tower_20 secrets, and looping timer-switch expiry audio.",
+        highlights: &[
+            "Automatic first-launch language & install detection from Rayman 3's ubi.ini (Windows, VirtualStore, Wine/Lutris/Heroic/Bottles/CrossOver/Whisky), Windows Registry (Ubi Soft & GOG), and OS locale fallback — strictly respecting saved settings.toml overrides.",
+            "Full live 5-language UI translation (English, Français, Español, Italiano, Deutsch) across every Main Menu screen, 9-world Level Select, Options, in-game Pause Menu, Cheats, Photo Mode, HUD overlays, Secret Finder badges, and all 26 Achievements.",
+            "Volumetric 3D Vortex Cyclone VFX (28-step raymarched swirling emerald funnel with cyclonic optical refraction, 3 helical slipstream ribbons & orbiting sparks), object-space rolling snowball snow material, secret tracking fixes (tower_20 lever & mount_50 ice cave), and looping timer-switch expiry audio fix.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Automatic ubi.ini & OS Locale Language Detection (r3-data/src/install.rs, settings.rs, main.rs): On first launch (or when settings.toml has no explicit language key), reads [Rayman3] / [Rayman 3] Language= from ubi.ini (handling UTF-8, UTF-16 BOM, and CP1252 localized spellings like Français/Español across Windows, UAC VirtualStore, and Wine/Lutris/Heroic/Bottles/CrossOver/Whisky prefixes) with automatic OS locale fallback. Saved settings.toml choices always take precedence and ubi.ini is never modified.",
+                    "Custom Install Path Auto-Discovery (r3-data/src/install.rs): Reads ubi.ini Directory= (mapping Wine drive letters cleanly to host prefix paths) and Windows Registry keys (HKLM\\SOFTWARE\\{WOW6432Node,}Ubi Soft\\RAYMAN 3\\InstallDir and GOG 1207658930) to find custom Rayman 3 install folders automatically.",
+                    "Full 5-Language Menu, Pause, HUD & Achievement Localization (i18n.rs, ui/*, viewer.rs, hud.rs, achievements.rs): Translates every screen, setting, world/stage name, powerup suit, cheat, Photo Mode tool, Secret Finder tag, stat popup, and all 26 achievements across English, Français, Español, Italiano, and Deutsch with live instant switching.",
+                    "Volumetric 3D Vortex Cyclone VFX (vortex_fx.rs, crystal.wgsl Mode 9, level.rs): Replaces the 2D Vortex attack cards in Modern mode (Classic 2003 F1 preserved) with a 28-step raymarched 3D emerald cyclone featuring organic turbulent wisps, hollow twisting core, cyclonic background refraction, 3 smooth 80-segment helical wind ribbons, orbiting air sparks, and a live dynamic emerald point light.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Object-Space Rolling Snowball Material (vfx_props.rs, level.wgsl): Replaced Bay #108 rolling snowballs with a seamless octahedral lumpy snow sphere whose snow clumps, analytical bumps, and Frostbite micro-crystal glitter evaluate in object space and roll rigidly with the snowball.",
+                    "GitHub Actions macOS Runners (.github/workflows/ci.yml, release.yml): Migrated primary macOS builds from retired macos-14 to macos-15 Apple Silicon with macos-15-intel fallback.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Looping Timer-Switch Expiry Audio (r3-data/src/sound.rs, r3-sim/src/sound.rs, audio.rs): Separated continuous ambiance beds (Play_AL*) from one-shot ambiance SFX so Play_BDr_TimerOff01 (flash_10 timer switches) and other one-shot ambiance cues honor their non-looping metadata and layer cleanly without repeating forever.",
+                    "Secret Tracking & Secret Finder Accuracy (r3-sim/src/campaign.rs, render/level.rs, achievements.rs): Mapped tower_20's secret to the ground statue lever (PSY_MAT_Gen_Switch_Ground_I1) instead of the ordinary wooden breakdoor, registered mount_50's hidden ice minecart cave Green Gem (PSY_NIK_mPickup_I7) as secret #16, and synced all_secrets achievement metadata to 16.",
+                ],
+            },
+        ],
+    },
     ReleaseNotes {
         version: "1.12.1",
         title: "Shock Rocket Aiming Heat Haze, Aim-Cancel & macOS CI Reliability",

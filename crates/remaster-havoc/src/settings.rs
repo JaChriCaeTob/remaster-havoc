@@ -62,6 +62,17 @@ impl Language {
             Language::German => LANG_DE,
         }
     }
+
+    /// Converts a language detected by `r3-data` (from `ubi.ini` or OS locale).
+    pub const fn from_detected(d: r3_data::install::DetectedLanguage) -> Self {
+        match d {
+            r3_data::install::DetectedLanguage::English => Self::English,
+            r3_data::install::DetectedLanguage::French => Self::French,
+            r3_data::install::DetectedLanguage::Spanish => Self::Spanish,
+            r3_data::install::DetectedLanguage::Italian => Self::Italian,
+            r3_data::install::DetectedLanguage::German => Self::German,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,6 +325,7 @@ impl BindAction {
         Self::Quickload,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::MoveForward => "Move Forward",
@@ -332,6 +344,7 @@ impl BindAction {
         }
     }
 
+    #[allow(dead_code)]
     pub fn mouse_note(self) -> &'static str {
         match self {
             Self::Shoot => " + Left Click",
@@ -578,6 +591,7 @@ impl ThemeMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::System => "System",
@@ -944,6 +958,13 @@ fn path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("remaster-havoc").join("settings.toml"))
 }
 
+fn toml_has_language_key(text: &str) -> bool {
+    toml::from_str::<toml::Value>(text)
+        .ok()
+        .and_then(|v| v.as_table().map(|t| t.contains_key("language")))
+        .unwrap_or(false)
+}
+
 impl Settings {
     pub fn rework(&self) -> Rework {
         Rework::new(self.rework_dir.clone().unwrap_or_else(Rework::default_root))
@@ -966,18 +987,55 @@ impl Settings {
         self.controller.rumble_strength = clamp_finite(self.controller.rumble_strength, 0.75, 0.0, 1.0);
     }
 
+    #[allow(dead_code)]
     pub fn load() -> Self {
-        let Some(path) = path() else { return Self::default() };
-        let mut settings = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                log::warn!("{}: {e}; using defaults", path.display());
-                Self::default()
-            }),
-            Err(_) => {
+        Self::load_with_game_dir_hint(None)
+    }
+
+    pub fn load_with_game_dir_hint(game_dir_hint: Option<&std::path::Path>) -> Self {
+        let p = path();
+        Self::load_from_path_with_hint(p.as_deref(), game_dir_hint)
+    }
+
+    fn load_from_path_with_hint(
+        path: Option<&std::path::Path>,
+        game_dir_hint: Option<&std::path::Path>,
+    ) -> Self {
+        let apply_initial_language = |settings: &mut Self, hint: Option<&std::path::Path>| {
+            if let Some((detected, source)) = r3_data::install::detect_preferred_language(hint) {
+                let lang = Language::from_detected(detected);
+                log::info!("Auto-detected initial language {:?} from {}", lang, source);
+                settings.language = lang;
+            }
+        };
+
+        let mut settings = match path.and_then(|p| std::fs::read_to_string(p).ok().map(|text| (p, text))) {
+            Some((p, text)) => match toml::from_str::<Self>(&text) {
+                Ok(mut parsed) => {
+                    if !toml_has_language_key(&text) {
+                        let effective_game_dir = parsed
+                            .game_dir
+                            .as_deref()
+                            .filter(|d| d.exists() || game_dir_hint.is_none())
+                            .or(game_dir_hint)
+                            .map(std::path::Path::to_path_buf);
+                        apply_initial_language(&mut parsed, effective_game_dir.as_deref());
+                    }
+                    parsed
+                }
+                Err(e) => {
+                    log::warn!("{}: {e}; using defaults", p.display());
+                    let mut defaults = Self::default();
+                    apply_initial_language(&mut defaults, game_dir_hint);
+                    defaults
+                }
+            },
+            None => {
                 let mut defaults = Self::default();
                 if crate::launcher::is_big_picture() {
                     defaults.display.fullscreen = true;
                 }
+                apply_initial_language(&mut defaults, game_dir_hint);
                 defaults
             }
         };
@@ -1239,5 +1297,66 @@ dlss = "dlaa"
         assert_eq!(ThemeMode::from_cli("light"), Some(ThemeMode::Light));
         assert_eq!(ThemeMode::from_cli("dark"), Some(ThemeMode::Dark));
         assert_eq!(ThemeMode::from_cli("invalid"), None);
+    }
+
+    fn temp_settings_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rh-settings-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn setup_wine_prefix_with_ubi_ini(root: &std::path::Path, language_value: &str) -> PathBuf {
+        let drive_c = root.join("drive_c");
+        let ubi_dir = drive_c.join("windows").join("Ubisoft");
+        let game_dir = drive_c.join("GOG Games").join("Rayman 3");
+        std::fs::create_dir_all(&ubi_dir).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(
+            ubi_dir.join("ubi.ini"),
+            format!("[Rayman3]\r\nLanguage={language_value}\r\n"),
+        )
+        .unwrap();
+        game_dir
+    }
+
+    #[test]
+    fn first_launch_auto_detects_language_from_wine_prefix_ubi_ini() {
+        let root = temp_settings_dir("first-launch-ubi");
+        let game_dir = setup_wine_prefix_with_ubi_ini(&root.join("pfx"), "French");
+        let missing_toml = root.join("settings.toml");
+
+        let loaded = Settings::load_from_path_with_hint(Some(&missing_toml), Some(&game_dir));
+        assert_eq!(loaded.language, Language::French);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_language_strictly_overrides_ubi_ini() {
+        let root = temp_settings_dir("manual-override");
+        let game_dir = setup_wine_prefix_with_ubi_ini(&root.join("pfx"), "German");
+        let settings_toml = root.join("settings.toml");
+        std::fs::write(&settings_toml, "language = \"english\"\n").unwrap();
+
+        let loaded = Settings::load_from_path_with_hint(Some(&settings_toml), Some(&game_dir));
+        assert_eq!(loaded.language, Language::English);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_settings_without_language_key_auto_detects_from_saved_game_dir() {
+        let root = temp_settings_dir("partial-settings");
+        let game_dir = setup_wine_prefix_with_ubi_ini(&root.join("pfx"), "Spanish");
+        let settings_toml = root.join("settings.toml");
+        let escaped = game_dir.to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(&settings_toml, format!("game_dir = \"{escaped}\"\n")).unwrap();
+
+        let loaded = Settings::load_from_path_with_hint(Some(&settings_toml), None);
+        assert_eq!(loaded.game_dir, Some(game_dir));
+        assert_eq!(loaded.language, Language::Spanish);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

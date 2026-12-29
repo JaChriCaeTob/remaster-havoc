@@ -79,6 +79,7 @@ pub mod teensie_cage;
 pub mod teensie_crown;
 pub mod tribelle;
 pub mod vfx_props;
+pub mod vortex_fx;
 pub mod vortex_screw;
 pub mod level;
 pub mod post;
@@ -1216,7 +1217,7 @@ impl Renderer {
                 continue;
             }
             if d.blend == Blend::Crystal {
-                if scene.is_heat_haze_draw(i) {
+                if scene.is_heat_haze_draw(i) || scene.is_vortex_tornado_draw(i) {
                     has_heat_haze = true;
                 } else if scene.is_glass_draw(i) {
                     has_glass = true;
@@ -1502,7 +1503,11 @@ impl Renderer {
                 let mut buffer = None;
                 for &i in &self.order[split..] {
                     let d = &scene.draws[i];
-                    if d.blend != Blend::Crystal || scene.is_glass_draw(i) || scene.is_heat_haze_draw(i) {
+                    if d.blend != Blend::Crystal
+                        || scene.is_glass_draw(i)
+                        || scene.is_heat_haze_draw(i)
+                        || scene.is_vortex_tornado_draw(i)
+                    {
                         continue;
                     }
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
@@ -1590,7 +1595,11 @@ impl Renderer {
                 let mut buffer = None;
                 for &i in &self.order[split..] {
                     let d = &scene.draws[i];
-                    if d.blend != Blend::Crystal || !scene.is_glass_draw(i) || scene.is_heat_haze_draw(i) {
+                    if d.blend != Blend::Crystal
+                        || !scene.is_glass_draw(i)
+                        || scene.is_heat_haze_draw(i)
+                        || scene.is_vortex_tornado_draw(i)
+                    {
                         continue;
                     }
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
@@ -1717,7 +1726,7 @@ impl Renderer {
                 let mut buffer = None;
                 for &i in &self.order[split..] {
                     let d = &scene.draws[i];
-                    if d.blend != Blend::Crystal || !scene.is_heat_haze_draw(i) {
+                    if d.blend != Blend::Crystal || !(scene.is_heat_haze_draw(i) || scene.is_vortex_tornado_draw(i)) {
                         continue;
                     }
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
@@ -1852,7 +1861,7 @@ fn draw_list(
     for &i in order {
         let d = &scene.draws[i];
         let mat_idx = if mirrored { d.reflection_material.unwrap_or(d.material) } else { d.material };
-        if scene.is_heat_haze_material(mat_idx) {
+        if scene.is_heat_haze_material(mat_idx) || scene.is_vortex_tornado_material(mat_idx) {
             continue;
         }
         if !set_buffer(pass, scene, d, &mut buffer) {

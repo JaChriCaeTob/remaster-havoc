@@ -4333,7 +4333,7 @@ fn progression_breakdoors_do_not_trigger_secret() {
         ),
         (
             "mount_50",
-            0,
+            1,
             &["AHO_mGenSoundJingle_01Breakable1", "AHO_mGenSoundJingle_02BreakDoor2"][..],
         ),
         (
@@ -4350,6 +4350,15 @@ fn progression_breakdoors_do_not_trigger_secret() {
                 "AHO_mGenSoundJingle_02BreakDoorEnd",
                 "PSY_NIK_mSpoBreakDoor_firstdoor",
                 "PSY_NIK_mSpoBreakDoor_ForceEND",
+            ][..],
+        ),
+        (
+            "tower_20",
+            1,
+            &[
+                "AHO_mGenSoundJingle_BreakDoorBonus",
+                "PSY_NIK_mSpoBreakDoor_bonus",
+                "PSY_NIK_mSpoBreakDoor_statue",
             ][..],
         ),
     ] {
@@ -4377,6 +4386,18 @@ fn progression_breakdoors_do_not_trigger_secret() {
         crate::campaign::secret_key_for_trigger("knaar_10", "OLP_BigGreenPickup"),
         Some("knaar_10_green_gem")
     );
+    // Mount_50's secret is the hidden ice minecart cave Green Gem (`PSY_NIK_mPickup_I7`).
+    assert_eq!(
+        crate::campaign::secret_key_for_trigger("mount_50", "PSY_NIK_mPickup_I7"),
+        Some("mount_50_ice_cave")
+    );
+    // Tower_20's secret is the ground lever (`PSY_MAT_Gen_Switch_Ground_I1`) rotating the giant Knaaren statue, not the wooden breakdoor.
+    for actor in ["PSY_MAT_Gen_Switch_Ground_I1", "PSY_NIK_mSpoAnimate_I2", "PSY_NIK_mPickup_Green02"] {
+        assert_eq!(
+            crate::campaign::secret_key_for_trigger("tower_20", actor),
+            Some("tower_20_secret")
+        );
+    }
 }
 
 #[test]

@@ -108,7 +108,7 @@ pub const ACHIEVEMENTS: &[AchievementDef] = &[
         id: 7,
         event: "all_secrets",
         title: "Master of Mysteries",
-        description: "Discover all 15 hidden secrets across every world.",
+        description: "Discover all 16 hidden secrets across every world.",
         points: 50,
         kind: None,
         bonus: false,
@@ -305,6 +305,446 @@ pub const ACHIEVEMENTS: &[AchievementDef] = &[
         icon: "hourglass:blue",
     },
 ];
+
+impl AchievementDef {
+    /// Localized achievement title for the active display language.
+    pub fn title_in(self, lang: crate::settings::Language) -> &'static str {
+        use crate::i18n::t;
+        if lang == crate::settings::Language::English {
+            return self.title;
+        }
+        match self.event {
+            "first_gem" => t(
+                lang,
+                self.title,
+                "Débuts étincelants",
+                "Comienzos brillantes",
+                "Inizi scintillanti",
+                "Glänzender Anfang",
+            ),
+            "gem_rainbow" => t(
+                lang,
+                self.title,
+                "Joaillier de la Croisée",
+                "Joyero del Claro",
+                "Gioielliere della Radura",
+                "Juwelier der Lichtung",
+            ),
+            "first_cage" => t(
+                lang,
+                self.title,
+                "Évasion à Clairefeuille",
+                "Fuga en Claro de Hoja",
+                "Evasione a Chiarafoglia",
+                "Ausbruch im Blätterwald",
+            ),
+            "half_cages" => t(
+                lang,
+                self.title,
+                "Libérateur des Ptizêtres",
+                "Libertador de Diminutos",
+                "Liberatore dei Teens",
+                "Kleinling-Befreier",
+            ),
+            "all_cages" => t(
+                lang,
+                self.title,
+                "Héros du Grand Minimus",
+                "Héroe del Gran Mínimo",
+                "Eroe del Gran Minimus",
+                "Held des Großen Minimus",
+            ),
+            "first_secret" => t(
+                lang,
+                self.title,
+                "Hors des sentiers battus",
+                "Fuera del camino",
+                "Fuori dai sentieri battuti",
+                "Abseits der Pfade",
+            ),
+            "all_secrets" => t(
+                lang,
+                self.title,
+                "Maître des mystères",
+                "Maestro de los misterios",
+                "Maestro dei misteri",
+                "Meister der Geheimnisse",
+            ),
+            "first_matuvu" => t(
+                lang,
+                self.title,
+                "Œil de Matuvu",
+                "Veo, veo un Matuvu",
+                "Occhio al Matuvu",
+                "Matuvu im Visier",
+            ),
+            "all_matuvus" => t(
+                lang,
+                self.title,
+                "Œil de lynx de la Croisée",
+                "Vista de águila del Claro",
+                "Occhio d'aquila della Radura",
+                "Adlerauge der Lichtung",
+            ),
+            "first_tribelle" => t(
+                lang,
+                self.title,
+                "À pas de velours",
+                "De puntillas",
+                "In punta di piedi",
+                "Auf leisen Sohlen",
+            ),
+            "all_tribelles" => t(
+                lang,
+                self.title,
+                "Pas de souris",
+                "Pasos silenciosos",
+                "Passi sussurrati",
+                "Flüsternde Schritte",
+            ),
+            "highway_clear" => t(
+                lang,
+                self.title,
+                "As de la glisse funky",
+                "Piloto funky",
+                "Pilota funky",
+                "Funky Highway-Surfer",
+            ),
+            "all_highways" => t(
+                lang,
+                self.title,
+                "Légende de la route disco",
+                "Leyenda de la autopista disco",
+                "Leggenda dell'autostrada disco",
+                "Disco-Highway-Legende",
+            ),
+            "skip_cutscene" => t(
+                lang,
+                self.title,
+                "Pas le temps pour Murfy",
+                "Sin tiempo para Murfy",
+                "Niente tempo per Murfy",
+                "Keine Zeit für Murfy",
+            ),
+            "all_powerups" => t(
+                lang,
+                self.title,
+                "Expert en Lessive Laser",
+                "Experto en Detergente Láser",
+                "Esperto di Detersivo Laser",
+                "Laser-Waschpulver-Kenner",
+            ),
+            "world_fairy_council" => t(
+                lang,
+                self.title,
+                "Séance levée",
+                "Se levanta la sesión",
+                "Seduta tolta",
+                "Rat vertagt",
+            ),
+            "world_clearleaf" => t(
+                lang,
+                self.title,
+                "Bûcheron de Clairefeuille",
+                "Derribador del bosque",
+                "Abbatti-foreste",
+                "Holzfäller",
+            ),
+            "world_bog" => t(
+                lang,
+                self.title,
+                "Chasseur chassé",
+                "Cazador cazado",
+                "Il cacciatore diventa preda",
+                "Vom Jäger zum Gejagten",
+            ),
+            "world_livid" => t(
+                lang,
+                self.title,
+                "Sous-marin coulé",
+                "Submarino hundido",
+                "Sottomarino affondato",
+                "U-Boot versenkt",
+            ),
+            "world_knaaren" => t(
+                lang,
+                self.title,
+                "Champion de l'arène",
+                "Campeón de la arena",
+                "Campione dell'arena",
+                "Champion der Arena",
+            ),
+            "world_shortcut" => t(
+                lang,
+                self.title,
+                "Fin du raccourci",
+                "Ya no es un atajo",
+                "Non più una scorciatoia",
+                "Keine Abkürzung mehr",
+            ),
+            "world_summit" => t(
+                lang,
+                self.title,
+                "Au sommet de sa forme",
+                "Rendimiento en la cumbre",
+                "Prestazione al vertice",
+                "Gipfelleistung",
+            ),
+            "world_hq" => t(
+                lang,
+                self.title,
+                "Fermeture de l'usine",
+                "Cierre de la fábrica",
+                "Chiusura della fabbrica",
+                "Fabrik stillgelegt",
+            ),
+            "beat_game" => t(
+                lang,
+                self.title,
+                "Sauveur de la Croisée",
+                "Salvador del Claro",
+                "Salvatore della Radura",
+                "Retter der Lichtung",
+            ),
+            "photo_snap" => t(
+                lang,
+                self.title,
+                "Carte postale de la Croisée",
+                "Postal desde el Claro",
+                "Cartolina dalla Radura",
+                "Postkarte aus der Lichtung",
+            ),
+            "classic_toggle" => t(
+                lang,
+                self.title,
+                "Voyageur temporel (2003)",
+                "Viajero en el tiempo (2003)",
+                "Viaggiatore nel tempo (2003)",
+                "Zeitreisender (2003)",
+            ),
+            _ => self.title,
+        }
+    }
+
+    /// Localized achievement description for the active display language.
+    pub fn description_in(self, lang: crate::settings::Language) -> &'static str {
+        use crate::i18n::t;
+        if lang == crate::settings::Language::English {
+            return self.description;
+        }
+        match self.event {
+            "first_gem" => t(
+                lang,
+                self.description,
+                "Ramassez votre premier joyau.",
+                "Recoge tu primera gema.",
+                "Raccogli la tua prima gemma.",
+                "Sammle deinen ersten Edelstein ein.",
+            ),
+            "gem_rainbow" => t(
+                lang,
+                self.description,
+                "Ramassez un joyau de chaque couleur : jaune, rouge et vert.",
+                "Recoge una gema de cada color: amarilla, roja y verde.",
+                "Raccogli una gemma di ogni colore: gialla, rossa e verde.",
+                "Sammle jeden Edelsteintyp: Gelb, Rot und Grün.",
+            ),
+            "first_cage" => t(
+                lang,
+                self.description,
+                "Libérez votre premier Ptizêtre d'une cage Hoodlum.",
+                "Libera a tu primer Diminuto de una jaula Hoodlum.",
+                "Libera il tuo primo Teens da una gabbia Hoodlum.",
+                "Befreie deinen ersten Kleinling aus einem Hoodlum-Käfig.",
+            ),
+            "half_cages" => t(
+                lang,
+                self.description,
+                "Libérez 30 Ptizêtres à travers la Croisée des Rêves.",
+                "Libera a 30 Diminutos por el Claro de los Sueños.",
+                "Libera 30 Teens nella Radura dei Sogni.",
+                "Befreie 30 Kleinlinge in der Lichtung der Träume.",
+            ),
+            "all_cages" => t(
+                lang,
+                self.description,
+                "Libérez les 60 Ptizêtres dans tous les mondes.",
+                "Libera a los 60 Diminutos en todos los mundos.",
+                "Libera tutti i 60 Teens in ogni mondo.",
+                "Befreie alle 60 Kleinlinge in allen Welten.",
+            ),
+            "first_secret" => t(
+                lang,
+                self.description,
+                "Découvrez votre premier secret caché.",
+                "Descubre tu primer secreto oculto.",
+                "Scopri il tuo primo segreto nascosto.",
+                "Entdecke dein erstes verstecktes Geheimnis.",
+            ),
+            "all_secrets" => t(
+                lang,
+                self.description,
+                "Découvrez les 16 secrets cachés dans tous les mondes.",
+                "Descubre los 16 secretos ocultos en todos los mundos.",
+                "Scopri tutti i 16 segreti nascosti in ogni mondo.",
+                "Entdecke alle 16 Geheimnisse in allen Welten.",
+            ),
+            "first_matuvu" => t(
+                lang,
+                self.description,
+                "Repérez votre premier Matuvu caché en vue à la 1re personne.",
+                "Encuentra tu primer Matuvu oculto en vista en 1.ª persona.",
+                "Avvista il tuo primo Matuvu nascosto in 1ª persona.",
+                "Entdecke deinen ersten Matuvu in der Ego-Perspektive.",
+            ),
+            "all_matuvus" => t(
+                lang,
+                self.description,
+                "Repérez les 40 Matuvus cachés dans tous les mondes.",
+                "Encuentra los 40 Matuvus ocultos en todos los mundos.",
+                "Avvista tutti i 40 Matuvu nascosti in ogni mondo.",
+                "Entdecke alle 40 versteckten Matuvus in allen Welten.",
+            ),
+            "first_tribelle" => t(
+                lang,
+                self.description,
+                "Approchez-vous doucement et attrapez votre première Tribelle.",
+                "Acércate con sigilo y atrapa tu primera Tribelle tímida.",
+                "Avvicinati furtivamente e cattura la tua prima Tribelle.",
+                "Schleiche dich an deine erste scheue Tribelle heran.",
+            ),
+            "all_tribelles" => t(
+                lang,
+                self.description,
+                "Attrapez les 13 Tribelles timides dans tous les mondes.",
+                "Atrapa las 13 Tribelles tímidas en todos los mundos.",
+                "Cattura tutte le 13 Tribelle timide in ogni mondo.",
+                "Fange alle 13 scheuen Tribelles in allen Welten.",
+            ),
+            "highway_clear" => t(
+                lang,
+                self.description,
+                "Terminez une Route des Ptizêtres.",
+                "Completa una Autopista Diminuta.",
+                "Completa un'Autostrada dei Teens.",
+                "Schließe einen Kleinling-Highway ab.",
+            ),
+            "all_highways" => t(
+                lang,
+                self.description,
+                "Terminez les trois Routes des Ptizêtres.",
+                "Completa las tres Autopistas Diminutas.",
+                "Completa tutte e tre le Autostrade dei Teens.",
+                "Schließe alle drei Kleinling-Highways ab.",
+            ),
+            "skip_cutscene" => t(
+                lang,
+                self.description,
+                "Passez une cinématique.",
+                "Salta una cinemática.",
+                "Salta un filmato.",
+                "Überspringe eine Zwischensequenz.",
+            ),
+            "all_powerups" => t(
+                lang,
+                self.description,
+                "Équipez les cinq tenues de combat Lessive Laser.",
+                "Equipa los cinco trajes de combate de Detergente Láser.",
+                "Equipaggia tutti e cinque i costumi di Detersivo Laser.",
+                "Rüste alle fünf Laser-Waschpulver-Anzüge aus.",
+            ),
+            "world_fairy_council" => t(
+                lang,
+                self.description,
+                "Terminez Le Concile des Fées.",
+                "Completa El Concilio de las Hadas.",
+                "Completa Il Concilio delle Fate.",
+                "Schließe Der Feenrat ab.",
+            ),
+            "world_clearleaf" => t(
+                lang,
+                self.description,
+                "Vainquez Maître Kaag et terminez La Forêt de Clairefeuille.",
+                "Derrota al Maestro Kaag y completa El Bosque de Claro de Hoja.",
+                "Sconfiggi il Maestro Kaag e completa La Foresta di Chiarafoglia.",
+                "Besiege Meister Kaag und schließe den Wald der Klaren Blätter ab.",
+            ),
+            "world_bog" => t(
+                lang,
+                self.description,
+                "Vainquez le Comte Razoff et terminez Les Marais Crapoteux.",
+                "Derrota al Conde Razoff y completa La Ciénaga del Fango.",
+                "Sconfiggi il Conte Razoff e completa La Palude della Morte.",
+                "Besiege Graf Razoff und schließe Das Moor der Finsternis ab.",
+            ),
+            "world_livid" => t(
+                lang,
+                self.description,
+                "Vainquez Céloche et terminez La Lande aux Esprits Frappés.",
+                "Derrota a Céloche y completa La Tierra de los Muertos Lívidos.",
+                "Sconfiggi Céloche e completa La Terra dei Morti Lividi.",
+                "Besiege Céloche und schließe Das Land der wandelnden Seelen ab.",
+            ),
+            "world_knaaren" => t(
+                lang,
+                self.description,
+                "Vainquez Reflux dans l'arène Knaaren et obtenez le pouvoir du Leptys.",
+                "Derrota a Reflux en la arena Knaaren y obtén el poder del Leptys.",
+                "Sconfiggi Reflux nell'arena Knaaren e ottieni il potere del Leptys.",
+                "Besiege Reflux in der Knaaren-Arena und erlange die Macht des Leptys.",
+            ),
+            "world_shortcut" => t(
+                lang,
+                self.description,
+                "Terminez Le Grand Raccourci.",
+                "Completa El Atajo Más Largo.",
+                "Completa La Scorciatoia Più Lunga.",
+                "Schließe Die längste Abkürzung ab.",
+            ),
+            "world_summit" => t(
+                lang,
+                self.description,
+                "Terminez Le Sommet d'Outre-Nuées.",
+                "Completa La Cumbre Más Allá de las Nubes.",
+                "Completa La Cima Oltre le Nuvole.",
+                "Schließe Der Gipfel jenseits der Wolken ab.",
+            ),
+            "world_hq" => t(
+                lang,
+                self.description,
+                "Détruisez l'Horrible Machine et terminez Le Quartier Général Hoodlum.",
+                "Destruye la Máquina Horrible y completa El Cuartel General de los Hoodlums.",
+                "Distruggi la Macchina Orribile e completa Il Quartier Generale degli Hoodlum.",
+                "Zerstöre die schreckliche Maschine und schließe Das Hauptquartier der Hoodlums ab.",
+            ),
+            "beat_game" => t(
+                lang,
+                self.description,
+                "Vainquez Reflux au sommet de la Tour du Leptys et terminez Rayman 3.",
+                "Derrota a Reflux en la cima de la Torre del Leptys y completa Rayman 3.",
+                "Sconfiggi Reflux in cima alla Torre del Leptys e completa Rayman 3.",
+                "Besiege Reflux auf dem Turm des Leptys und schließe Rayman 3 ab.",
+            ),
+            "photo_snap" => t(
+                lang,
+                self.description,
+                "Prenez une photo en Mode Photo.",
+                "Toma una foto en el Modo Foto.",
+                "Scatta una foto in Modalità Foto.",
+                "Mache einen Schnappschuss im Fotomodus.",
+            ),
+            "classic_toggle" => t(
+                lang,
+                self.description,
+                "Basculez en direct entre les graphismes Remastered et Classique 2003.",
+                "Alterna en vivo entre los gráficos Remastered y Clásico 2003.",
+                "Passa in tempo reale dalla grafica Remastered a Classica 2003.",
+                "Wechsle live zwischen Remastered- und Klassisch-2003-Grafik.",
+            ),
+            _ => self.description,
+        }
+    }
+}
 
 pub fn find_by_event(event: &str) -> Option<&'static AchievementDef> {
     ACHIEVEMENTS.iter().find(|a| a.event == event)
@@ -1238,6 +1678,21 @@ mod tests {
                 "achievements.json missing title {}",
                 def.title
             );
+            assert!(
+                text.contains(&format!("\"description\": \"{}\"", def.description)),
+                "achievements.json missing description for {}",
+                def.event
+            );
+            for lang in crate::settings::Language::ALL {
+                let title = def.title_in(lang);
+                let desc = def.description_in(lang);
+                assert!(!title.is_empty(), "empty localized title for {} in {lang:?}", def.event);
+                assert!(!desc.is_empty(), "empty localized description for {} in {lang:?}", def.event);
+                if lang == crate::settings::Language::English {
+                    assert_eq!(title, def.title);
+                    assert_eq!(desc, def.description);
+                }
+            }
         }
         assert_eq!(ids.len(), 26);
     }

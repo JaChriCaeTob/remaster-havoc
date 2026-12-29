@@ -19,7 +19,9 @@ use super::theme::*;
 use crate::assets::{Assets, OriginalInfo, TextureSource};
 use crate::data::GameData;
 use crate::fonts::Role;
+use crate::i18n::t;
 use crate::rework::ExportReport;
+use crate::settings::Language;
 
 /// A texture: (archive index, entry index).
 type Item = (usize, usize);
@@ -69,9 +71,133 @@ fn font_sheet(path: &str) -> Option<Role> {
     FONT_SHEETS.iter().find(|(p, _)| p.eq_ignore_ascii_case(path)).map(|(_, r)| *r)
 }
 
-struct Status {
-    text: String,
-    error: bool,
+enum StatusKind {
+    Exporting(usize),
+    ExportDone {
+        written: usize,
+        kept: usize,
+        failed_count: usize,
+        first_failed: Option<String>,
+        target: PathBuf,
+    },
+    OpenFailed {
+        path: PathBuf,
+        err: String,
+    },
+    CreateFailed {
+        path: PathBuf,
+        err: String,
+    },
+}
+
+impl StatusKind {
+    fn format(&self, lang: Language) -> (String, bool) {
+        match self {
+            StatusKind::Exporting(n) => (
+                match lang {
+                    Language::English => format!("Exporting {n} textures…"),
+                    Language::French => format!("Exportation de {n} textures…"),
+                    Language::Spanish => format!("Exportando {n} texturas…"),
+                    Language::Italian => format!("Esportazione di {n} texture…"),
+                    Language::German => format!("Exportiere {n} Texturen…"),
+                },
+                false,
+            ),
+            StatusKind::ExportDone { written, kept, failed_count, first_failed, target } => {
+                let target_s = pretty_path(target);
+                let mut text = match (*written, lang) {
+                    (0, _) => t(
+                        lang,
+                        "Nothing new to export.",
+                        "Rien de nouveau à exporter.",
+                        "Nada nuevo para exportar.",
+                        "Niente di nuovo da esportare.",
+                        "Nichts Neues zum Exportieren.",
+                    )
+                    .to_owned(),
+                    (1, Language::English) => format!("Exported 1 texture to {target_s}."),
+                    (1, Language::French) => format!("1 texture exportée vers {target_s}."),
+                    (1, Language::Spanish) => format!("1 textura exportada a {target_s}."),
+                    (1, Language::Italian) => format!("1 texture esportata in {target_s}."),
+                    (1, Language::German) => format!("1 Textur nach {target_s} exportiert."),
+                    (n, Language::English) => format!("Exported {n} textures to {target_s}."),
+                    (n, Language::French) => format!("{n} textures exportées vers {target_s}."),
+                    (n, Language::Spanish) => format!("{n} texturas exportadas a {target_s}."),
+                    (n, Language::Italian) => format!("{n} texture esportate in {target_s}."),
+                    (n, Language::German) => format!("{n} Texturen nach {target_s} exportiert."),
+                };
+                if *kept > 0 {
+                    text += &match lang {
+                        Language::English => format!(" {kept} already in the rework folder, left as they are."),
+                        Language::French => format!(" {kept} déjà présentes dans le dossier rework, conservées."),
+                        Language::Spanish => format!(" {kept} ya estaban en la carpeta rework y se conservaron."),
+                        Language::Italian => format!(" {kept} già presenti nella cartella rework, mantenute."),
+                        Language::German => format!(" {kept} bereits im Rework-Ordner vorhanden, unverändert belassen."),
+                    };
+                }
+                if let Some(first) = first_failed {
+                    text += &match lang {
+                        Language::English => format!(" {failed_count} failed: {first}"),
+                        Language::French => format!(" {failed_count} échec(s) : {first}"),
+                        Language::Spanish => format!(" {failed_count} error(es): {first}"),
+                        Language::Italian => format!(" {failed_count} errore/i: {first}"),
+                        Language::German => format!(" {failed_count} fehlgeschlagen: {first}"),
+                    };
+                }
+                (text, *failed_count > 0)
+            }
+            StatusKind::OpenFailed { path, err } => {
+                let p = pretty_path(path);
+                let msg = match lang {
+                    Language::English => format!("Could not open {p}: {err}"),
+                    Language::French => format!("Impossible d'ouvrir {p} : {err}"),
+                    Language::Spanish => format!("No se pudo abrir {p}: {err}"),
+                    Language::Italian => format!("Impossibile aprire {p}: {err}"),
+                    Language::German => format!("{p} konnte nicht geöffnet werden: {err}"),
+                };
+                (msg, true)
+            }
+            StatusKind::CreateFailed { path, err } => {
+                let p = pretty_path(path);
+                let msg = match lang {
+                    Language::English => format!("Could not create {p}: {err}"),
+                    Language::French => format!("Impossible de créer {p} : {err}"),
+                    Language::Spanish => format!("No se pudo crear {p}: {err}"),
+                    Language::Italian => format!("Impossibile creare {p}: {err}"),
+                    Language::German => format!("{p} konnte nicht erstellt werden: {err}"),
+                };
+                (msg, true)
+            }
+        }
+    }
+}
+
+fn font_role_label(role: Role, lang: Language) -> &'static str {
+    match role {
+        Role::MenuTitle => t(lang, "Menu titles", "Titres des menus", "Títulos de menú", "Titoli menu", "Menütitel"),
+        Role::MenuText => t(lang, "Menu text", "Texte des menus", "Texto de menú", "Testo menu", "Menütext"),
+        Role::MenuTextBold => t(lang, "Menu text, bold", "Texte des menus (gras)", "Texto de menú (negrita)", "Testo menu (grassetto)", "Menütext (fett)"),
+        Role::GameText => t(lang, "Game text", "Texte en jeu", "Texto del juego", "Testo di gioco", "Spieltext"),
+        Role::SmallText => t(lang, "Small text", "Petit texte", "Texto pequeño", "Testo piccolo", "Kleiner Text"),
+        Role::Titles => t(lang, "Title images", "Titres en images", "Imágenes de título", "Immagini titolo", "Titelgrafiken"),
+    }
+}
+
+fn collection_group_label<'a>(group: &'a str, lang: Language) -> &'a str {
+    if group == "Interface" {
+        t(lang, "Interface", "Interface", "Interfaz", "Interfaccia", "Oberfläche")
+    } else {
+        group
+    }
+}
+
+fn collection_name_label<'a>(name: &'a str, lang: Language) -> &'a str {
+    match name {
+        "from text" => t(lang, "from text", "depuis le texte", "desde texto", "da testo", "aus Text"),
+        "loading screens" => t(lang, "loading screens", "écrans de chargement", "pantallas de carga", "schermate di caricamento", "Ladebildschirme"),
+        "(root)" => t(lang, "(root)", "(racine)", "(raíz)", "(radice)", "(Stamm)"),
+        other => other,
+    }
 }
 
 pub struct TextureViewer {
@@ -89,10 +215,10 @@ pub struct TextureViewer {
     pending: usize,
     images: HashMap<Key, (TextureHandle, Info)>,
     errors: HashMap<Key, String>,
-    export_tx: Sender<Status>,
-    export_rx: Receiver<Status>,
+    export_tx: Sender<StatusKind>,
+    export_rx: Receiver<StatusKind>,
     exporting: bool,
-    status: Option<Status>,
+    status: Option<StatusKind>,
 }
 
 impl TextureViewer {
@@ -234,30 +360,25 @@ impl TextureViewer {
             _ => rework.root().to_path_buf(),
         };
         self.exporting = true;
-        self.status = Some(Status { text: format!("Exporting {} textures…", items.len()), error: false });
+        self.status = Some(StatusKind::Exporting(items.len()));
         std::thread::spawn(move || {
             let mut report = ExportReport::default();
             for (a, e) in items {
                 rework.export_originals(&archives[a].0, &archives[a].1, [e], &mut report);
             }
-            let mut text = match report.written {
-                0 => "Nothing new to export.".to_owned(),
-                1 => format!("Exported 1 texture to {}.", pretty_path(&target)),
-                n => format!("Exported {n} textures to {}.", pretty_path(&target)),
-            };
-            if report.kept > 0 {
-                text += &format!(" {} already in the rework folder, left as they are.", report.kept);
-            }
-            if let Some(first) = report.failed.first() {
-                text += &format!(" {} failed: {first}", report.failed.len());
-            }
-            let _ = tx.send(Status { text, error: !report.failed.is_empty() });
+            let _ = tx.send(StatusKind::ExportDone {
+                written: report.written,
+                kept: report.kept,
+                failed_count: report.failed.len(),
+                first_failed: report.failed.first().cloned(),
+                target,
+            });
         });
     }
 
     fn open(&mut self, path: &Path) {
         if let Err(e) = open_path(path) {
-            self.status = Some(Status { text: format!("Could not open {}: {e}", pretty_path(path)), error: true });
+            self.status = Some(StatusKind::OpenFailed { path: path.to_path_buf(), err: e.to_string() });
         }
     }
 
@@ -270,31 +391,61 @@ impl TextureViewer {
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|_| std::fs::write(&file, crate::text::USER_FILE_TEMPLATE));
             if let Err(e) = made {
-                self.status = Some(Status { text: format!("Could not create {}: {e}", pretty_path(&file)), error: true });
+                self.status = Some(StatusKind::CreateFailed { path: file, err: e.to_string() });
                 return;
             }
         }
         self.open(&file);
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, lang: Language) {
         let p = current();
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
 
         let visible = self.visible_items();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Textures").font(display(40.0)).color(p.ink));
+            ui.label(
+                egui::RichText::new(t(lang, "Textures", "Textures", "Texturas", "Texture", "Texturen"))
+                    .font(display(40.0))
+                    .color(p.ink),
+            );
             ui.add_space(24.0);
-            ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name").desired_width(260.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text(t(lang, "Filter by name", "Filtrer par nom", "Filtrar por nombre", "Filtra per nome", "Nach Name filtern"))
+                    .desired_width(260.0),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Open rework folder").clicked() {
+                if ui
+                    .button(t(
+                        lang,
+                        "Open rework folder",
+                        "Ouvrir le dossier rework",
+                        "Abrir carpeta rework",
+                        "Apri cartella rework",
+                        "Rework-Ordner öffnen",
+                    ))
+                    .clicked()
+                {
                     let root = self.assets.rework.root().to_path_buf();
                     let _ = std::fs::create_dir_all(&root);
                     self.open(&root);
                 }
-                let count = if visible.len() == 1 { "1 texture".to_owned() } else { format!("{} textures", visible.len()) };
-                let button = egui::Button::new(format!("Export {count} for rework"));
+                let n = visible.len();
+                let btn_label = match (n, lang) {
+                    (1, Language::English) => "Export 1 texture for rework".to_owned(),
+                    (1, Language::French) => "Exporter 1 texture".to_owned(),
+                    (1, Language::Spanish) => "Exportar 1 textura".to_owned(),
+                    (1, Language::Italian) => "Esporta 1 texture".to_owned(),
+                    (1, Language::German) => "1 Textur exportieren".to_owned(),
+                    (_, Language::English) => format!("Export {n} textures for rework"),
+                    (_, Language::French) => format!("Exporter {n} textures"),
+                    (_, Language::Spanish) => format!("Exportar {n} texturas"),
+                    (_, Language::Italian) => format!("Esporta {n} texture"),
+                    (_, Language::German) => format!("{n} Texturen exportieren"),
+                };
+                let button = egui::Button::new(btn_label);
                 if ui.add_enabled(!self.exporting && !visible.is_empty(), button).clicked() {
                     self.export(visible.clone());
                 }
@@ -302,12 +453,22 @@ impl TextureViewer {
         });
         let problems: Vec<&String> = self.assets.texts.errors.iter().chain(&self.assets.fonts.errors).collect();
         let (text, color) = match (&self.status, problems.first()) {
-            (Some(s), _) => (s.text.clone(), if s.error { p.berry } else { p.accent }),
+            (Some(s), _) => {
+                let (msg, err) = s.format(lang);
+                (msg, if err { p.berry } else { p.accent })
+            }
             (None, Some(problem)) => (problem.to_string(), p.berry),
-            (None, None) => (
-                format!("Reworked textures replace the originals. Rework folder: {}", pretty_path(self.assets.rework.root())),
-                p.ink_muted,
-            ),
+            (None, None) => {
+                let root = pretty_path(self.assets.rework.root());
+                let msg = match lang {
+                    Language::English => format!("Reworked textures replace the originals. Rework folder: {root}"),
+                    Language::French => format!("Les textures modifiées remplacent les originales. Dossier rework : {root}"),
+                    Language::Spanish => format!("Las texturas editadas sustituyen a las originales. Carpeta rework: {root}"),
+                    Language::Italian => format!("Le texture modificate sostituiscono le originali. Cartella rework: {root}"),
+                    Language::German => format!("Überarbeitete Texturen ersetzen die Originale. Rework-Ordner: {root}"),
+                };
+                (msg, p.ink_muted)
+            }
         };
         ui.label(egui::RichText::new(text).color(color).font(body(14.0)));
         ui.add_space(8.0);
@@ -323,10 +484,10 @@ impl TextureViewer {
         let detail = egui::Rect::from_min_max(egui::pos2(grid_right + gap, area.min.y), area.max);
         let column = |r: egui::Rect| egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min));
 
-        ui.scope_builder(column(list), |ui| self.collection_list(ui, list_w));
-        ui.scope_builder(column(grid), |ui| self.grid(ui, &visible));
+        ui.scope_builder(column(list), |ui| self.collection_list(ui, list_w, lang));
+        ui.scope_builder(column(grid), |ui| self.grid(ui, &visible, lang));
         if let Some(sel) = self.selected {
-            ui.scope_builder(column(detail), |ui| self.detail(ui, sel));
+            ui.scope_builder(column(detail), |ui| self.detail(ui, sel, lang));
         }
         ui.advance_cursor_after_rect(area);
     }
@@ -342,7 +503,7 @@ impl TextureViewer {
             .collect()
     }
 
-    fn collection_list(&mut self, ui: &mut egui::Ui, width: f32) {
+    fn collection_list(&mut self, ui: &mut egui::Ui, width: f32, lang: Language) {
         let p = current();
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("collections").show(ui, |ui| {
@@ -353,10 +514,14 @@ impl TextureViewer {
                     if group.is_some() {
                         ui.add_space(10.0);
                     }
-                    ui.label(egui::RichText::new(&c.group).font(semibold(15.0)).color(p.ink_muted));
+                    ui.label(
+                        egui::RichText::new(collection_group_label(&c.group, lang))
+                            .font(semibold(15.0))
+                            .color(p.ink_muted),
+                    );
                     group = Some(&c.group);
                 }
-                let text = egui::RichText::new(format!("{}  {}", c.name, c.items.len()))
+                let text = egui::RichText::new(format!("{}  {}", collection_name_label(&c.name, lang), c.items.len()))
                     .color(if ci == self.current { p.accent } else { p.ink });
                 if ui.add(egui::Button::new(text).frame(false)).clicked() {
                     clicked = Some(ci);
@@ -369,7 +534,7 @@ impl TextureViewer {
         }
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui, items: &[Item]) {
+    fn grid(&mut self, ui: &mut egui::Ui, items: &[Item], lang: Language) {
         let cell = 132.0;
         let cols = ((ui.available_width() / (cell + 12.0)) as usize).max(1);
         let rows = items.len().div_ceil(cols);
@@ -377,7 +542,7 @@ impl TextureViewer {
             for row in range {
                 ui.horizontal(|ui| {
                     for &item in items.iter().skip(row * cols).take(cols) {
-                        self.tile(ui, item, cell);
+                        self.tile(ui, item, cell, lang);
                     }
                 });
                 ui.add_space(4.0);
@@ -385,7 +550,7 @@ impl TextureViewer {
         });
     }
 
-    fn tile(&mut self, ui: &mut egui::Ui, item: Item, cell: f32) {
+    fn tile(&mut self, ui: &mut egui::Ui, item: Item, cell: f32, lang: Language) {
         let p = current();
         let key = Key { item, full: false, original: false };
         self.request(key);
@@ -404,9 +569,9 @@ impl TextureViewer {
         }
         let path = &self.entry(&item).path;
         let badge = match self.source(item) {
-            TextureSource::Reworked => Some(("reworked", p.accent, p.on_accent)),
-            TextureSource::Text => Some(("from text", p.ink, p.bg)),
-            TextureSource::Original => font_sheet(path).map(|_| ("font sheet", p.ink_muted, p.bg)),
+            TextureSource::Reworked => Some((t(lang, "reworked", "modifiée", "editada", "modificata", "ersetzt"), p.accent, p.on_accent)),
+            TextureSource::Text => Some((t(lang, "from text", "texte", "texto", "testo", "Text"), p.ink, p.bg)),
+            TextureSource::Original => font_sheet(path).map(|_| (t(lang, "font sheet", "police", "fuente", "font", "Schrift"), p.ink_muted, p.bg)),
         };
         if let Some((label, color, fg)) = badge {
             let galley = painter.layout_no_wrap(label.to_owned(), semibold(12.0), fg);
@@ -429,7 +594,7 @@ impl TextureViewer {
         }
     }
 
-    fn detail(&mut self, ui: &mut egui::Ui, item: Item) {
+    fn detail(&mut self, ui: &mut egui::Ui, item: Item, lang: Language) {
         let p = current();
         let entry = self.entry(&item).clone();
         let source = self.source(item);
@@ -438,13 +603,13 @@ impl TextureViewer {
         ui.label(egui::RichText::new(&entry.path).color(p.ink_muted).font(body(14.0)));
         ui.add_space(6.0);
         let replaced = match source {
-            TextureSource::Reworked => Some("Reworked"),
-            TextureSource::Text => Some("From text"),
+            TextureSource::Reworked => Some(t(lang, "Reworked", "Modifiée", "Editada", "Modificata", "Ersetzt")),
+            TextureSource::Text => Some(t(lang, "From text", "Depuis le texte", "Desde texto", "Da testo", "Aus Text")),
             TextureSource::Original => None,
         };
         if let Some(label) = replaced {
             let mut original = self.show_original;
-            segmented(ui, &mut original, &[(label, false), ("Original", true)]);
+            segmented(ui, &mut original, &[(label, false), (t(lang, "Original", "Original", "Original", "Originale", "Original"), true)]);
             self.show_original = original;
             ui.add_space(6.0);
         }
@@ -468,19 +633,41 @@ impl TextureViewer {
                 match info.source {
                     TextureSource::Original => {
                         let format = match o.format {
-                            gf::GfFormat::Rgb888 => "24-bit colour",
-                            gf::GfFormat::Argb8888 => "32-bit colour with alpha",
-                            gf::GfFormat::Rgb565 => "16-bit colour",
-                            gf::GfFormat::Argb4444 => "16-bit colour with alpha",
+                            gf::GfFormat::Rgb888 => t(lang, "24-bit colour", "couleur 24 bits", "color de 24 bits", "colore 24 bit", "24-Bit-Farbe"),
+                            gf::GfFormat::Argb8888 => t(lang, "32-bit colour with alpha", "couleur 32 bits avec alpha", "color de 32 bits con alfa", "colore 32 bit con alfa", "32-Bit-Farbe mit Alpha"),
+                            gf::GfFormat::Rgb565 => t(lang, "16-bit colour", "couleur 16 bits", "color de 16 bits", "colore 16 bit", "16-Bit-Farbe"),
+                            gf::GfFormat::Argb4444 => t(lang, "16-bit colour with alpha", "couleur 16 bits avec alpha", "color de 16 bits con alfa", "colore 16 bit con alfa", "16-Bit-Farbe mit Alpha"),
                         };
-                        let levels = if o.levels == 1 { "1 mip level".to_owned() } else { format!("{} mip levels", o.levels) };
+                        let levels = if o.levels == 1 {
+                            t(lang, "1 mip level", "1 niveau mip", "1 nivel mip", "1 livello mip", "1 Mip-Stufe").to_owned()
+                        } else {
+                            format!(
+                                "{} {}",
+                                o.levels,
+                                t(lang, "mip levels", "niveaux mip", "niveles mip", "livelli mip", "Mip-Stufen")
+                            )
+                        };
                         ui.label(format!("{} × {}, {format}, {levels}", o.width, o.height));
                     }
                     TextureSource::Reworked => {
-                        ui.label(format!("{} × {}, reworked (original {} × {})", info.width, info.height, o.width, o.height));
+                        let line = match lang {
+                            Language::English => format!("{} × {}, reworked (original {} × {})", info.width, info.height, o.width, o.height),
+                            Language::French => format!("{} × {}, modifiée (original {} × {})", info.width, info.height, o.width, o.height),
+                            Language::Spanish => format!("{} × {}, editada (original {} × {})", info.width, info.height, o.width, o.height),
+                            Language::Italian => format!("{} × {}, modificata (originale {} × {})", info.width, info.height, o.width, o.height),
+                            Language::German => format!("{} × {}, ersetzt (Original {} × {})", info.width, info.height, o.width, o.height),
+                        };
+                        ui.label(line);
                     }
                     TextureSource::Text => {
-                        ui.label(format!("{} × {}, from text (original {} × {})", info.width, info.height, o.width, o.height));
+                        let line = match lang {
+                            Language::English => format!("{} × {}, from text (original {} × {})", info.width, info.height, o.width, o.height),
+                            Language::French => format!("{} × {}, générée depuis texte (original {} × {})", info.width, info.height, o.width, o.height),
+                            Language::Spanish => format!("{} × {}, desde texto (original {} × {})", info.width, info.height, o.width, o.height),
+                            Language::Italian => format!("{} × {}, da testo (originale {} × {})", info.width, info.height, o.width, o.height),
+                            Language::German => format!("{} × {}, aus Text (Original {} × {})", info.width, info.height, o.width, o.height),
+                        };
+                        ui.label(line);
                     }
                 }
             }
@@ -488,45 +675,94 @@ impl TextureViewer {
                 ui.colored_label(p.berry, e);
             }
             _ => {
-                ui.label(egui::RichText::new("Decoding…").color(p.ink_muted));
+                ui.label(
+                    egui::RichText::new(t(lang, "Decoding…", "Décodage…", "Decodificando…", "Decodifica…", "Dekodiere…"))
+                        .color(p.ink_muted),
+                );
             }
         }
         if let (TextureSource::Text, Some(def)) = (source, self.assets.texts.get(&entry.path)) {
             let font = self.assets.fonts.get(def.font);
-            ui.label(
-                egui::RichText::new(format!("“{}” in the {} font", def.text.replace('\n', " "), def.font.label().to_lowercase()))
-                    .color(p.ink_muted),
-            );
+            let txt = def.text.replace('\n', " ");
+            let role_s = font_role_label(def.font, lang).to_lowercase();
+            let line = match lang {
+                Language::English => format!("“{txt}” in the {role_s} font"),
+                Language::French => format!("« {txt} » avec la police {role_s}"),
+                Language::Spanish => format!("«{txt}» con la fuente {role_s}"),
+                Language::Italian => format!("«{txt}» con il font {role_s}"),
+                Language::German => format!("„{txt}“ in der Schriftart {role_s}"),
+            };
+            ui.label(egui::RichText::new(line).color(p.ink_muted));
             if let crate::fonts::Source::File(path) = &font.source {
                 let shown = path.strip_prefix(self.assets.rework.root()).unwrap_or(path);
-                ui.label(egui::RichText::new(format!("Font file: {}", shown.display())).color(p.ink_muted).font(body(13.0)));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: {}",
+                        t(lang, "Font file", "Fichier police", "Archivo de fuente", "File font", "Schriftdatei"),
+                        shown.display()
+                    ))
+                    .color(p.ink_muted)
+                    .font(body(13.0)),
+                );
             }
         }
         if let (TextureSource::Original, Some(role)) = (source, font_sheet(&entry.path)) {
-            ui.label(
-                egui::RichText::new(format!(
-                    "A bitmap font. The engine draws this text with the {} font instead; change it on the Fonts page.",
-                    role.label().to_lowercase()
-                ))
-                .color(p.ink_muted),
-            );
+            let role_s = font_role_label(role, lang).to_lowercase();
+            let msg = match lang {
+                Language::English => format!("A bitmap font. The engine draws this text with the {role_s} font instead; change it on the Fonts page."),
+                Language::French => format!("Police bitmap. Le moteur utilise la police {role_s} à la place ; modifiez-la sur la page Polices."),
+                Language::Spanish => format!("Fuente bitmap. El motor dibuja este texto con la fuente {role_s}; cámbiala en la página Fuentes."),
+                Language::Italian => format!("Font bitmap. Il motore disegna questo testo con il font {role_s}; cambialo nella pagina Font."),
+                Language::German => format!("Bitmap-Schrift. Die Engine nutzt stattdessen die Schriftart {role_s}; änderbar auf der Schriften-Seite."),
+            };
+            ui.label(egui::RichText::new(msg).color(p.ink_muted));
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if source == TextureSource::Text && ui.button("Edit text").clicked() {
+            if source == TextureSource::Text
+                && ui
+                    .button(t(lang, "Edit text", "Modifier le texte", "Editar texto", "Modifica testo", "Text bearbeiten"))
+                    .clicked()
+            {
                 self.edit_text_entries();
             }
-            if source != TextureSource::Reworked && ui.add_enabled(!self.exporting, egui::Button::new("Export original for rework")).clicked() {
+            if source != TextureSource::Reworked
+                && ui
+                    .add_enabled(
+                        !self.exporting,
+                        egui::Button::new(t(
+                            lang,
+                            "Export original for rework",
+                            "Exporter l'original",
+                            "Exportar original",
+                            "Esporta originale",
+                            "Original exportieren",
+                        )),
+                    )
+                    .clicked()
+            {
                 self.export(vec![item]);
             }
-            if source == TextureSource::Reworked && ui.button("Open folder").clicked() {
+            if source == TextureSource::Reworked
+                && ui
+                    .button(t(lang, "Open folder", "Ouvrir le dossier", "Abrir carpeta", "Apri cartella", "Ordner öffnen"))
+                    .clicked()
+            {
                 let dir = rework_path.parent().map(Path::to_path_buf).unwrap_or_default();
                 self.open(&dir);
             }
         });
         if source != TextureSource::Text {
             let shown = rework_path.strip_prefix(self.assets.rework.root()).unwrap_or(&rework_path);
-            ui.label(egui::RichText::new(format!("Rework file: {}", shown.display())).color(p.ink_muted).font(body(13.0)));
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}: {}",
+                    t(lang, "Rework file", "Fichier rework", "Archivo rework", "File rework", "Rework-Datei"),
+                    shown.display()
+                ))
+                .color(p.ink_muted)
+                .font(body(13.0)),
+            );
         }
     }
 }

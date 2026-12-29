@@ -19,6 +19,8 @@ use r3_data::level::memory::Ptr;
 use r3_sim::{campaign, CineComboHud, HudSnapshot, StatUpdateEvent, StatUpdateKind, TextAlign};
 
 use crate::hud_classic::{self, ClassicHudAnim, ClassicHudTextures};
+use crate::i18n::{self, t};
+use crate::settings::Language;
 use crate::ui::theme::{ACCENT, BERRY, EMERALD, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
 
 /// How long an in-game collectible/secret stat-update popup remains visible.
@@ -63,6 +65,7 @@ pub fn draw(
     sprite_textures: &HashMap<Ptr, egui::TextureHandle>,
     view_proj: Option<Mat4>,
     classic: Option<(&ClassicHudTextures, &ClassicHudAnim)>,
+    lang: Language,
 ) {
     // 0. Floating 3D world-space score popups (`LaunchAGO(10027)`) projected to screen.
     if let Some(vp) = view_proj {
@@ -83,13 +86,13 @@ pub fn draw(
         if let Some((ctex, canim)) = classic {
             hud_classic::draw_classic_gameplay_hud(painter, screen, hud, canim, ctex);
         } else {
-            draw_health_bar(painter, screen, hud);
-            draw_powerup_bar(painter, screen, hud);
+            draw_health_bar(painter, screen, hud, lang);
+            draw_powerup_bar(painter, screen, hud, lang);
             if hud.boss_name.is_none() {
                 draw_bonus_gauge(painter, screen, hud);
             }
-            draw_boss_bar(painter, screen, hud);
-            draw_score_and_cages(painter, screen, hud);
+            draw_boss_bar(painter, screen, hud, lang);
+            draw_score_and_cages(painter, screen, hud, lang);
         }
     }
 
@@ -102,7 +105,7 @@ pub fn draw(
             if let Some((ctex, _)) = classic {
                 hud_classic::draw_classic_cine_combo_hud(painter, screen, safe, combo, ctex);
             } else {
-                draw_cine_combo_hud(painter, screen, combo);
+                draw_cine_combo_hud(painter, screen, combo, lang);
             }
         }
     }
@@ -190,15 +193,29 @@ pub fn draw(
         let a = (saved_toast_alpha.clamp(0.0, 1.0) * 235.0) as u8;
         let bg = Color32::from_rgba_unmultiplied(NIGHT_DEEP.r(), NIGHT_DEEP.g(), NIGHT_DEEP.b(), (a as f32 * 0.8) as u8);
         let fg = Color32::from_rgba_unmultiplied(ACCENT.r(), ACCENT.g(), ACCENT.b(), a);
-        let pill = Rect::from_min_size(Pos2::new(screen.max.x - 168.0, bottom_right_y), Vec2::new(148.0, 28.0));
+        let saved_lbl = t(
+            lang,
+            "Progress saved",
+            "Progression sauvegardée",
+            "Progreso guardado",
+            "Progressi salvati",
+            "Fortschritt gespeichert",
+        );
+        let galley = painter.layout_no_wrap(saved_lbl.to_owned(), body(13.0), fg);
+        let pill_w = (galley.size().x + 28.0).max(148.0);
+        let pill = Rect::from_min_size(Pos2::new(screen.max.x - pill_w - 20.0, bottom_right_y), Vec2::new(pill_w, 28.0));
         painter.rect_filled(pill, CornerRadius::same(14), bg);
-        painter.text(pill.center(), Align2::CENTER_CENTER, "Progress saved", body(13.0), fg);
+        painter.text(pill.center(), Align2::CENTER_CENTER, saved_lbl, body(13.0), fg);
         bottom_right_y -= 36.0;
     }
 
     // 3b. Cutscene / intro flight skip prompt.
     if let Some((skipping, prompt)) = skip_hint {
-        let label = if skipping { "Skipping…" } else { prompt };
+        let label = if skipping {
+            t(lang, "Skipping…", "Passage…", "Saltando…", "Salto…", "Überspringe…")
+        } else {
+            prompt
+        };
         let galley = painter.layout_no_wrap(label.to_owned(), semibold(12.5), MIST);
         let width = (galley.size().x + 28.0).max(112.0);
         let bg = if skipping {
@@ -237,7 +254,7 @@ fn safe_16_9_rect(screen: Rect) -> Rect {
     }
 }
 
-fn draw_cine_combo_hud(painter: &egui::Painter, screen: Rect, combo: CineComboHud) {
+fn draw_cine_combo_hud(painter: &egui::Painter, screen: Rect, combo: CineComboHud, lang: Language) {
     let safe = safe_16_9_rect(screen);
     let scale = (combo.scale / 20.0).clamp(0.65, 2.5);
     let w = 248.0 * scale;
@@ -257,10 +274,12 @@ fn draw_cine_combo_hud(painter: &egui::Painter, screen: Rect, combo: CineComboHu
     painter.rect_stroke(card, rounding, Stroke::new(if combo.pulsing { 2.5 } else { 1.5 }, border), egui::StrokeKind::Inside);
 
     let pad_x = 12.0 * scale;
+    let score_lbl = t(lang, "SCORE", "SCORE", "PUNTOS", "PUNTI", "PUNKTE");
+    let combo_lbl = t(lang, "COMBO", "COMBO", "COMBO", "COMBO", "KOMBO");
     painter.text(
         Pos2::new(card.min.x + pad_x, card.min.y + 13.0 * scale),
         Align2::LEFT_CENTER,
-        "SCORE",
+        score_lbl,
         semibold((11.0 * scale).clamp(11.0, 22.0)),
         LILAC,
     );
@@ -295,9 +314,9 @@ fn draw_cine_combo_hud(painter: &egui::Painter, screen: Rect, combo: CineComboHu
 
     if combo.combo_active {
         let badge = if combo.combo_points > 0.5 {
-            format!("COMBO  +{}", combo.combo_points.round() as i32)
+            format!("{combo_lbl}  +{}", combo.combo_points.round() as i32)
         } else {
-            "COMBO".to_owned()
+            combo_lbl.to_owned()
         };
         painter.text(
             Pos2::new(card.center().x, card.max.y - 11.0 * scale),
@@ -309,7 +328,7 @@ fn draw_cine_combo_hud(painter: &egui::Painter, screen: Rect, combo: CineComboHu
     }
 }
 
-fn draw_health_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
+fn draw_health_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, lang: Language) {
     if hud.hp_max <= 0 {
         return;
     }
@@ -339,9 +358,19 @@ fn draw_health_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     );
 
     let (title, title_col) = if hud.hp_extending {
-        ("LIFE EXTENDED!", Color32::from_rgb(255, 226, 112))
+        (
+            t(
+                lang,
+                "LIFE EXTENDED!",
+                "VIE AUGMENTÉE !",
+                "¡VIDA AMPLIADA!",
+                "VITA ESTESA!",
+                "LEBEN ERWEITERT!",
+            ),
+            Color32::from_rgb(255, 226, 112),
+        )
     } else {
-        ("HEALTH", LILAC)
+        (t(lang, "HEALTH", "SANTÉ", "SALUD", "SALUTE", "LEBEN"), LILAC)
     };
     painter.text(
         Pos2::new(card.min.x + 12.0, card.min.y + 11.0),
@@ -375,18 +404,33 @@ fn draw_health_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     }
 }
 
-fn draw_powerup_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
+fn draw_powerup_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, lang: Language) {
     let Some(kind) = hud.powerup_kind else { return };
     if hud.powerup_fill <= 0.001 {
         return;
     }
     let (label, accent) = match kind {
-        0 => ("VORTEX", Color32::from_rgb(76, 224, 132)),
-        1 => ("THROTTLE COPTER", Color32::from_rgb(252, 174, 48)),
-        2 => ("LOCKJAW", Color32::from_rgb(76, 172, 255)),
-        3 => ("SHOCK ROCKET", Color32::from_rgb(255, 118, 44)),
-        4 => ("HEAVY METAL FIST", Color32::from_rgb(236, 78, 82)),
-        _ => ("POWERUP", ACCENT),
+        0 => (
+            t(lang, "VORTEX", "TOURBILLON", "TORBELLINO", "VORTICE", "WIRBELWIND"),
+            Color32::from_rgb(76, 224, 132),
+        ),
+        1 => (
+            t(lang, "THROTTLE COPTER", "HÉLICE", "HELICÓPTERO", "ELICOTTERO", "HELIKOPTER"),
+            Color32::from_rgb(252, 174, 48),
+        ),
+        2 => (
+            t(lang, "LOCKJAW", "GRAPPIN", "GARRA", "CHELA", "KLAMMERFAUST"),
+            Color32::from_rgb(76, 172, 255),
+        ),
+        3 => (
+            t(lang, "SHOCK ROCKET", "ROQUETTE", "COHETE", "RAZZO", "SCHOCKRAKETE"),
+            Color32::from_rgb(255, 118, 44),
+        ),
+        4 => (
+            t(lang, "HEAVY METAL FIST", "POING DE FER", "PUÑO DE HIERRO", "PUGNO DI FERRO", "EISENFAUST"),
+            Color32::from_rgb(236, 78, 82),
+        ),
+        _ => (t(lang, "POWERUP", "POUVOIR", "PODER", "POTERE", "POWER-UP"), ACCENT),
     };
     let ratio = hud.powerup_fill.clamp(0.0, 1.0);
     let pad = 22.0;
@@ -417,11 +461,24 @@ fn draw_powerup_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
     painter.rect_filled(fill, CornerRadius::same(5), accent);
 }
 
-fn draw_boss_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
-    let Some(name) = &hud.boss_name else { return };
+fn draw_boss_bar(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, lang: Language) {
+    let Some(raw_name) = &hud.boss_name else { return };
     if hud.boss_hp_max <= 0 || hud.boss_hp <= 0 {
         return;
     }
+    let name: &str = match raw_name.as_str() {
+        "Master Kaag" => t(lang, "Master Kaag", "Maître Kaag", "Maestro Kaag", "Maestro Kaag", "Meister Kaag"),
+        "Count Razoff" => t(lang, "Count Razoff", "Comte Razoff", "Conde Razoff", "Conte Razoff", "Graf Razoff"),
+        "Hoodlum Airship" => t(
+            lang,
+            "Hoodlum Airship",
+            "Dirigeable Hoodlum",
+            "Dirigible Hoodlum",
+            "Dirigibile Hoodlum",
+            "Hoodlum-Luftschiff",
+        ),
+        other => other,
+    };
     let ratio = (hud.boss_hp as f32 / hud.boss_hp_max as f32).clamp(0.0, 1.0);
     let w = (screen.width() * 0.34).clamp(280.0, 420.0);
     let cx = screen.center().x;
@@ -513,7 +570,7 @@ fn draw_score_popups(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, v
     }
 }
 
-fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot) {
+fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot, lang: Language) {
     let pad = 22.0;
     let w = 196.0;
     let show_combo = hud.combo_active || hud.combo_points > 0;
@@ -530,7 +587,7 @@ fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot
     painter.text(
         Pos2::new(card.min.x + 12.0, card.min.y + 14.0),
         Align2::LEFT_CENTER,
-        "SCORE",
+        t(lang, "SCORE", "SCORE", "PUNTOS", "PUNTI", "PUNKTE"),
         semibold(11.0),
         LILAC,
     );
@@ -545,7 +602,7 @@ fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot
     painter.text(
         Pos2::new(card.min.x + 12.0, card.min.y + 34.0),
         Align2::LEFT_CENTER,
-        "CAGES",
+        t(lang, "CAGES", "CAGES", "JAULAS", "GABBIE", "KÄFIGE"),
         semibold(11.0),
         LILAC,
     );
@@ -562,14 +619,14 @@ fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot
         painter.text(
             Pos2::new(card.min.x + 12.0, card.min.y + 55.0),
             Align2::LEFT_CENTER,
-            "COMBO",
+            t(lang, "COMBO", "COMBO", "COMBO", "COMBO", "KOMBO"),
             semibold(11.5),
             gold,
         );
         let right_text = if hud.combo_points > 0 {
             format!("+{}", hud.combo_points)
         } else {
-            "CHAIN!".to_owned()
+            t(lang, "CHAIN!", "CHAÎNE !", "¡CADENA!", "CATENA!", "KETTE!").to_owned()
         };
         painter.text(
             Pos2::new(card.max.x - 12.0, card.min.y + 55.0),
@@ -696,6 +753,7 @@ pub fn draw_secret_finder_guides(
     focus_pos: glam::Vec3,
     view_proj: Mat4,
     time: f32,
+    lang: Language,
 ) {
     if targets.is_empty() {
         return;
@@ -728,10 +786,26 @@ pub fn draw_secret_finder_guides(
     let safe_on = screen.shrink(46.0);
     let on_screen = !behind && ndc.z > 0.0 && ndc.z < 1.0 && safe_on.contains(Pos2::new(sx, sy));
     let meters = dist.round().max(1.0) as i32;
+    let kind_label = match closest.kind {
+        crate::render::outline::SecretFinderKind::Matuvu => "Matuvu",
+        crate::render::outline::SecretFinderKind::Tribelle => "Tribelle",
+        crate::render::outline::SecretFinderKind::Cage => t(
+            lang,
+            "Teensie Cage",
+            "Cage de Ptizêtre",
+            "Jaula de Diminuto",
+            "Gabbia di Teens",
+            "Kleinling-Käfig",
+        ),
+        crate::render::outline::SecretFinderKind::Secret => {
+            t(lang, "Secret", "Secret", "Secreto", "Segreto", "Geheimnis")
+        }
+    };
+    let left_lbl = t(lang, "left", "restants", "restantes", "rimasti", "übrig");
     let label = if targets.len() > 1 {
-        format!("{} · {}m ({} left)", closest.kind.label(), meters, targets.len())
+        format!("{kind_label} · {meters}m ({} {left_lbl})", targets.len())
     } else {
-        format!("{} · {}m", closest.kind.label(), meters)
+        format!("{kind_label} · {meters}m")
     };
 
     if on_screen {
@@ -935,6 +1009,7 @@ pub fn draw_stat_popups(
     playing: bool,
     cinemascope: bool,
     classic_hud: bool,
+    lang: Language,
 ) {
     if popups.is_empty() {
         return;
@@ -980,10 +1055,54 @@ pub fn draw_stat_popups(
         let ev = &popup.event;
         let stage_complete = ev.stage_total > 0 && ev.stage_found >= ev.stage_total;
         let (headline, base_accent, plural) = match ev.kind {
-            StatUpdateKind::Matuvu => ("MATUVU SPOTTED", Color32::from_rgb(0x4c, 0xe0, 0xb3), "Matuvus"),
-            StatUpdateKind::Secret => ("SECRET FOUND", Color32::from_rgb(0xff, 0x9b, 0x54), "Secrets"),
-            StatUpdateKind::Tribelle => ("TRIBELLE CAUGHT", Color32::from_rgb(0xd8, 0x84, 0xff), "Tribelles"),
-            StatUpdateKind::Cage => ("CAGE FREED", Color32::from_rgb(0xff, 0xc8, 0x45), "Cages"),
+            StatUpdateKind::Matuvu => (
+                t(
+                    lang,
+                    "MATUVU SPOTTED",
+                    "MATUVU REPÉRÉ",
+                    "MATUVU AVISTADO",
+                    "MATUVU AVVISTATO",
+                    "MATUVU ENTDECKT",
+                ),
+                Color32::from_rgb(0x4c, 0xe0, 0xb3),
+                t(lang, "Matuvus", "Matuvus", "Matuvus", "Matuvu", "Matuvus"),
+            ),
+            StatUpdateKind::Secret => (
+                t(
+                    lang,
+                    "SECRET FOUND",
+                    "SECRET DÉCOUVERT",
+                    "SECRETO DESCUBIERTO",
+                    "SEGRETO SCOPERTO",
+                    "GEHEIMNIS ENTDECKT",
+                ),
+                Color32::from_rgb(0xff, 0x9b, 0x54),
+                t(lang, "Secrets", "Secrets", "Secretos", "Segreti", "Geheimnisse"),
+            ),
+            StatUpdateKind::Tribelle => (
+                t(
+                    lang,
+                    "TRIBELLE CAUGHT",
+                    "TRIBELLE ATTRAPÉE",
+                    "TRIBELLE ATRAPADA",
+                    "TRIBELLE CATTURATA",
+                    "TRIBELLE GEFANGEN",
+                ),
+                Color32::from_rgb(0xd8, 0x84, 0xff),
+                t(lang, "Tribelles", "Tribelles", "Tribelles", "Tribelle", "Tribelles"),
+            ),
+            StatUpdateKind::Cage => (
+                t(
+                    lang,
+                    "CAGE FREED",
+                    "CAGE LIBÉRÉE",
+                    "JAULA LIBERADA",
+                    "GABBIA LIBERATA",
+                    "KÄFIG BEFREIT",
+                ),
+                Color32::from_rgb(0xff, 0xc8, 0x45),
+                t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"),
+            ),
         };
         let accent = if stage_complete { EMERALD } else { base_accent };
         // Brief arrival highlight pulse over the first 0.75s.
@@ -1074,10 +1193,11 @@ pub fn draw_stat_popups(
 
         // Middle row: stage title on left + overall campaign total on right (never overlaps).
         let stage_title = campaign::find_stage(&ev.stage_id)
-            .map(|(_, _, st)| st.title)
+            .map(|(_, _, st)| i18n::stage_title(st.id, st.title, lang))
             .unwrap_or(ev.stage_id.as_str());
+        let all_found = t(lang, "All found", "Tous trouvés", "Todos hallados", "Tutti trovati", "Alle gefunden");
         let total_label = if stage_complete {
-            format!("All found · {}/{}", ev.campaign_found, ev.campaign_total)
+            format!("{all_found} · {}/{}", ev.campaign_found, ev.campaign_total)
         } else {
             format!("{}/{} {plural}", ev.campaign_found, ev.campaign_total)
         };
@@ -1141,18 +1261,41 @@ pub fn draw_stat_popups(
 
 /// Draws celebratory standalone Achievement Unlocked toasts cleanly centered near
 /// the bottom of the screen (automatically skipped when RecompLauncher sends `quiet`).
+#[allow(dead_code)]
 pub fn draw_achievement_toasts(
     painter: &egui::Painter,
     screen: Rect,
     toasts: &[crate::achievements::AchievementToast],
 ) {
+    draw_achievement_toasts_in(painter, screen, toasts, Language::English);
+}
+
+/// Draws celebratory standalone Achievement Unlocked toasts localized in `lang`
+/// cleanly centered near the bottom of the screen (automatically skipped when
+/// RecompLauncher sends `quiet`).
+pub fn draw_achievement_toasts_in(
+    painter: &egui::Painter,
+    screen: Rect,
+    toasts: &[crate::achievements::AchievementToast],
+    lang: Language,
+) {
     if toasts.is_empty() {
         return;
     }
-    let card_w = 388.0f32.min((screen.width() - 36.0).max(260.0));
+    let max_card_w = (screen.width() - 36.0).max(260.0);
+    let min_card_w = 388.0f32.min(max_card_w);
     let card_h = 74.0;
     let gap = 10.0;
     let mut bottom_y = screen.max.y - 34.0;
+    let unlocked_hdr = t(
+        lang,
+        "ACHIEVEMENT UNLOCKED",
+        "SUCCÈS DÉBLOQUÉ",
+        "LOGRO DESBLOQUEADO",
+        "OBIETTIVO SBLOCCATO",
+        "ERFOLG FREIGESCHALTET",
+    );
+    let pts_lbl = t(lang, "PTS", "PTS", "PTS", "PT", "PKT");
 
     for toast in toasts.iter().rev() {
         let elapsed = toast.spawned.elapsed().as_secs_f32();
@@ -1166,10 +1309,10 @@ pub fn draw_achievement_toasts(
         if alpha <= 0.01 {
             continue;
         }
-        let slide_y = (1.0 - ease_in) * 28.0 + (1.0 - fade_out) * 14.0;
-        let x = screen.center().x - card_w * 0.5;
-        let y = bottom_y - card_h + slide_y;
-        let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+
+        let header = format!("{unlocked_hdr}  ·  +{} {pts_lbl}", toast.def.points);
+        let title_str = toast.def.title_in(lang);
+        let desc_str = toast.def.description_in(lang);
 
         let gold = Color32::from_rgb(0xff, 0xc8, 0x45);
         let accent = if toast.def.bonus {
@@ -1177,6 +1320,17 @@ pub fn draw_achievement_toasts(
         } else {
             gold
         };
+        let hdr_g = painter.layout_no_wrap(header, semibold(11.0), accent.gamma_multiply(alpha));
+        let title_g = painter.layout_no_wrap(title_str.to_owned(), semibold(16.0), MIST.gamma_multiply(alpha));
+        let desc_g = painter.layout_no_wrap(desc_str.to_owned(), body(12.2), LILAC.gamma_multiply(0.92 * alpha));
+        let needed_w = 14.0 + 42.0 + 12.0 + hdr_g.size().x.max(title_g.size().x).max(desc_g.size().x) + 18.0;
+        let card_w = needed_w.clamp(min_card_w, max_card_w.min(580.0));
+
+        let slide_y = (1.0 - ease_in) * 28.0 + (1.0 - fade_out) * 14.0;
+        let x = screen.center().x - card_w * 0.5;
+        let y = bottom_y - card_h + slide_y;
+        let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+
         let flash = (1.0 - (elapsed / 0.85).clamp(0.0, 1.0)).powi(2);
         let bg = Color32::from_rgba_unmultiplied(18, 14, 34, (232.0 * alpha).round() as u8);
         let border = accent.gamma_multiply(((0.60 + 0.40 * flash) * alpha).clamp(0.0, 1.0));
@@ -1214,28 +1368,9 @@ pub fn draw_achievement_toasts(
         }
 
         let text_x = icon_rect.max.x + 12.0;
-        let header = format!("ACHIEVEMENT UNLOCKED  ·  +{} PTS", toast.def.points);
-        painter.text(
-            Pos2::new(text_x, card.min.y + 11.0),
-            Align2::LEFT_TOP,
-            header,
-            semibold(11.0),
-            accent.gamma_multiply(alpha),
-        );
-        painter.text(
-            Pos2::new(text_x, card.min.y + 27.0),
-            Align2::LEFT_TOP,
-            toast.def.title,
-            semibold(16.0),
-            MIST.gamma_multiply(alpha),
-        );
-        painter.text(
-            Pos2::new(text_x, card.min.y + 48.0),
-            Align2::LEFT_TOP,
-            toast.def.description,
-            body(12.2),
-            LILAC.gamma_multiply(0.92 * alpha),
-        );
+        painter.galley(Pos2::new(text_x, card.min.y + 11.0), hdr_g, accent.gamma_multiply(alpha));
+        painter.galley(Pos2::new(text_x, card.min.y + 27.0), title_g, MIST.gamma_multiply(alpha));
+        painter.galley(Pos2::new(text_x, card.min.y + 48.0), desc_g, LILAC.gamma_multiply(0.92 * alpha));
 
         bottom_y -= card_h + gap;
     }
@@ -1385,7 +1520,8 @@ mod tests {
         hud.combo_points = 500;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
-            draw_stat_popups(painter, screen, &popups, &hud, true, false, false);
+            draw_stat_popups(painter, screen, &popups, &hud, true, false, false, Language::English);
+            draw_stat_popups(painter, screen, &popups, &hud, true, false, false, Language::German);
         });
         assert!(!out.shapes.is_empty(), "stat popups must emit painted HUD shapes");
         out.textures_delta.clear();

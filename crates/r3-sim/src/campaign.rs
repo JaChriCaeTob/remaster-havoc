@@ -86,7 +86,7 @@ pub const TOTAL_CAMPAIGN_MATUVUS: usize = 40;
 pub const TOTAL_CAMPAIGN_TRIBELLES: usize = 13;
 
 /// Total number of tracked optional secret rooms / secret-jingle puzzles across all 9 worlds.
-pub const TOTAL_CAMPAIGN_SECRETS: usize = 15;
+pub const TOTAL_CAMPAIGN_SECRETS: usize = 16;
 
 /// Complete, ordered Rayman 3 campaign graph from `intro_10` to `endgame`.
 pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
@@ -180,7 +180,7 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         accent_rgb: [0x9c, 0xe8, 0xff],
         stages: &[
             CampaignStage { id: "sea_10", title: "The Looming Sea", env: 7, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
-            CampaignStage { id: "mount_50", title: "Snowy Slopes", env: 7, playable: true, cages: 2, matuvus: 2, tribelles: 0, secrets: 0 },
+            CampaignStage { id: "mount_50", title: "Snowy Slopes", env: 7, playable: true, cages: 2, matuvus: 2, tribelles: 0, secrets: 1 },
             CampaignStage { id: "mount_4x", title: "Avalanche Run", env: 7, playable: true, cages: 1, matuvus: 0, tribelles: 0, secrets: 0 },
         ],
     },
@@ -289,11 +289,27 @@ pub fn secret_key_for_trigger(stage_id: &str, actor_name: &str) -> Option<&'stat
             "flash_10",
             "FRG_SwitchPafAccu" | "FRG_GratPonctuel_Secret" | "FRG_SecretDoor" | "FRG_SecretFound",
         ) => Some("flash_10_secret"),
-        // Note: `mount_50` (`PSY_NIK_mSpoBreakDoor_GI` / `PSY_NIK_mSpoBreakDoor_sorcier`),
-        // `fact_40` (`OLP_BreakDoor_PONT` / `OLP_GenSpoBreakDoor`), `fact_50` (`OLP_SpoBreakDoor`),
-        // and `tower_10` (`PSY_NIK_mSpoBreakDoor_firstdoor` / `PSY_NIK_mSpoBreakDoor_ForceEND`)
+        // Note: `mount_50`'s `PSY_NIK_mSpoBreakDoor_GI` / `PSY_NIK_mSpoBreakDoor_sorcier`
+        // (`AHO_mGenSoundJingle_01Breakable1` / `02BreakDoor2`), `fact_40`'s
+        // `OLP_BreakDoor_PONT` / `OLP_GenSpoBreakDoor`, `fact_50`'s `OLP_SpoBreakDoor`,
+        // and `tower_10`'s `PSY_NIK_mSpoBreakDoor_firstdoor` / `PSY_NIK_mSpoBreakDoor_ForceEND`
         // are mandatory main-path Heavy Metal Fist progression doors, NOT optional secret rooms.
-        ("tower_20", "AHO_mGenSoundJingle_BreakDoorBonus") => Some("tower_20_secret"),
+        // `mount_50`'s optional secret is the hidden evergreen ice-mine cave (Sector 398,
+        // off the balloon trail) holding the stage's lone Green Gem (`PSY_NIK_mPickup_I7`)
+        // inside the minecart.
+        ("mount_50", "PSY_NIK_mPickup_I7") => Some("mount_50_ice_cave"),
+        // Note: `tower_20`'s `AHO_mGenSoundJingle_BreakDoorBonus` (`PSY_NIK_mSpoBreakDoor_bonus`)
+        // is an ordinary wooden breakable door guarding 3 piggybanks, NOT the stage's secret.
+        // The real secret is the ground lever (`PSY_MAT_Gen_Switch_Ground_I1`, behind
+        // `PSY_NIK_mSpoBreakDoor_statue`) that rotates the giant Knaaren statue
+        // (`PSY_NIK_mSpoAnimate_I2`, playing `Play_MJ_Rm_01TrickC` `0x3b002e`) to reveal
+        // the hidden Green Gem (`PSY_NIK_mPickup_Green02`).
+        (
+            "tower_20",
+            "PSY_MAT_Gen_Switch_Ground_I1"
+            | "PSY_NIK_mSpoAnimate_I2"
+            | "PSY_NIK_mPickup_Green02",
+        ) => Some("tower_20_secret"),
         (
             "tower_40",
             "YAM_mSecretDoor_I1"
@@ -371,5 +387,224 @@ pub fn display_stage_label(name: &str) -> String {
         format!("{} · {}", world.name, stage.title)
     } else {
         name.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    use std::sync::Arc;
+    use glam::Vec3;
+    use r3_data::level::ai::Ai;
+    use r3_data::level::character::Characters;
+    use r3_data::level::Level;
+
+    fn load_world(name: &str) -> Option<crate::World> {
+        let dir = r3_data::install::guess()
+            .and_then(|d| r3_data::install::data_dir(&d))?;
+        let lvl = Level::load(&dir, name).ok()?;
+        let ai = Arc::new(Ai::read(&lvl).ok()?);
+        let chars = Characters::read(&lvl).ok()?;
+        Some(crate::World::new(&lvl, ai, &chars))
+    }
+
+    #[test]
+    fn tower_20_secret_is_statue_lever_not_wooden_breakdoor() {
+        assert_eq!(find_stage("tower_20").unwrap().2.secrets, 1);
+        for forbidden in [
+            "AHO_mGenSoundJingle_BreakDoorBonus",
+            "PSY_NIK_mSpoBreakDoor_bonus",
+            "PSY_NIK_mSpoBreakDoor_statue",
+        ] {
+            assert_eq!(
+                secret_key_for_trigger("tower_20", forbidden),
+                None,
+                "tower_20 wooden breakdoor {forbidden} must NOT trigger tower_20_secret"
+            );
+        }
+        for trigger in [
+            "PSY_MAT_Gen_Switch_Ground_I1",
+            "PSY_NIK_mSpoAnimate_I2",
+            "PSY_NIK_mPickup_Green02",
+        ] {
+            assert_eq!(
+                secret_key_for_trigger("tower_20", trigger),
+                Some("tower_20_secret"),
+                "tower_20 statue lever secret actor {trigger} must map to tower_20_secret"
+            );
+        }
+
+        let Some(mut w) = load_world("tower_20") else { return };
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        let _ = w.game_flow.take_stat_updates();
+
+        // 1. Breaking the wooden bonus door (`PSY_NIK_mSpoBreakDoor_bonus`) triggers
+        //    `AHO_mGenSoundJingle_BreakDoorBonus` (`0x3b002d`) but must NOT record a secret.
+        let door = w.find("PSY_NIK_mSpoBreakDoor_bonus").expect("PSY_NIK_mSpoBreakDoor_bonus");
+        w.actors[door].custom_bits |= 1u64 << 32;
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+            let updates = w.game_flow.take_stat_updates();
+            assert!(
+                updates.iter().all(|u| u.kind != crate::game_flow::StatUpdateKind::Secret),
+                "breaking PSY_NIK_mSpoBreakDoor_bonus must not emit a Secret popup (got {updates:?})"
+            );
+        }
+        assert!(!w.is_secret_found_this_run("tower_20_secret"));
+
+        // 2. Pulling the ground lever (`PSY_MAT_Gen_Switch_Ground_I1`) triggers
+        //    `PSY_NIK_mSpoAnimate_I2` (`Play_MJ_Rm_01TrickC` `0x3b002e`) and records the secret.
+        let lever = w.find("PSY_MAT_Gen_Switch_Ground_I1").expect("PSY_MAT_Gen_Switch_Ground_I1");
+        w.actors[lever].custom_bits |= 1u64 << 32;
+        let mut got_popup = false;
+        for _ in 0..20 {
+            w.step(1.0 / 60.0);
+            if w.game_flow.take_stat_updates().iter().any(|u| {
+                u.kind == crate::game_flow::StatUpdateKind::Secret
+                    && u.stage_id == "tower_20"
+                    && u.stage_found == 1
+                    && u.stage_total == 1
+            }) {
+                got_popup = true;
+            }
+        }
+        assert!(w.is_secret_found_this_run("tower_20_secret"), "pulling statue lever must record tower_20_secret");
+        assert!(got_popup, "pulling statue lever must emit Secret (1/1) popup");
+    }
+
+    #[test]
+    fn mount_50_ice_cave_green_gem_is_secret_not_progression_breakdoors() {
+        assert_eq!(find_stage("mount_50").unwrap().2.secrets, 1);
+        assert_eq!(
+            secret_key_for_trigger("mount_50", "PSY_NIK_mPickup_I7"),
+            Some("mount_50_ice_cave")
+        );
+        for forbidden in [
+            "AHO_mGenSoundJingle_01Breakable1",
+            "AHO_mGenSoundJingle_02BreakDoor2",
+            "PSY_NIK_mSpoBreakDoor_GI",
+            "PSY_NIK_mSpoBreakDoor_sorcier",
+        ] {
+            assert_eq!(secret_key_for_trigger("mount_50", forbidden), None);
+        }
+
+        let Some(mut w) = load_world("mount_50") else { return };
+        if let Some(arr) = w.find("PSY_ODA_GenArrival_Feom45") {
+            w.actors[arr].active = false;
+        }
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        let gem = w.find("PSY_NIK_mPickup_I7").expect("PSY_NIK_mPickup_I7");
+        assert!(w.actors[gem].active && w.actors[gem].visible(), "minecart Green Gem must be active & visible");
+        assert_ne!(w.actors[gem].custom_bits & (1u64 << 27), 0, "PSY_NIK_mPickup_I7 must have Green Gem bit 28");
+
+        let ray = w.main_actor.expect("Rayman");
+        let gem_pos = w.actors[gem].position();
+        assert!(gem_pos.distance(Vec3::new(65.0, -39.1, 82.3)) < 1.0, "unexpected gem pos {gem_pos:?}");
+        w.actors[ray].set_position(gem_pos);
+        let _ = w.game_flow.take_stat_updates();
+
+        let mut got_popup = false;
+        for _ in 0..30 {
+            w.step(1.0 / 60.0);
+            if w.game_flow.take_stat_updates().iter().any(|u| {
+                u.kind == crate::game_flow::StatUpdateKind::Secret
+                    && u.stage_id == "mount_50"
+                    && u.stage_found == 1
+                    && u.stage_total == 1
+            }) {
+                got_popup = true;
+            }
+            if !w.actors[gem].active {
+                break;
+            }
+        }
+        assert!(!w.actors[gem].active, "PSY_NIK_mPickup_I7 should be collected");
+        assert!(w.is_secret_found_this_run("mount_50_ice_cave"));
+        assert_eq!(w.game_flow.save.stage_counts("mount_50").secrets_found, 1);
+        assert!(got_popup, "collecting mount_50 minecart Green Gem must emit Secret (1/1) popup");
+    }
+
+    #[test]
+    fn tower_40_xowar_secret_door_requires_score_above_43000() {
+        // 1. Score <= 43,000 (0 and exact boundary 43,000): door must remain sealed even
+        //    after Rayman walks past the Knaaren corridor at z = -13.65.
+        for score in [0i32, 43_000] {
+            let Some(mut w) = load_world("Tower_40") else { return };
+            w.game_flow.save.scores[9] = score;
+            if let Some(arr) = w.find("PSY_PSYGenArrival_fromTower30") {
+                w.actors[arr].active = false;
+            }
+            let ray = w.main_actor.expect("Rayman");
+            let sd = w.find("YAM_mSecretDoor_I1").expect("YAM_mSecretDoor_I1");
+            let door = w.find("OLI_NIK_mSpoAutomaticDoor_Secret").expect("OLI_NIK_mSpoAutomaticDoor_Secret");
+            let spo_ptr = w.actors[door].mind.as_ref().unwrap().vars[0].ptr().unwrap();
+            let spo = w.spo_by_at[&spo_ptr];
+
+            for _ in 0..20 {
+                w.step(1.0 / 60.0);
+            }
+            for y in [-75.0f32, -91.4, -92.6, -94.5, -105.0, -110.0] {
+                w.actors[ray].set_position(Vec3::new(1590.0, y, -13.65));
+                for _ in 0..10 {
+                    w.step(1.0 / 60.0);
+                }
+            }
+            assert_ne!(
+                w.actors[sd].custom_bits & crate::world::custom_bits::NO_AI,
+                0,
+                "score={score}: YAM_mSecretDoor_I1 must sleep with NO_AI"
+            );
+            assert_eq!(w.actors[sd].custom_bits & (1u64 << 32), 0, "score={score}: must not set bit 33");
+            assert!(
+                (w.spos[spo].world.w_axis.z - -13.6473).abs() < 0.05,
+                "score={score}: secret door SPO must remain sealed at z=-13.65, got {}",
+                w.spos[spo].world.w_axis.z
+            );
+            assert!(!w.is_secret_found_this_run("tower_40_secret"));
+        }
+
+        // 2. Score == 43,001: door stays closed north of the tripwire (y > -92.49) and
+        //    opens automatically once Rayman crosses y < -92.49 at z = -13.65.
+        let Some(mut w) = load_world("Tower_40") else { return };
+        w.game_flow.save.scores[9] = 43_001;
+        if let Some(arr) = w.find("PSY_PSYGenArrival_fromTower30") {
+            w.actors[arr].active = false;
+        }
+        let ray = w.main_actor.expect("Rayman");
+        let sd = w.find("YAM_mSecretDoor_I1").expect("YAM_mSecretDoor_I1");
+        let door = w.find("OLI_NIK_mSpoAutomaticDoor_Secret").expect("OLI_NIK_mSpoAutomaticDoor_Secret");
+        let spo_ptr = w.actors[door].mind.as_ref().unwrap().vars[0].ptr().unwrap();
+        let spo = w.spo_by_at[&spo_ptr];
+
+        // North of tripwire (dy = +19.5 and +3.1): stays closed.
+        for y in [-75.0f32, -91.4] {
+            w.actors[ray].set_position(Vec3::new(1590.0, y, -13.65));
+            for _ in 0..40 {
+                w.step(1.0 / 60.0);
+            }
+            assert!(
+                (w.spos[spo].world.w_axis.z - -13.6473).abs() < 0.05,
+                "score=43001 @ y={y}: door must stay closed north of tripwire, got z={}",
+                w.spos[spo].world.w_axis.z
+            );
+        }
+
+        // Cross tripwire (y = -93.0 -> dy = +1.49 < 2.0): opens +6u upward and records secret!
+        w.actors[ray].set_position(Vec3::new(1590.0, -93.0, -13.65));
+        for _ in 0..60 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(
+            w.spos[spo].world.w_axis.z > -10.0,
+            "score=43001 past tripwire: door must slide open, got z={} (sd={}, door={})",
+            w.spos[spo].world.w_axis.z,
+            w.describe(sd),
+            w.describe(door)
+        );
+        assert!(w.is_secret_found_this_run("tower_40_secret"));
     }
 }

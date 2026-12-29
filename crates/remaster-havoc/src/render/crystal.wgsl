@@ -32,12 +32,14 @@ struct Material {
     // Glass:    x=IOR, y=transparency, z=bump,       w=specular
     // Bubble:   x=IOR, y=iridescence,  z=dispersion, w=specular
     // Gold:     rgb=24k metallic F0 tint, w=specular
-    // HeatHaze: x=strength, y=rise_speed, z=wave_freq, w=mode (0=curtain, 1=cone, 2=puff)
+    // HeatHaze:      x=strength, y=rise_speed, z=wave_freq, w=mode (0=curtain, 1=cone, 2=puff)
+    // VortexTornado: x=refract_strength, y=density, z=spin_speed, w=glow
     crystal: vec4<f32>,
     // x: 0.0 = crystal gem, 1.0 = leaded/imperfect glass, 2.0 = soap/arcane bubble,
     //    3.0 = reflective 24k gold, 4.0 = Alyx sloshing liquid-in-glass,
     //    5.0 = clear cut diamond glass, 6.0 = blast shockwave / Doppler / volumetric trail,
-    //    7.0 = Reflux arcane rune shield, 8.0 = physical optical heat haze
+    //    7.0 = Reflux arcane rune shield, 8.0 = physical optical heat haze,
+    //    9.0 = volumetric 3D Vortex tornado & helical slipstream ribbons
     // y: spatial ripple frequency (glass) / arcane flag (bubble) / polish (gold) /
     //    fill (liquid_glass) / warm mirage crest sheen (heat_haze)
     // z: industrial imperfections (glass) / wobble scale (liquid_glass)
@@ -2119,6 +2121,355 @@ fn shade_heat_haze(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32
     return vec4<f32>(refracted_bg + mirage_sheen, blend_alpha);
 }
 
+// =============================================================================
+// Mode 9 (`material.water2.x >= 8.5`) — Volumetric 3D Vortex Cyclone
+// Rayman 3's green Vortex powerup tornado (`LaunchAGO(10022)`), rendered in the
+// Stage 3 `ALPHA_BLENDING` + `depth_write = false` + `scene_bg` pass:
+//   - Submode 0 (`in.liquid.w > 0.0`): 16-step jittered 3D volumetric raymarch
+//     through a swaying, tapered, hollow-eyed emerald-teal cyclone with seam-free
+//     helical 3D turbulent wind clouds, razor spiral pressure bands, glowing
+//     mint-white low-pressure eye core, backlit turquoise rim scatter, AND
+//     tangential cyclonic optical refraction of `scene_bg` with emerald fringe!
+//   - Submode 1 (`in.liquid.w < -0.5 && >= -1.5`): 3 intertwining 3D helical
+//     aerodynamic slipstream wind ribbons spiraling upward around the funnel.
+//   - Submode 2 (`in.liquid.w < -1.5`): Orbiting motion-streaked glowing wind
+//     flecks / air-energy sparks whipping upward around the cyclone.
+//
+// `material.crystal`: x=refract_strength, y=density, z=spin_speed, w=glow
+// =============================================================================
+const VORTEX_H_OVER_S: f32 = 2.15;
+
+// Shared analytically with `render/vortex_fx.rs`: helical S-curve centerline sway
+// in scale-normalized local XY coordinates as a function of `h in [0..1]` and `t_sync`.
+fn vortex_spine(h: f32, t_sync: f32) -> vec2<f32> {
+    let whip = h * (0.48 + 0.52 * h);
+    let a1 = h * 4.4 - t_sync * 6.8;
+    let a2 = h * 2.5 + t_sync * 3.9 + 1.37;
+    return vec2<f32>(
+        (cos(a1) * 0.105 + sin(a2) * 0.048) * whip,
+        (sin(a1) * 0.105 + cos(a2) * 0.048) * whip,
+    );
+}
+
+// Shared analytically with `render/vortex_fx.rs`: tapered cyclone funnel radius
+// (tight spinning bottom tip flaring smoothly upward into a churning anvil crown).
+fn vortex_radius(h: f32) -> f32 {
+    let hc = clamp(h, 0.0, 1.0);
+    let flare = pow(hc, 1.36);
+    let anvil = smoothstep(0.56, 0.90, hc) * 0.28;
+    let base_pinch = 0.42 + 0.58 * smoothstep(0.0, 0.12, hc);
+    let top_tuck = 1.0 - smoothstep(0.84, 1.0, hc) * 0.22;
+    return (0.16 + 1.02 * flare + anvil) * base_pinch * top_tuck;
+}
+
+fn shade_vortex_tornado(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t_sync = in.uv0.x;
+    let alive_int = clamp(in.uv0.y, 0.0, 1.0);
+    let refract_strength = clamp(material.crystal.x, 0.0, 0.06);
+    let density_mul = max(material.crystal.y, 0.2);
+    let spin_mul = max(material.crystal.z, 0.2);
+    let glow_mul = max(material.crystal.w, 0.2);
+
+    let near_fade = smoothstep(0.18, 0.62, dist);
+    let far_fade = 1.0 - smoothstep(75.0, 150.0, dist);
+    let vis_gate = alive_int * near_fade * far_fade;
+    if (vis_gate <= 0.003) {
+        discard;
+    }
+
+    // -------------------------------------------------------------------------
+    // Submode 2: Orbiting glowing wind-leaf / air-energy sparks (`in.liquid.w < -1.5`)
+    // -------------------------------------------------------------------------
+    if (in.liquid.w < -1.5) {
+        let qu = in.liquid.x;
+        let qv = in.liquid.y;
+        let r2 = qu * qu + qv * qv * 3.4;
+        let edge = 1.0 - smoothstep(0.58, 1.0, max(abs(qu), abs(qv)));
+        let mask = exp(-r2 * 4.8) * edge;
+        let twinkle = 0.68 + 0.32 * sin(t_sync * 18.0 * spin_mul + in.uv1.x * 37.7);
+        let alpha = clamp(mask * vis_gate * twinkle * 0.88, 0.0, 0.90);
+        if (alpha <= 0.005) {
+            discard;
+        }
+        let core = exp(-r2 * 12.0);
+        let col = mix(vec3<f32>(0.14, 0.88, 0.38), vec3<f32>(1.05, 1.52, 1.06), core) * glow_mul;
+        let rgb = mix(col, fog_tint(in.world), fog_amount(in.world) * 0.35);
+        return vec4<f32>(rgb, alpha);
+    }
+
+    // -------------------------------------------------------------------------
+    // Submode 1: 3D Helical Aerodynamic Slipstream Wind Ribbons (`in.liquid.w < -0.5`)
+    // -------------------------------------------------------------------------
+    if (in.liquid.w < -0.5) {
+        let u_along = clamp(in.liquid.x, 0.0, 1.0);
+        let v_across = clamp(in.liquid.y, 0.0, 1.0);
+        let h_rib = clamp(in.liquid.z, 0.0, 1.0);
+        let rib_phase = in.uv1.x * 6.2831853;
+
+        let across = abs(v_across * 2.0 - 1.0);
+        let end_taper = smoothstep(0.0, 0.24, u_along) * smoothstep(1.0, 0.72, u_along);
+        // Silky gossamer ribbon edge (no hard wireframe line!)
+        let edge_soft = pow(max(1.0 - across, 0.0), 1.85);
+        let core_streak = exp(-across * across * 7.5);
+
+        let wave1 = 0.5 + 0.5 * sin(u_along * 18.0 - t_sync * 22.0 * spin_mul + rib_phase);
+        let wave2 = 0.5 + 0.5 * sin(u_along * 35.0 - t_sync * 36.0 * spin_mul - rib_phase * 1.7);
+        let gust = smoothstep(0.14, 0.90, wave1 * 0.62 + wave2 * 0.38);
+
+        let ndv_r = abs(dot(n_smooth, view));
+        let view_soft = smoothstep(0.04, 0.26, ndv_r);
+        let alpha = clamp(end_taper * edge_soft * (0.16 + 0.84 * gust) * (0.42 + 0.58 * view_soft) * vis_gate * 0.44, 0.0, 0.66);
+        if (alpha <= 0.004) {
+            discard;
+        }
+
+        let emerald = vec3<f32>(0.10, 0.74, 0.32);
+        let lime_mint = vec3<f32>(0.44, 1.14, 0.64);
+        let hot_core = vec3<f32>(0.96, 1.48, 1.06);
+        var rgb = mix(emerald, lime_mint, clamp(h_rib * 0.40 + wave1 * 0.60, 0.0, 1.0));
+        rgb = mix(rgb, hot_core, core_streak * (0.38 + 0.36 * wave2)) * glow_mul;
+        rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * 0.40);
+        return vec4<f32>(rgb, alpha);
+    }
+
+    // -------------------------------------------------------------------------
+    // Submode 0: 28-Step 3D Volumetric Raymarched Cyclone Funnel (`in.liquid.w > 0`)
+    // Reconstruct exact orthonormal local frame `(bx, by, bz)` analytically from
+    // `in.uv1 = (bz.x, bz.y)` (zero `dpdx`/`dpdy`, zero seam or quad-edge noise!).
+    // -------------------------------------------------------------------------
+    let bz_xy = clamp(in.uv1, vec2<f32>(-0.55), vec2<f32>(0.55));
+    let bz_z = sqrt(max(1.0 - dot(bz_xy, bz_xy), 0.25));
+    let bz = vec3<f32>(bz_xy.x, bz_xy.y, bz_z);
+    let bx = normalize(vec3<f32>(bz.z, 0.0, -bz.x));
+    let by = cross(bz, bx);
+
+    // Local scale-normalized ray entry point `ro` and unit ray direction `rd`
+    let ro = vec3<f32>(in.liquid.x, in.liquid.y, clamp(in.liquid.z, 0.0, 1.0) * VORTEX_H_OVER_S);
+    let ray_w = -view;
+    let rd = normalize(vec3<f32>(dot(ray_w, bx), dot(ray_w, by), dot(ray_w, bz)));
+
+    // Tight, always-finite analytical exit distance `t_exit` against height slab
+    // `[0, VORTEX_H_OVER_S]` and a height-adapted bounding cylinder (positive semidefinite).
+    var t_z_max = 4.4;
+    if (rd.z > 1e-4) {
+        t_z_max = (VORTEX_H_OVER_S - ro.z) / rd.z;
+    } else if (rd.z < -1e-4) {
+        t_z_max = -ro.z / rd.z;
+    }
+    let h_entry = clamp(in.liquid.z, 0.0, 1.0);
+    let r_cyl = max(
+        clamp(vortex_radius(h_entry) * 1.48 + 0.44 + max(rd.z, 0.0) * 1.25, 0.92, 2.45),
+        length(ro.xy) + 0.05,
+    );
+    var t_cyl_max = 4.4;
+    let a_xy = dot(rd.xy, rd.xy);
+    if (a_xy > 1e-5) {
+        let b_xy = dot(ro.xy, rd.xy);
+        let c_xy = dot(ro.xy, ro.xy) - r_cyl * r_cyl;
+        let disc = max(b_xy * b_xy - a_xy * c_xy, 0.0);
+        t_cyl_max = (-b_xy + sqrt(disc)) / a_xy;
+    }
+    let t_exit = clamp(min(t_z_max, t_cyl_max), 0.0, 4.20);
+    if (t_exit <= 0.01) {
+        discard;
+    }
+
+    // Subtle sub-step phase offset (`0.25 + 0.50 * ign`) + 28 steps = buttery-smooth volumetric
+    // clouds with zero visible checkerboard dithering stipple!
+    let ign = fract(52.9829189 * fract(dot(in.clip.xy, vec2<f32>(0.06711056, 0.00583715))));
+    const N_STEPS: i32 = 28;
+    let dt = t_exit / f32(N_STEPS);
+
+    let ndv_front = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let om = 1.0 - ndv_front;
+    let spin_t = t_sync * spin_mul;
+
+    // Directional sky/key highlight vector in local funnel coordinates for sculptural 3D cloud folds
+    let sun_w = normalize(vec3<f32>(0.38, -0.28, 0.88));
+    let sun_local = normalize(vec3<f32>(dot(sun_w, bx), dot(sun_w, by), dot(sun_w, bz)));
+    let sun_xy = normalize(sun_local.xy + vec2<f32>(1e-4, 0.0));
+
+    // Rich Rayman 3 Vortex emerald-green palette: deep storm-pine shadows, vibrant emerald body,
+    // luminous sunlit chartreuse-mint cloud crests, and a glowing magic core!
+    let col_deep_shadow = vec3<f32>(0.016, 0.115, 0.068);
+    let col_emerald     = vec3<f32>(0.062, 0.620, 0.255);
+    let col_lime_crest  = vec3<f32>(0.340, 1.080, 0.460);
+    let col_wind_streak = vec3<f32>(0.840, 1.460, 0.960);
+    let col_core        = vec3<f32>(1.120, 1.720, 1.180);
+
+    var trans = 1.0;
+    var optical_acc = 0.0;
+    var accum_rgb = vec3<f32>(0.0);
+    var refr_vec_w = vec3<f32>(0.0);
+    var air_depth = 0.0;
+
+    for (var si = 0; si < N_STEPS; si = si + 1) {
+        let step_t = (f32(si) + 0.43 + 0.14 * ign) * dt;
+        let q = ro + rd * step_t;
+        let h = q.z / VORTEX_H_OVER_S;
+        // Fade cleanly to zero WELL before both bounding-shell dome caps (h < 0.045, h > 0.91)
+        if (h <= 0.04 || h >= 0.91) {
+            continue;
+        }
+        let v_env = smoothstep(0.05, 0.18, h) * smoothstep(0.90, 0.66, h);
+        if (v_env <= 0.002) {
+            continue;
+        }
+
+        let c_xy = vortex_spine(h, t_sync);
+        let d_xy = q.xy - c_xy;
+        let rad = length(d_xy);
+        let r_max = vortex_radius(h);
+        let rn = rad / max(r_max, 0.08);
+        if (rn >= 1.32) {
+            continue;
+        }
+
+        // Seam-free 3D helical rotation around the spine (zero atan2 branch cut!)
+        let phi = h * 8.4 - spin_t * 12.2;
+        let sp = sin(phi);
+        let cp = cos(phi);
+        let rxy = vec2<f32>(d_xy.x * cp - d_xy.y * sp, d_xy.x * sp + d_xy.y * cp);
+        let r_norm_xy = rxy / max(r_max, 0.18);
+        let q_cyl = rxy * 0.52 + r_norm_xy * 0.48;
+
+        // 2-octave domain-warped 3D quintic gradient noise rising rapidly up the funnel
+        let p1 = vec3<f32>(q_cyl.x * 2.05, q_cyl.y * 2.05, h * 3.6 - spin_t * 6.6);
+        let n1 = haze_noise3_grad(p1);
+        let p2 = vec3<f32>(
+            q_cyl.x * 4.4 + n1.y * 0.62,
+            q_cyl.y * 4.4 + n1.z * 0.62,
+            h * 7.4 - spin_t * 12.0 + n1.w * 0.48,
+        );
+        let n2 = haze_noise3_grad(p2);
+        let turb = n1.x * 0.58 + n2.x * 0.42;
+
+        // Integer-harmonic periodic spiral wind-shear compression bands (100% seam-free!)
+        let theta = atan2(d_xy.y, d_xy.x);
+        let b2 = 0.5 + 0.5 * cos(2.0 * theta + h * 11.5 - spin_t * 17.5 + n1.x * 2.6);
+        let b3 = 0.5 + 0.5 * cos(3.0 * theta + h * 17.0 - spin_t * 24.0 - n2.x * 2.4);
+        let spiral_bands = pow(b2, 1.9) * 0.66 + pow(b3, 2.5) * 0.48;
+
+        // Accumulate cyclonic tangential optical airflow refraction (extends softly into clear air skirt)
+        let air_env = v_env * (1.0 - smoothstep(0.42, 1.26, rn));
+        let tang_2d = select(vec2<f32>(0.0, 1.0), vec2<f32>(-d_xy.y, d_xy.x) / rad, rad > 1e-4);
+        let tang_w = bx * tang_2d.x + by * tang_2d.y + bz * 0.36;
+        let flow_turb_w = bx * n1.y + by * n1.z + bz * n1.w;
+        refr_vec_w += (tang_w * 0.90 + flow_turb_w * 0.48) * (air_env * (0.45 + 0.95 * spiral_bands) * dt * trans);
+        air_depth += air_env * dt * 1.25;
+
+        // Noise-warped organic outer edge: billowing swirling wind wisps bulge outward while gaps stay
+        // see-through — zero geometric cone silhouette!
+        let wisp_disp = (turb - 0.5) * 0.48 + (spiral_bands - 0.34) * 0.28;
+        let rn_org = rn - wisp_disp;
+        let outer_soft = 1.0 - smoothstep(0.38, 1.00, rn_org);
+
+        // Hollow low-pressure eye + lush swirling emerald cloud walls + transparent spiral windows
+        let eye_r = mix(0.16, 0.36, smoothstep(0.18, 0.86, h));
+        let wall_mask = smoothstep(eye_r * 0.46, eye_r * 1.12, rn) * outer_soft;
+        let cloud_fold = pow(smoothstep(0.24, 0.78, turb + spiral_bands * 0.32), 1.30);
+        let shear_wisp = pow(spiral_bands, 1.45) * (0.42 + 0.58 * n2.x);
+        let wall_dens = wall_mask * (1.15 * cloud_fold + 1.05 * shear_wisp);
+
+        // Radiant twisting emerald-mint vortex filament spiraling right up the hollow core
+        let eye_core_r = max(eye_r * 0.62, 0.11);
+        let eye_fil = exp(-pow(rn / eye_core_r, 2.0)) * (0.42 + 0.58 * pow(b2, 1.3)) * (0.68 + 0.32 * turb);
+        let eye_dens = eye_fil * (0.78 + 0.42 * smoothstep(0.84, 0.10, h));
+
+        // Swirling ground-suction air/mist whorl flaring around the spinning base tip
+        let base_band = smoothstep(0.05, 0.13, h) * smoothstep(0.32, 0.14, h);
+        let base_ring = exp(-pow((rn - 0.82) / 0.40, 2.0)) * pow(b3, 1.25);
+        let base_whorl = base_band * base_ring * (0.50 + 0.50 * turb) * 0.95;
+
+        // Churning upper anvil mist breaking apart into curling emerald wisps near the crown
+        let crown_curl = smoothstep(0.46, 0.70, h) * smoothstep(0.89, 0.68, h)
+            * outer_soft * cloud_fold * 0.68;
+
+        let tip_boost = 1.0 + 0.58 * (1.0 - smoothstep(0.08, 0.40, h));
+        let dens = v_env * (wall_dens + eye_dens * 0.90 + base_whorl + crown_curl) * tip_boost * density_mul * vis_gate;
+        if (dens > 0.002) {
+            let r_dir = select(vec2<f32>(1.0, 0.0), d_xy / rad, rad > 1e-4);
+            let lit_dir = clamp(dot(r_dir, sun_xy) * 0.5 + 0.5, 0.0, 1.0);
+            // 3D volumetric cloud-fold normal lighting from exact analytical quintic noise gradients
+            let grad_n = n1.yzw * 0.62 + n2.yzw * 0.38;
+            let fold_lit = clamp(0.5 + dot(grad_n, sun_local) * 0.44, 0.0, 1.0);
+            // Beer-Lambert self-shadowing + powder edge lift for authentic 3D cloud billow depth
+            let self_occ = exp(-optical_acc * 0.72);
+            let powder = 0.55 + 0.45 * (1.0 - exp(-dens * 2.2));
+            let light_term = clamp(
+                (0.22 + 0.44 * lit_dir + 0.28 * h) * (0.45 + 0.55 * fold_lit) * (0.40 + 0.60 * self_occ) * powder,
+                0.06,
+                1.20,
+            );
+
+            var sample_col = mix(col_deep_shadow, col_emerald, smoothstep(0.08, 0.50, light_term));
+            sample_col = mix(sample_col, col_lime_crest, smoothstep(0.44, 0.94, light_term));
+
+            // Luminous supersonic spiral air-compression streaks carving the swirling flow
+            let streak_w = clamp(pow(spiral_bands, 1.9) * smoothstep(0.28, 0.84, n2.x) * (0.50 + 0.50 * light_term), 0.0, 0.88);
+            sample_col = mix(sample_col, col_wind_streak * glow_mul, streak_w);
+
+            // Translucent backlit emerald rim on wispy outer vapor tendrils
+            let rim_scatter = smoothstep(0.46, 0.98, rn_org) * (0.30 + 0.70 * pow(om, 1.5)) * outer_soft;
+            sample_col += vec3<f32>(0.14, 0.76, 0.42) * (rim_scatter * 0.38 * glow_mul);
+
+            // Radiant twisting magic core & internal core-to-cloud bounce glow
+            let inner_bounce = exp(-rn * 2.2) * (0.42 + 0.58 * (1.0 - h)) * 0.42;
+            sample_col += vec3<f32>(0.16, 0.90, 0.42) * (inner_bounce * glow_mul);
+            let core_w = clamp(eye_fil * (0.94 - 0.32 * h), 0.0, 1.0);
+            sample_col = mix(sample_col, col_core * glow_mul, core_w * 0.90);
+
+            let step_od = dens * dt * 1.38;
+            let step_alpha = 1.0 - exp(-step_od);
+            accum_rgb += sample_col * (step_alpha * trans);
+            optical_acc += step_od;
+            trans *= (1.0 - step_alpha);
+            if (trans < 0.03) {
+                break;
+            }
+        }
+    }
+
+    let vol_alpha = 1.0 - trans;
+    let air_mask = clamp(1.0 - exp(-air_depth * 0.85), 0.0, 1.0) * vis_gate;
+    let refr_mask = smoothstep(0.05, 0.50, air_mask) * smoothstep(0.02, 0.22, ndv_front);
+
+    let out_alpha = clamp(1.0 - (1.0 - refr_mask) * trans, 0.0, 1.0);
+    if (out_alpha <= 0.003) {
+        discard;
+    }
+
+    // Physical cyclonic screen-space refraction with subtle emerald chromatic fringe
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let dist_atten = clamp(7.5 / max(dist, 2.0), 0.25, 1.35);
+    let refr_screen = vec2<f32>(
+        dot(refr_vec_w, pass_data.view_right.xyz),
+        -dot(refr_vec_w, pass_data.view_up.xyz),
+    );
+    let raw_off = refr_screen * (refract_strength * dist_atten * vis_gate);
+    let max_off = refract_strength * 2.2;
+    let off_len = length(raw_off);
+    let offset = select(raw_off, raw_off * (max_off / max(off_len, 1e-6)), off_len > max_off);
+
+    let disp = 0.22 * refr_mask;
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refr_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+    let bg_tint = mix(vec3<f32>(1.0), vec3<f32>(0.93, 1.03, 0.94), refr_mask * 0.24);
+
+    // Fog only the volumetric cloud emission (refr_bg already carries scene fog)
+    let fog_a = fog_amount(in.world) * 0.45;
+    let fogged_cloud = mix(accum_rgb, fog_tint(in.world) * vol_alpha, fog_a);
+    let premul_rgb = refr_bg * bg_tint * (refr_mask * trans) + fogged_cloud;
+    let out_rgb = max(premul_rgb / max(out_alpha, 1e-4), vec3<f32>(0.0));
+    return vec4<f32>(out_rgb, out_alpha);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -2139,6 +2490,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         }
     }
 
+    if (material.water2.x >= 8.5) {
+        return shade_vortex_tornado(in, view, dist, n_smooth);
+    }
     if (material.water2.x >= 7.5) {
         return shade_heat_haze(in, view, dist, n_smooth);
     }

@@ -10,7 +10,9 @@ use r3_sim::{CollectibleCounts, SaveState};
 use crate::assets::Assets;
 use crate::data::GameData;
 use crate::gamepad::{ControllerKind, GamepadFrame};
+use crate::i18n::{self, t};
 use crate::save::{self, SaveBank, SLOT_COUNT};
+use crate::settings::Language;
 
 use super::theme::*;
 use super::{bumper_badge, group_digits, paint_focus_ring, Action, PageNav};
@@ -240,6 +242,7 @@ impl LevelSelectHub {
         covers: &WorldCoverCache,
         pad: GamepadFrame,
         page_nav: PageNav,
+        lang: Language,
         actions: &mut Vec<Action>,
     ) {
         let slot = saves.active_slot;
@@ -344,13 +347,31 @@ impl LevelSelectHub {
             |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Progress Hub").font(display(34.0)).color(p.ink));
+                    ui.label(
+                        RichText::new(t(
+                            lang,
+                            "Progress Hub",
+                            "Hub de progression",
+                            "Centro de progreso",
+                            "Hub progressi",
+                            "Fortschritts-Hub",
+                        ))
+                        .font(display(34.0))
+                        .color(p.ink),
+                    );
                 });
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("9 Worlds · Chapters, Collectibles & Secrets")
-                        .font(body(13.5))
-                        .color(p.ink_muted.gamma_multiply(0.92)),
+                    RichText::new(t(
+                        lang,
+                        "9 Worlds · Chapters, Collectibles & Secrets",
+                        "9 mondes · Chapitres, objets et secrets",
+                        "9 mundos · Capítulos, coleccionables y secretos",
+                        "9 mondi · Capitoli, collezionabili e segreti",
+                        "9 Welten · Kapitel, Sammelobjekte & Geheimnisse",
+                    ))
+                    .font(body(13.5))
+                    .color(p.ink_muted.gamma_multiply(0.92)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (lb, rb) = match pad.kind {
@@ -361,10 +382,11 @@ impl LevelSelectHub {
                     if pad.connected {
                         bumper_badge(ui, rb);
                     }
+                    let slot_word = t(lang, "Slot", "Partie", "Ranura", "Slot", "Platz");
                     for idx in (0..SLOT_COUNT).rev() {
                         let selected = idx == slot;
                         let occupied = saves.slot(idx).is_some();
-                        let label = format!("Slot {}", idx + 1);
+                        let label = format!("{slot_word} {}", idx + 1);
                         let text_col = if selected {
                             p.on_accent
                         } else if occupied {
@@ -433,15 +455,16 @@ impl LevelSelectHub {
                 ui.set_width((panel_w - 28.0).max(260.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    stat_chip(ui, "Stages", done_stages, total_stages, p.accent);
-                    stat_chip(ui, "Cages", totals.cages_found, totals.cages_total, p.amber);
-                    stat_chip(ui, "Matuvus", totals.matuvus_found, totals.matuvus_total, p.mint);
-                    stat_chip(ui, "Tribelles", totals.tribelles_found, totals.tribelles_total, p.violet);
-                    stat_chip(ui, "Secrets", totals.secrets_found, totals.secrets_total, p.amber);
+                    stat_chip(ui, t(lang, "Stages", "Niveaux", "Fases", "Livelli", "Abschnitte"), done_stages, total_stages, p.accent);
+                    stat_chip(ui, t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"), totals.cages_found, totals.cages_total, p.amber);
+                    stat_chip(ui, t(lang, "Matuvus", "Matuvus", "Matuvus", "Matuvu", "Matuvus"), totals.matuvus_found, totals.matuvus_total, p.mint);
+                    stat_chip(ui, t(lang, "Tribelles", "Tribelles", "Tribelles", "Tribelle", "Tribelles"), totals.tribelles_found, totals.tribelles_total, p.violet);
+                    stat_chip(ui, t(lang, "Secrets", "Secrets", "Secretos", "Segreti", "Geheimnisse"), totals.secrets_found, totals.secrets_total, p.amber);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "Score {} · {}",
+                                "{} {} · {}",
+                                t(lang, "Score", "Score", "Puntos", "Punti", "Punkte"),
                                 group_digits(total_score.max(0) as usize),
                                 save::format_play_time(playtime)
                             ))
@@ -546,6 +569,7 @@ impl LevelSelectHub {
                                         is_expanded,
                                         is_focused,
                                         resp.hovered(),
+                                        lang,
                                     );
                                 }
                             });
@@ -590,6 +614,7 @@ impl LevelSelectHub {
                     page_nav.show_focus,
                     chapter_moved,
                     activate_chapter,
+                    lang,
                     actions,
                 );
             }
@@ -604,12 +629,29 @@ impl LevelSelectHub {
                     ui.set_width((panel_w - 36.0).max(260.0));
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Select any world above to open its chapters, collectibles, and secret tracker.")
-                                .font(body(13.5))
-                                .color(p.ink_muted),
+                            RichText::new(t(
+                                lang,
+                                "Select any world above to open its chapters, collectibles, and secret tracker.",
+                                "Sélectionnez un monde ci-dessus pour voir ses chapitres, objets et secrets.",
+                                "Selecciona un mundo arriba para ver sus capítulos, coleccionables y secretos.",
+                                "Seleziona un mondo sopra per aprire capitoli, collezionabili e segreti.",
+                                "Wähle oben eine Welt, um Kapitel, Sammelobjekte und Geheimnisse anzuzeigen.",
+                            ))
+                            .font(body(13.5))
+                            .color(p.ink_muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Show Chapters").clicked() {
+                            if ui
+                                .button(t(
+                                    lang,
+                                    "Show Chapters",
+                                    "Afficher les chapitres",
+                                    "Mostrar capítulos",
+                                    "Mostra capitoli",
+                                    "Kapitel anzeigen",
+                                ))
+                                .clicked()
+                            {
                                 self.expanded_world = Some(CAMPAIGN_WORLDS[self.focused_world].env);
                             }
                         });
@@ -631,6 +673,7 @@ impl LevelSelectHub {
         show_focus: bool,
         chapter_moved: bool,
         activate_chapter: bool,
+        lang: Language,
         actions: &mut Vec<Action>,
     ) {
         let p = current();
@@ -676,46 +719,88 @@ impl LevelSelectHub {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("World {} · {}", world.env, world.name))
-                                    .font(semibold(17.5))
-                                    .color(if reached { p.ink } else { p.ink_muted.gamma_multiply(0.8) }),
+                                RichText::new(format!(
+                                    "{} {} · {}",
+                                    t(lang, "World", "Monde", "Mundo", "Mondo", "Welt"),
+                                    world.env,
+                                    i18n::world_name(world.env, lang)
+                                ))
+                                .font(semibold(17.5))
+                                .color(if reached { p.ink } else { p.ink_muted.gamma_multiply(0.8) }),
                             );
                             if !reached {
                                 ui.add_space(4.0);
-                                small_pill(ui, "Not Reached Yet", p.ink_muted);
+                                small_pill(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "Not Reached Yet",
+                                        "Pas encore atteint",
+                                        "Aún no alcanzado",
+                                        "Non ancora raggiunto",
+                                        "Noch nicht erreicht",
+                                    ),
+                                    p.ink_muted,
+                                );
                             } else if done >= total && total > 0 && wc.remaining_sum() == 0 {
                                 ui.add_space(4.0);
-                                small_pill(ui, "★ 100% Mastered", p.emerald);
+                                small_pill(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "★ 100% Mastered",
+                                        "★ Maîtrisé à 100 %",
+                                        "★ 100% completado",
+                                        "★ 100% completato",
+                                        "★ 100 % gemeistert",
+                                    ),
+                                    p.emerald,
+                                );
                             } else if done >= total && total > 0 {
                                 ui.add_space(4.0);
-                                small_pill(ui, "World Cleared", p.emerald);
+                                small_pill(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "World Cleared",
+                                        "Monde terminé",
+                                        "Mundo completado",
+                                        "Mondo completato",
+                                        "Welt abgeschlossen",
+                                    ),
+                                    p.emerald,
+                                );
                             }
                         });
                         // Detailed collected vs. missing breakdown row
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            breakdown_pill(ui, "Stages", done, total, p.accent);
+                            breakdown_pill(ui, t(lang, "Stages", "Niveaux", "Fases", "Livelli", "Abschnitte"), done, total, p.accent, lang);
                             if wc.cages_total > 0 {
-                                breakdown_pill(ui, "Cages", wc.cages_found, wc.cages_total, p.amber);
+                                breakdown_pill(ui, t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"), wc.cages_found, wc.cages_total, p.amber, lang);
                             }
                             if wc.matuvus_total > 0 {
-                                breakdown_pill(ui, "Matuvus", wc.matuvus_found, wc.matuvus_total, p.mint);
+                                breakdown_pill(ui, t(lang, "Matuvus", "Matuvus", "Matuvus", "Matuvu", "Matuvus"), wc.matuvus_found, wc.matuvus_total, p.mint, lang);
                             }
                             if wc.tribelles_total > 0 {
-                                breakdown_pill(ui, "Tribelles", wc.tribelles_found, wc.tribelles_total, p.violet);
+                                breakdown_pill(ui, t(lang, "Tribelles", "Tribelles", "Tribelles", "Tribelle", "Tribelles"), wc.tribelles_found, wc.tribelles_total, p.violet, lang);
                             }
                             if wc.secrets_total > 0 {
-                                breakdown_pill(ui, "Secrets", wc.secrets_found, wc.secrets_total, p.amber);
+                                breakdown_pill(ui, t(lang, "Secrets", "Secrets", "Secretos", "Segreti", "Geheimnisse"), wc.secrets_found, wc.secrets_total, p.amber, lang);
                             }
                         });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let col_btn = ui.add(
-                            egui::Button::new(RichText::new("Collapse").font(semibold(12.0)).color(p.ink_muted))
-                                .fill(p.surface)
-                                .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
-                                .corner_radius(6.0)
-                                .min_size(Vec2::new(68.0, 24.0)),
+                            egui::Button::new(
+                                RichText::new(t(lang, "Collapse", "Réduire", "Ocultar", "Riduci", "Einklappen"))
+                                    .font(semibold(12.0))
+                                    .color(p.ink_muted),
+                            )
+                            .fill(p.surface)
+                            .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
+                            .corner_radius(6.0)
+                            .min_size(Vec2::new(68.0, 24.0)),
                         );
                         if col_btn.clicked() {
                             self.expanded_world = None;
@@ -723,9 +808,13 @@ impl LevelSelectHub {
                         }
                         if w_score > 0 {
                             ui.label(
-                                RichText::new(format!("{} pts", group_digits(w_score.max(0) as usize)))
-                                    .font(semibold(13.0))
-                                    .color(p.accent),
+                                RichText::new(format!(
+                                    "{} {}",
+                                    group_digits(w_score.max(0) as usize),
+                                    t(lang, "pts", "pts", "pts", "pt", "Pkt.")
+                                ))
+                                .font(semibold(13.0))
+                                .color(p.accent),
                             );
                         }
                     });
@@ -821,24 +910,25 @@ impl LevelSelectHub {
                                             } else {
                                                 p.ink_muted.gamma_multiply(0.6)
                                             };
+                                            let st_title = i18n::stage_title(stage.id, stage.title, lang);
                                             ui.label(
-                                                RichText::new(format!("{}. {}", ch_idx + 1, stage.title))
+                                                RichText::new(format!("{}. {}", ch_idx + 1, st_title))
                                                     .font(semibold(13.8))
                                                     .color(name_col),
                                             );
                                             if st_current && !st_done {
-                                                small_pill(ui, "Current", p.accent);
+                                                small_pill(ui, t(lang, "Current", "Actuel", "Actual", "Attuale", "Aktuell"), p.accent);
                                             }
 
                                             // Right-aligned Play button + per-stage collectible pills
                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                 if st_playable {
                                                     let btn_label = if active_save.is_none() {
-                                                        "Start"
+                                                        t(lang, "Start", "Débuter", "Iniciar", "Inizia", "Start")
                                                     } else if is_revisit || st_done {
-                                                        "Replay"
+                                                        t(lang, "Replay", "Rejouer", "Rejugar", "Rigioca", "Erneut")
                                                     } else {
-                                                        "Play"
+                                                        t(lang, "Play", "Jouer", "Jugar", "Gioca", "Spielen")
                                                     };
                                                     let primary_style = !is_revisit && !st_done;
                                                     let btn = ui.add(
@@ -865,14 +955,14 @@ impl LevelSelectHub {
                                                     }
                                                 } else {
                                                     ui.label(
-                                                        RichText::new("Locked")
+                                                        RichText::new(t(lang, "Locked", "Verrouillé", "Bloqueado", "Bloccato", "Gesperrt"))
                                                             .font(body(12.0))
                                                             .color(p.ink_muted.gamma_multiply(0.55)),
                                                     );
                                                 }
 
                                                 ui.add_space(6.0);
-                                                draw_stage_collectible_pills(ui, stage, sc, st_unlocked);
+                                                draw_stage_collectible_pills(ui, stage, sc, st_unlocked, lang);
                                             });
                                         },
                                     );
@@ -899,6 +989,7 @@ fn draw_world_card(
     is_expanded: bool,
     is_focused: bool,
     hovered: bool,
+    lang: Language,
 ) {
     let pal = current();
     let p = ui.painter();
@@ -947,23 +1038,24 @@ fn draw_world_card(
     paint_world_cover(p, cover_rect, world, tex, reached, 8.0);
 
     // Top-left World index badge (over dark cover art tile -> dark pill + bright text)
-    let w_badge = Rect::from_min_size(Pos2::new(cover_rect.min.x + 6.0, cover_rect.min.y + 6.0), Vec2::new(56.0, 18.0));
+    let w_text = format!("{} {}", t(lang, "WORLD", "MONDE", "MUNDO", "MONDO", "WELT"), world.env);
+    let w_galley = p.layout_no_wrap(w_text, semibold(10.0), cover_badge_accent);
+    let w_w = (w_galley.size().x + 12.0).max(54.0);
+    let w_badge = Rect::from_min_size(Pos2::new(cover_rect.min.x + 6.0, cover_rect.min.y + 6.0), Vec2::new(w_w, 18.0));
     p.rect_filled(w_badge, 5.0, NIGHT.gamma_multiply(0.84));
-    p.text(
-        w_badge.center(),
-        Align2::CENTER_CENTER,
-        format!("WORLD {}", world.env),
-        semibold(10.0),
+    p.galley(
+        Pos2::new(w_badge.center().x - w_galley.size().x * 0.5, w_badge.center().y - w_galley.size().y * 0.5),
+        w_galley,
         cover_badge_accent,
     );
 
     // Top-right status pill (over dark cover art tile -> dark pill + bright text)
     let (status_text, status_col) = if !reached {
-        ("Locked".to_owned(), Color32::from_rgb(0x9a, 0x98, 0xae))
+        (t(lang, "Locked", "Verrouillé", "Bloqueado", "Bloccato", "Gesperrt").to_owned(), Color32::from_rgb(0x9a, 0x98, 0xae))
     } else if done >= total && total > 0 && counts.remaining_sum() == 0 {
         ("★ 100%".to_owned(), EMERALD)
     } else if done >= total && total > 0 {
-        ("✓ Done".to_owned(), EMERALD)
+        (t(lang, "✓ Done", "✓ Fini", "✓ Hecho", "✓ Fatto", "✓ Fertig").to_owned(), EMERALD)
     } else {
         (format!("{done}/{total}"), ACCENT)
     };
@@ -997,17 +1089,27 @@ fn draw_world_card(
     } else {
         pal.ink.gamma_multiply(0.95)
     };
-    let title_galley = p.layout(world.name.to_owned(), semibold(13.0), title_col, rect.width() - 20.0);
+    let title_galley = p.layout(i18n::world_name(world.env, lang).to_owned(), semibold(13.0), title_col, rect.width() - 20.0);
     p.galley(title_pos, title_galley, title_col);
 
     // Compact collectible summary line
     let stats_y = rect.max.y - 42.0;
     let summary = if !reached {
-        "Reach this world to unlock".to_owned()
+        t(
+            lang,
+            "Reach this world to unlock",
+            "Atteignez ce monde",
+            "Llega a este mundo",
+            "Raggiungi questo mondo",
+            "Erreiche diese Welt",
+        )
+        .to_owned()
     } else {
+        let c_tag = t(lang, "C", "C", "J", "G", "K");
+        let s_tag = t(lang, "S", "S", "S", "S", "G");
         let mut parts = Vec::new();
         if counts.cages_total > 0 {
-            parts.push(format!("C:{}/{}", counts.cages_found, counts.cages_total));
+            parts.push(format!("{c_tag}:{}/{}", counts.cages_found, counts.cages_total));
         }
         if counts.matuvus_total > 0 {
             parts.push(format!("M:{}/{}", counts.matuvus_found, counts.matuvus_total));
@@ -1016,7 +1118,7 @@ fn draw_world_card(
             parts.push(format!("T:{}/{}", counts.tribelles_found, counts.tribelles_total));
         }
         if counts.secrets_total > 0 {
-            parts.push(format!("S:{}/{}", counts.secrets_found, counts.secrets_total));
+            parts.push(format!("{s_tag}:{}/{}", counts.secrets_found, counts.secrets_total));
         }
         parts.join(" · ")
     };
@@ -1048,7 +1150,11 @@ fn draw_world_card(
     } else {
         pal.ink_muted.gamma_multiply(0.62)
     };
-    let dd_label = format!("Chapters ({})", world.playable_count());
+    let dd_label = format!(
+        "{} ({})",
+        t(lang, "Chapters", "Chapitres", "Capítulos", "Capitoli", "Kapitel"),
+        world.playable_count()
+    );
     let dd_galley = p.layout_no_wrap(dd_label, semibold(11.5), dd_col);
     let total_w = dd_galley.size().x + 14.0;
     let start_x = dd_rect.center().x - total_w * 0.5;
@@ -1126,15 +1232,29 @@ fn small_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
         });
 }
 
-fn breakdown_pill(ui: &mut egui::Ui, label: &str, found: usize, total: usize, accent: Color32) {
+fn breakdown_pill(ui: &mut egui::Ui, label: &str, found: usize, total: usize, accent: Color32, lang: Language) {
     let p = current();
     let missing = total.saturating_sub(found);
     let (text, col) = if missing == 0 {
         (format!("{label} {found}/{total} ✓"), p.emerald)
     } else if found > 0 {
-        (format!("{label} {found}/{total} ({missing} left)"), accent)
+        let s = match lang {
+            Language::English => format!("{label} {found}/{total} ({missing} left)"),
+            Language::French => format!("{label} {found}/{total} ({missing} rest.)"),
+            Language::Spanish => format!("{label} {found}/{total} (faltan {missing})"),
+            Language::Italian => format!("{label} {found}/{total} ({missing} rim.)"),
+            Language::German => format!("{label} {found}/{total} (noch {missing})"),
+        };
+        (s, accent)
     } else {
-        (format!("{label} 0/{total} ({missing} missing)"), p.ink_muted.gamma_multiply(0.85))
+        let s = match lang {
+            Language::English => format!("{label} 0/{total} ({missing} missing)"),
+            Language::French => format!("{label} 0/{total} ({missing} manq.)"),
+            Language::Spanish => format!("{label} 0/{total} (faltan {missing})"),
+            Language::Italian => format!("{label} 0/{total} ({missing} manc.)"),
+            Language::German => format!("{label} 0/{total} ({missing} fehlen)"),
+        };
+        (s, p.ink_muted.gamma_multiply(0.85))
     };
     egui::Frame::NONE
         .fill(p.tint_fill(col))
@@ -1151,17 +1271,43 @@ fn draw_stage_collectible_pills(
     stage: &CampaignStage,
     sc: CollectibleCounts,
     unlocked: bool,
+    lang: Language,
 ) {
     let p = current();
+    let st_title = i18n::stage_title(stage.id, stage.title, lang);
     // Remember: drawn inside a right_to_left layout, so emit in reverse order (Secrets, Tribelles, Matuvus, Cages).
     let mut drew_any = false;
-    let categories: [(&str, usize, usize, Color32); 4] = [
-        ("Secret", sc.secrets_found, sc.secrets_total, p.amber),
-        ("Tribelle", sc.tribelles_found, sc.tribelles_total, p.violet),
-        ("Matuvu", sc.matuvus_found, sc.matuvus_total, p.mint),
-        ("Cage", sc.cages_found, sc.cages_total, p.amber),
+    let categories: [(&str, &str, usize, usize, Color32); 4] = [
+        (
+            t(lang, "Secret", "Secret", "Secreto", "Segreto", "Geheimnis"),
+            t(lang, "Secrets", "Secrets", "Secretos", "Segreti", "Geheimnisse"),
+            sc.secrets_found,
+            sc.secrets_total,
+            p.amber,
+        ),
+        (
+            "Tribelle",
+            t(lang, "Tribelles", "Tribelles", "Tribelles", "Tribelle", "Tribelles"),
+            sc.tribelles_found,
+            sc.tribelles_total,
+            p.violet,
+        ),
+        (
+            "Matuvu",
+            t(lang, "Matuvus", "Matuvus", "Matuvus", "Matuvu", "Matuvus"),
+            sc.matuvus_found,
+            sc.matuvus_total,
+            p.mint,
+        ),
+        (
+            t(lang, "Cage", "Cage", "Jaula", "Gabbia", "Käfig"),
+            t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"),
+            sc.cages_found,
+            sc.cages_total,
+            p.amber,
+        ),
     ];
-    for (name, found, total, accent) in categories {
+    for (singular, plural, found, total, accent) in categories {
         if total == 0 {
             continue;
         }
@@ -1176,24 +1322,28 @@ fn draw_stage_collectible_pills(
         } else {
             p.ink_muted.gamma_multiply(0.82)
         };
-        let plural = if total == 1 { name } else {
-            match name {
-                "Cage" => "Cages",
-                "Matuvu" => "Matuvus",
-                "Tribelle" => "Tribelles",
-                "Secret" => "Secrets",
-                _ => name,
-            }
-        };
+        let name = if total == 1 { singular } else { plural };
         let label = if missing == 0 {
-            format!("{plural} {found}/{total} ✓")
+            format!("{name} {found}/{total} ✓")
         } else {
-            format!("{plural} {found}/{total}")
+            format!("{name} {found}/{total}")
         };
         let tip = if missing == 0 {
-            format!("All {total} {plural} collected in {}!", stage.title)
+            match lang {
+                Language::English => format!("All {total} {name} collected in {st_title}!"),
+                Language::French => format!("{total}/{total} {name} trouvés dans {st_title} !"),
+                Language::Spanish => format!("¡{total}/{total} {name} conseguidos en {st_title}!"),
+                Language::Italian => format!("{total}/{total} {name} raccolti in {st_title}!"),
+                Language::German => format!("Alle {total} {name} in {st_title} gesammelt!"),
+            }
         } else {
-            format!("{found} of {total} {plural} found ({missing} still missing in {})", stage.title)
+            match lang {
+                Language::English => format!("{found} of {total} {name} found ({missing} still missing in {st_title})"),
+                Language::French => format!("{found} sur {total} {name} trouvés ({missing} restant(s) dans {st_title})"),
+                Language::Spanish => format!("{found} de {total} {name} encontrados (faltan {missing} en {st_title})"),
+                Language::Italian => format!("{found} di {total} {name} trovati ({missing} mancanti in {st_title})"),
+                Language::German => format!("{found} von {total} {name} gefunden (noch {missing} in {st_title})"),
+            }
         };
         let frame = egui::Frame::NONE
             .fill(if unlocked { p.tint_fill(col) } else { col.gamma_multiply(0.06) })
@@ -1208,13 +1358,13 @@ fn draw_stage_collectible_pills(
 
     if !drew_any {
         let tag = if stage.id.starts_with("sk8_") {
-            "Teensie Highway"
+            t(lang, "Teensie Highway", "Route des Ptizêtres", "Autopista Diminuta", "Autostrada dei Teens", "Kleinling-Highway")
         } else if matches!(stage.id, "knaar_60" | "lept_15") {
-            "Boss Stage"
+            t(lang, "Boss Stage", "Combat de boss", "Jefe", "Livello boss", "Bosskampf")
         } else if stage.id == "sea_10" {
-            "Ship Sequence"
+            t(lang, "Ship Sequence", "Traversée en navire", "Travesía en barco", "Sequenza navale", "Schiffspassage")
         } else {
-            "Story Stage"
+            t(lang, "Story Stage", "Chapitre histoire", "Fase de historia", "Livello storia", "Story-Abschnitt")
         };
         ui.label(RichText::new(tag).font(body(11.5)).color(p.ink_muted.gamma_multiply(0.7)));
     }

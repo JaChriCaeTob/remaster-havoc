@@ -2313,6 +2313,19 @@ fn pbr_studio_env(dir: vec3<f32>, sky_base: vec3<f32>) -> vec3<f32> {
     return col;
 }
 
+// Exact continuous inverse octahedral projection (`[0, 1]^2 -> unit sphere S^2`) for Bay #108
+// Giant Rolling Snowballs (`SET_mGenSnowBall` / `mountain/snowball.gf`). Uses smooth mirror-fold
+// wrapping outside `[0, 1]^2` so it is an exact identity on `[0, 1]^2` (zero seams across all 8
+// octants) and still rolls cleanly on classic tiled UVs when Updated Models (`M`) is off.
+fn snowball_oct_decode(uv: vec2<f32>) -> vec3<f32> {
+    let e = vec2<f32>(1.0) - abs(fract(uv * 0.5) * 2.0 - vec2<f32>(1.0)) * 2.0;
+    var v = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    let t = max(-v.z, 0.0);
+    v.x += select(t, -t, v.x >= 0.0);
+    v.y += select(t, -t, v.y >= 0.0);
+    return normalize(v);
+}
+
 fn shade_pbr_character(
     in: VertexOut,
     t0: vec4<f32>,
@@ -2377,19 +2390,69 @@ fn shade_pbr_character(
     let b_uv = raw_b * inverseSqrt(max(b_len2, 1e-16));
 
     let nm_xy = (t1.rg * 2.0 - vec2<f32>(1.0)) * (normal_strength * uv_valid * vert_detail);
-    let nm_z = sqrt(max(1.0 - dot(nm_xy, nm_xy), 0.08));
+    var nm_z = sqrt(max(1.0 - dot(nm_xy, nm_xy), 0.08));
     var n = normalize(t_uv * nm_xy.x + b_uv * nm_xy.y + n_geo * nm_z);
 
-    // Dedicated Triplanar Sparkly Fluffy Snowball Surface (`Bay #108 SET_mGenSnowBall`):
-    // 100% 3D world/object-aligned triplanar snow micro-relief (ZERO UV poles or stretching!),
-    // crisp alpine white powder albedo with soft cool glacier-blue pocket shading.
+    // Dedicated Object-Space Triplanar Sparkly Fluffy Snowball Surface (`Bay #108 SET_mGenSnowBall`):
+    // 100% 3D object-space triplanar snow clumps, bumpy normal relief & Frostbite crystal glitter
+    // decoded continuously from octahedral `uv0` so the entire snow surface rolls rigidly with the
+    // snowball (ZERO world-space locking, ZERO UV poles, ZERO octant seams!).
     var snow_cavity = 1.0;
+    var snow_p_obj = vec3<f32>(0.0, 0.0, 1.0);
+    var snow_p_local = vec3<f32>(0.0);
+    var snow_fp = 0.01;
+    var snow_t_obj = vec3<f32>(1.0, 0.0, 0.0);
+    var snow_b_obj = vec3<f32>(0.0, 1.0, 0.0);
+    var snow_t_w = vec3<f32>(1.0, 0.0, 0.0);
+    var snow_b_w = vec3<f32>(0.0, 1.0, 0.0);
+    var snow_basis_valid = 0.0;
     if (is_snowball_pbr) {
-        let tw_raw = pow(abs(n_geo), vec3<f32>(4.0));
+        // Recover raw vertex octahedral UV0 (immune to any runtime scroll/offset) and decode exact S^2 direction.
+        let raw_snow_uv = in.uv0 - material.scroll.xy * camera.time.x - material.offset.xy;
+        let p_obj = snowball_oct_decode(raw_snow_uv);
+        // Reference radius (~5.7u matches Giant Rolling Snowball) preserves clump, crust & glitter scale.
+        let p_snow = p_obj * 5.7;
+        let dpx = dpdx(p_obj);
+        let dpy = dpdy(p_obj);
+        snow_p_obj = p_obj;
+        snow_p_local = p_snow;
+        snow_fp = max(length(dpx), length(dpy)) * 5.7;
+
+        // Build exact orthonormal object-space tangent frame `(t_obj, b_obj, p_obj)` and map it into
+        // world space `(t_w, b_w, n_geo)` via the 2x2 surface Jacobian `(dpx, dpy) -> (dx, dy)`.
+        // Because `p_obj` is continuous in value and 1st derivative across all 8 octant boundaries,
+        // both the bumpy snow normal and glitter micro-crystal facets rotate 100% seamlessly with the ball!
+        let ref_axis = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(p_obj.z) > 0.85);
+        let t_obj = normalize(cross(ref_axis, p_obj));
+        let b_obj = cross(p_obj, t_obj);
+        let e1_o = (dpx - p_obj * dot(dpx, p_obj)) * 1024.0;
+        let e2_o = (dpy - p_obj * dot(dpy, p_obj)) * 1024.0;
+        let e1_w = (dx - n_geo * dot(dx, n_geo)) * 1024.0;
+        let e2_w = (dy - n_geo * dot(dy, n_geo)) * 1024.0;
+        let u1 = cross(e2_o, p_obj);
+        let u2 = cross(p_obj, e1_o);
+        let det_o = dot(e1_o, u1);
+        let s_det = select(1.0, -1.0, det_o < 0.0);
+        let raw_tw = (dot(t_obj, u1) * e1_w + dot(t_obj, u2) * e2_w) * s_det;
+        let raw_bw = (dot(b_obj, u1) * e1_w + dot(b_obj, u2) * e2_w) * s_det;
+        let tw_len2 = dot(raw_tw, raw_tw);
+        let t_w = raw_tw * inverseSqrt(max(tw_len2, 1e-16));
+        let bw_orth = raw_bw - t_w * dot(raw_bw, t_w);
+        let bw_len2 = dot(bw_orth, bw_orth);
+        let b_w = bw_orth * inverseSqrt(max(bw_len2, 1e-16));
+        let basis_ok = select(0.0, 1.0, abs(det_o) > 1e-9 && tw_len2 > 1e-12 && bw_len2 > 1e-12);
+        snow_t_obj = t_obj;
+        snow_b_obj = b_obj;
+        snow_t_w = t_w;
+        snow_b_w = b_w;
+        snow_basis_valid = basis_ok;
+
+        // Object-space triplanar blend weights locked strictly to `p_obj` (never shift while rolling!)
+        let tw_raw = pow(abs(p_obj), vec3<f32>(4.0));
         let tw = tw_raw / max(tw_raw.x + tw_raw.y + tw_raw.z, 1e-4);
-        let p_c = in.world * 1.15;
-        let p_f = in.world * 4.85;
-        // Triplanar 2-octave packed-snow clumps + fine powder grain
+        let p_c = p_snow * 1.15;
+        let p_f = p_snow * 4.85;
+        // Triplanar 2-octave packed-snow clumps + fine powder grain (100% object-space!)
         let c_xy = noise2(p_c.xy);
         let c_yz = noise2(p_c.yz);
         let c_xz = noise2(p_c.xz);
@@ -2400,23 +2463,25 @@ fn shade_pbr_character(
         let f_xz = noise2(p_f.xz + vec2<f32>(19.2, 8.3));
         let grain = f_xy * tw.z + f_yz * tw.x + f_xz * tw.y;
 
-        // Analytical finite-difference triplanar snow bump gradient (2-octave clump + powder crust, seamless 360°)
+        // Analytical finite-difference object-space triplanar snow bump gradient (2-octave clump + powder crust,
+        // seamless 360°) rotated into world space via `(t_obj, b_obj) -> (t_w, b_w)`.
         let eps_s = 0.08;
-        let gx_n = (noise2((in.world.xy + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((in.world.xy - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.z
-                 + (noise2((in.world.xz + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((in.world.xz - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.y
-                 + 0.42 * ((noise2((in.world.xy + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((in.world.xy - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.z
-                         + (noise2((in.world.xz + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((in.world.xz - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.y);
-        let gy_n = (noise2((in.world.xy + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((in.world.xy - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.z
-                 + (noise2((in.world.yz + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((in.world.yz - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.x
-                 + 0.42 * ((noise2((in.world.xy + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((in.world.xy - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.z
-                         + (noise2((in.world.yz + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((in.world.yz - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.x);
-        let gz_n = (noise2((in.world.yz + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((in.world.yz - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.x
-                 + (noise2((in.world.xz + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((in.world.xz - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.y
-                 + 0.42 * ((noise2((in.world.yz + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((in.world.yz - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.x
-                         + (noise2((in.world.xz + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((in.world.xz - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.y);
-        let tri_grad = vec3<f32>(gx_n, gy_n, gz_n);
-        let surf_grad = tri_grad - n_geo * dot(tri_grad, n_geo);
-        n = normalize(n_geo - surf_grad * 1.18);
+        let gx_n = (noise2((p_snow.xy + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((p_snow.xy - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.z
+                 + (noise2((p_snow.xz + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((p_snow.xz - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.y
+                 + 0.42 * ((noise2((p_snow.xy + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((p_snow.xy - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.z
+                         + (noise2((p_snow.xz + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((p_snow.xz - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.y);
+        let gy_n = (noise2((p_snow.xy + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((p_snow.xy - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.z
+                 + (noise2((p_snow.yz + vec2<f32>(eps_s, 0.0)) * 2.2) - noise2((p_snow.yz - vec2<f32>(eps_s, 0.0)) * 2.2)) * tw.x
+                 + 0.42 * ((noise2((p_snow.xy + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((p_snow.xy - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.z
+                         + (noise2((p_snow.yz + vec2<f32>(eps_s * 0.5, 0.0)) * 6.4) - noise2((p_snow.yz - vec2<f32>(eps_s * 0.5, 0.0)) * 6.4)) * tw.x);
+        let gz_n = (noise2((p_snow.yz + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((p_snow.yz - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.x
+                 + (noise2((p_snow.xz + vec2<f32>(0.0, eps_s)) * 2.2) - noise2((p_snow.xz - vec2<f32>(0.0, eps_s)) * 2.2)) * tw.y
+                 + 0.42 * ((noise2((p_snow.yz + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((p_snow.yz - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.x
+                         + (noise2((p_snow.xz + vec2<f32>(0.0, eps_s * 0.5)) * 6.4) - noise2((p_snow.xz - vec2<f32>(0.0, eps_s * 0.5)) * 6.4)) * tw.y);
+        let tri_grad_obj = vec3<f32>(gx_n, gy_n, gz_n);
+        let surf_grad_w = (t_w * dot(tri_grad_obj, t_obj) + b_w * dot(tri_grad_obj, b_obj)) * basis_ok;
+        n = normalize(n_geo - surf_grad_w * 1.18);
+        nm_z = 1.0;
 
         // Fresh alpine snow powder palette (rich tactile snow-clump relief & cool glacier-blue pockets
         // staying well below ACES clip so Frostbite micro-crystal pinpoints sparkle sharply on top!)
@@ -2549,15 +2614,15 @@ fn shade_pbr_character(
         snow_fx += fluff_col * sector_lit * (powder_fuzz * 0.24 * snow_cavity);
 
         // Authentic DICE Frostbite (BF1 / Star Wars Battlefront Hoth) pixel-crisp stochastic
-        // micro-crystal snow glitter: footprint-adaptive 3D micro-facet voxels stay razor-sharp
-        // (~1-2 pixels) from macro close-up to 45m with ZERO circular polka-dots!
-        let world_fp = max(length(dx), length(dy));
+        // micro-crystal snow glitter: object-space 3D micro-facet voxels (`snow_p_local`) with
+        // world-rotated facet normals stay razor-sharp (~1-2 pixels) from macro close-up to 45m
+        // AND physically roll & twinkle across the sun as the snowball tumbles!
         let dist_sp = 1.0 - smoothstep(32.0, 78.0, dist_eye);
         if (dist_sp > 0.01) {
             let h_s1 = normalize(key_dir + view);
             let h_s2 = normalize(fill_dir + view);
             // Lock micro-crystal voxel scale to ~1.5 screen pixels across distance via smooth octave MIP crossfade.
-            let log_oct = clamp(-log2(max(world_fp, 0.0012) * 26.0), 0.0, 5.5);
+            let log_oct = clamp(-log2(max(snow_fp, 0.0012) * 26.0), 0.0, 5.5);
             let oct0 = floor(log_oct);
             let oct_t = fract(log_oct);
             let sun_gate = 0.20 + 0.80 * ndl_s * world_sh;
@@ -2570,13 +2635,21 @@ fn shade_pbr_character(
                 for (var ly = 0; ly < 2; ly = ly + 1) {
                     let freq = freq_base * select(1.0, 1.63, ly == 1);
                     let seed_off = select(vec3<f32>(0.0), vec3<f32>(31.7, 17.3, 43.1), ly == 1);
-                    let cell = floor(in.world * freq + seed_off);
+                    let cell = floor(snow_p_local * freq + seed_off);
                     let rnd = hash33(cell);
                     let rnd2 = hash33(cell + vec3<f32>(53.1, 19.7, 89.3));
 
-                    // Random 3D ice micro-crystal facet orientation (no circular disc mask!)
-                    let jitter = normalize(rnd * 2.0 - vec3<f32>(1.0) + vec3<f32>(1e-4));
-                    let mn = normalize(n + jitter * 0.96);
+                    // Random 3D ice micro-crystal facet orientation in object space, transformed into
+                    // world space so each frozen ice crystal glints dynamically as the snowball rolls!
+                    let jitter_obj = normalize(rnd * 2.0 - vec3<f32>(1.0) + vec3<f32>(1e-4));
+                    let jitter_w = select(
+                        jitter_obj,
+                        snow_t_w * dot(jitter_obj, snow_t_obj)
+                            + snow_b_w * dot(jitter_obj, snow_b_obj)
+                            + n_geo * dot(jitter_obj, snow_p_obj),
+                        snow_basis_valid > 0.5,
+                    );
+                    let mn = normalize(n + jitter_w * 0.96);
                     let d_sun = max(dot(mn, h_s1), 0.0);
                     let d_fill = max(dot(mn, h_s2), 0.0);
 

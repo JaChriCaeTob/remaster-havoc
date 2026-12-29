@@ -44,6 +44,7 @@ impl Role {
         Role::ALL.into_iter().find(|r| r.key() == key)
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Role::MenuTitle => "Menu titles",
@@ -55,6 +56,7 @@ impl Role {
         }
     }
 
+    #[allow(dead_code)]
     pub fn about(self) -> &'static str {
         match self {
             Role::MenuTitle => "Headings and entries of the menus.",
@@ -67,6 +69,7 @@ impl Role {
     }
 
     /// Sample text for previews.
+    #[allow(dead_code)]
     pub fn sample(self) -> &'static str {
         match self {
             Role::MenuTitle => "Options",

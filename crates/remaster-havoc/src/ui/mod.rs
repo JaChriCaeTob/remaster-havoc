@@ -18,9 +18,11 @@ use crate::assets::Assets;
 use crate::data::GameData;
 use crate::fonts::{Role, Source};
 use crate::gamepad::{ControllerKind, GamepadFrame};
+use crate::i18n::{self, t};
 use crate::save::{self, SaveBank, SLOT_COUNT};
 use crate::settings::{
-    BindAction, BindKey, DlssMode, FpsCap, GraphicsQuality, KeyBindings, LightShadows, Settings, ThemeMode,
+    BindAction, BindKey, DlssMode, FpsCap, GraphicsQuality, HudStyle, KeyBindings, Language,
+    LightShadows, Settings, ThemeMode,
 };
 use crate::updater::{self, UpdateState, Updater};
 use crate::video::{self, FfmpegInstallState, FfmpegInstaller};
@@ -69,14 +71,86 @@ enum Page {
     Quit,
 }
 
-const ENTRIES: [(&str, Page); 6] = [
-    ("Play", Page::Play),
-    ("Level Select", Page::LevelSelect),
-    ("Options", Page::Options),
-    ("Extras", Page::Extras),
-    ("Dev", Page::Dev),
-    ("Quit", Page::Quit),
+const ENTRY_PAGES: [Page; 6] = [
+    Page::Play,
+    Page::LevelSelect,
+    Page::Options,
+    Page::Extras,
+    Page::Dev,
+    Page::Quit,
 ];
+
+fn entry_label(page: Page, lang: Language) -> &'static str {
+    match page {
+        Page::Play => t(lang, "Play", "Jouer", "Jugar", "Gioca", "Spielen"),
+        Page::LevelSelect => t(lang, "Level Select", "Niveaux", "Niveles", "Livelli", "Levelauswahl"),
+        Page::Options => t(lang, "Options", "Options", "Opciones", "Opzioni", "Optionen"),
+        Page::Extras => t(lang, "Extras", "Bonus", "Extras", "Extra", "Extras"),
+        Page::Dev => "Dev",
+        Page::Quit => t(lang, "Quit", "Quitter", "Salir", "Esci", "Beenden"),
+        _ => "",
+    }
+}
+
+enum MeshExportNote {
+    Exporting(&'static str),
+    Done {
+        written: usize,
+        levels: usize,
+        kept: usize,
+        failed: usize,
+    },
+    Failed(String),
+}
+
+impl MeshExportNote {
+    fn format(&self, lang: Language) -> String {
+        match self {
+            Self::Exporting(target) => match lang {
+                Language::English => format!("Exporting meshes for {target}…"),
+                Language::French => format!("Exportation des maillages pour {target}…"),
+                Language::Spanish => format!("Exportando mallas para {target}…"),
+                Language::Italian => format!("Esportazione mesh per {target}…"),
+                Language::German => format!("Exportiere Meshes für {target}…"),
+            },
+            Self::Done { written, levels, kept, failed } => {
+                let mut msg = match lang {
+                    Language::English => format!("Exported {written} mesh(es) across {levels} level(s)"),
+                    Language::French => format!("{written} maillage(s) exporté(s) sur {levels} niveau(x)"),
+                    Language::Spanish => format!("{written} malla(s) exportada(s) de {levels} nivel(es)"),
+                    Language::Italian => format!("{written} mesh esportate da {levels} livello/i"),
+                    Language::German => format!("{written} Mesh(es) aus {levels} Level(n) exportiert"),
+                };
+                if *kept > 0 {
+                    msg += &match lang {
+                        Language::English => format!(" ({kept} already exported, kept)"),
+                        Language::French => format!(" ({kept} déjà exporté(s), conservé(s))"),
+                        Language::Spanish => format!(" ({kept} ya exportada(s), conservada(s))"),
+                        Language::Italian => format!(" ({kept} già esportate, mantenute)"),
+                        Language::German => format!(" ({kept} bereits vorhanden, belassen)"),
+                    };
+                }
+                if *failed > 0 {
+                    msg += &match lang {
+                        Language::English => format!(" · {failed} failed"),
+                        Language::French => format!(" · {failed} échec(s)"),
+                        Language::Spanish => format!(" · {failed} error(es)"),
+                        Language::Italian => format!(" · {failed} errore/i"),
+                        Language::German => format!(" · {failed} fehlgeschlagen"),
+                    };
+                }
+                msg
+            }
+            Self::Failed(e) => match lang {
+                Language::English => format!("Mesh export failed: {e}"),
+                Language::French => format!("Échec de l'exportation : {e}"),
+                Language::Spanish => format!("Error al exportar mallas: {e}"),
+                Language::Italian => format!("Esportazione mesh fallita: {e}"),
+                Language::German => format!("Mesh-Export fehlgeschlagen: {e}"),
+            },
+        }
+    }
+}
 
 impl Page {
     /// Pages that take the whole screen below the header.
@@ -129,7 +203,7 @@ pub struct Menu {
     dev_item_count: usize,
     /// Background `.obj` mesh export status in `Page::Dev`.
     mesh_export_rx: Option<Receiver<Result<crate::rework_mesh::MeshExportReport, String>>>,
-    mesh_export_note: Option<String>,
+    mesh_export_note: Option<MeshExportNote>,
     /// Cached count of active external `.obj` overrides in `<rework>/meshes/`.
     mesh_override_count: Option<usize>,
     /// Focused button index inside `Page::Quit` (`0` = Quit, `1` = Stay).
@@ -139,7 +213,7 @@ pub struct Menu {
     folder_edit: String,
     rework_edit: String,
     browse_rx: Option<(BrowseTarget, Receiver<Option<PathBuf>>)>,
-    browse_note: Option<String>,
+    browse_dialog_unavailable: bool,
     textures: Option<textures::TextureViewer>,
     levels: Option<levels::LevelBrowser>,
     /// Inline confirmation state before deleting a save slot.
@@ -215,7 +289,7 @@ impl Menu {
             folder_edit: settings.game_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             rework_edit: settings.rework().root().display().to_string(),
             browse_rx: None,
-            browse_note: None,
+            browse_dialog_unavailable: false,
             textures: None,
             levels: None,
             confirm_delete_slot: None,
@@ -351,7 +425,7 @@ impl Menu {
         if self.browse_rx.is_some() {
             return;
         }
-        self.browse_note = None;
+        self.browse_dialog_unavailable = false;
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("folder-picker".into())
@@ -369,7 +443,7 @@ impl Menu {
         match rx.try_recv() {
             Ok(Some(path)) => {
                 self.browse_rx = None;
-                self.browse_note = None;
+                self.browse_dialog_unavailable = false;
                 match target {
                     BrowseTarget::GameFolder => {
                         self.folder_edit = path.display().to_string();
@@ -388,7 +462,7 @@ impl Menu {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.browse_rx = None;
-                self.browse_note = Some("No system folder dialog available — paste the folder path above.".to_owned());
+                self.browse_dialog_unavailable = true;
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -426,22 +500,17 @@ impl Menu {
             match rx.try_recv() {
                 Ok(Ok(rep)) => {
                     self.mesh_export_rx = None;
-                    let mut msg = format!(
-                        "Exported {} mesh(es) across {} level(s)",
-                        rep.written, rep.levels
-                    );
-                    if rep.kept > 0 {
-                        msg += &format!(" ({} already exported, kept)", rep.kept);
-                    }
-                    if !rep.failed.is_empty() {
-                        msg += &format!(" · {} failed", rep.failed.len());
-                    }
-                    self.mesh_export_note = Some(msg);
+                    self.mesh_export_note = Some(MeshExportNote::Done {
+                        written: rep.written,
+                        levels: rep.levels,
+                        kept: rep.kept,
+                        failed: rep.failed.len(),
+                    });
                     self.mesh_override_count = None;
                 }
                 Ok(Err(e)) => {
                     self.mesh_export_rx = None;
-                    self.mesh_export_note = Some(format!("Mesh export failed: {e}"));
+                    self.mesh_export_note = Some(MeshExportNote::Failed(e));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.mesh_export_rx = None;
@@ -452,6 +521,7 @@ impl Menu {
             }
         }
 
+        let lang = settings.language;
         let p = current();
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
@@ -499,7 +569,14 @@ impl Menu {
                 painter.text(
                     Pos2::new(rect.max.x + 16.0, rect.center().y),
                     Align2::LEFT_CENTER,
-                    "Rayman 3: Hoodlum Havoc · Remastered",
+                    t(
+                        lang,
+                        "Rayman 3: Hoodlum Havoc · Remastered",
+                        "Rayman 3: Hoodlum Havoc · Remasterisé",
+                        "Rayman 3: Hoodlum Havoc · Remasterizado",
+                        "Rayman 3: Hoodlum Havoc · Rimasterizzato",
+                        "Rayman 3: Hoodlum Havoc · Remastered",
+                    ),
                     semibold(16.0),
                     p.accent,
                 );
@@ -526,7 +603,14 @@ impl Menu {
                 painter.text(
                     Pos2::new(left, rect.max.y + 8.0),
                     Align2::LEFT_TOP,
-                    "Rayman 3 · Remastered",
+                    t(
+                        lang,
+                        "Rayman 3 · Remastered",
+                        "Rayman 3 · Remasterisé",
+                        "Rayman 3 · Remasterizado",
+                        "Rayman 3 · Rimasterizzato",
+                        "Rayman 3 · Remastered",
+                    ),
                     semibold(15.5),
                     p.accent,
                 );
@@ -537,7 +621,14 @@ impl Menu {
             painter.text(
                 Pos2::new(left, top + 70.0),
                 Align2::LEFT_TOP,
-                "Rayman 3: Hoodlum Havoc · Remastered",
+                t(
+                    lang,
+                    "Rayman 3: Hoodlum Havoc · Remastered",
+                    "Rayman 3: Hoodlum Havoc · Remasterisé",
+                    "Rayman 3: Hoodlum Havoc · Remasterizado",
+                    "Rayman 3: Hoodlum Havoc · Rimasterizzato",
+                    "Rayman 3: Hoodlum Havoc · Remastered",
+                ),
                 semibold(17.0),
                 p.accent,
             );
@@ -612,10 +703,10 @@ impl Menu {
         if !back_consumed {
             if self.page == Page::Home && !self.home_right_focused {
                 if down {
-                    self.hover = (self.hover + 1) % ENTRIES.len();
+                    self.hover = (self.hover + 1) % ENTRY_PAGES.len();
                 }
                 if up {
-                    self.hover = (self.hover + ENTRIES.len() - 1) % ENTRIES.len();
+                    self.hover = (self.hover + ENTRY_PAGES.len() - 1) % ENTRY_PAGES.len();
                 }
                 if nav_right {
                     self.home_right_focused = true;
@@ -643,11 +734,11 @@ impl Menu {
                 Ok(d) if self.page == Page::Textures => {
                     let viewer = self.textures.get_or_insert_with(|| textures::TextureViewer::new(d, assets.clone()));
                     viewer.set_assets(assets.clone());
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| viewer.show(ui));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| viewer.show(ui, lang));
                 }
                 Ok(d) => {
                     let browser = self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
-                    if let Some(name) = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| browser.show(ui)).inner {
+                    if let Some(name) = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| browser.show(ui, lang)).inner {
                         actions.push(Action::ViewLevel(name));
                     }
                 }
@@ -658,8 +749,12 @@ impl Menu {
                 }
             }
             let back_dest = if self.page == Page::Textures { Page::Dev } else { Page::Extras };
-            let back_label = if back_dest == Page::Dev { "Back to Dev (Esc)" } else { "Back to Extras (Esc)" };
-            let back_rect = Rect::from_min_size(Pos2::new(left, screen.max.y - 44.0), Vec2::new(176.0, 30.0));
+            let back_label = if back_dest == Page::Dev {
+                t(lang, "Back to Dev (Esc)", "Retour à Dev (Esc)", "Volver a Dev (Esc)", "Torna a Dev (Esc)", "Zurück zu Dev (Esc)")
+            } else {
+                t(lang, "Back to Extras (Esc)", "Retour Bonus (Esc)", "Volver a Extras (Esc)", "Torna a Extra (Esc)", "Zurück zu Extras (Esc)")
+            };
+            let back_rect = Rect::from_min_size(Pos2::new(left, screen.max.y - 44.0), Vec2::new(260.0, 30.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(back_rect), |ui| {
                 if ui
                     .add(
@@ -680,9 +775,10 @@ impl Menu {
         let step = 56.0;
         let x = left + 32.0;
         let mut mouse_hover = None;
-        for (i, (label, page)) in ENTRIES.iter().enumerate() {
+        for (i, &page) in ENTRY_PAGES.iter().enumerate() {
+            let label = entry_label(page, lang);
             let pos = Pos2::new(x, y0 + i as f32 * step);
-            let galley = painter.layout_no_wrap(label.to_string(), display(36.0), p.ink);
+            let galley = painter.layout_no_wrap(label.to_owned(), display(36.0), p.ink);
             let rect = Rect::from_min_size(pos, galley.size() + Vec2::new(34.0, 0.0));
             let resp = ui.interact(rect, ui.scope_id().with(("entry", i)), egui::Sense::click());
             if resp.hovered() {
@@ -692,7 +788,7 @@ impl Menu {
                 clicked = Some(i);
             }
             let active = if nav_open {
-                self.page.owner_entry() == Some(*page)
+                self.page.owner_entry() == Some(page)
             } else {
                 !self.home_right_focused && i == self.hover
             };
@@ -711,7 +807,7 @@ impl Menu {
             }
         }
         if let Some(i) = clicked {
-            let page = ENTRIES[i].1;
+            let page = ENTRY_PAGES[i];
             self.hover = i;
             self.home_right_focused = false;
             self.options_focus = 0;
@@ -726,7 +822,7 @@ impl Menu {
         let dot_index = if nav_open {
             self.page
                 .owner_entry()
-                .and_then(|owner| ENTRIES.iter().position(|(_, p)| *p == owner))
+                .and_then(|owner| ENTRY_PAGES.iter().position(|&p| p == owner))
                 .unwrap_or(0)
         } else {
             self.hover
@@ -738,9 +834,9 @@ impl Menu {
         if (*y - target).abs() > 0.5 {
             ui.ctx().request_repaint();
         }
-        let t = ui.input(|i| i.time) as f32;
+        let now = ui.input(|i| i.time) as f32;
         let dot_alpha: f32 = if self.page == Page::Home && self.home_right_focused { 0.35 } else { 1.0 };
-        glow_dot(&painter, Pos2::new(left + 11.0, *y), 7.5 * dot_alpha.max(0.75), (1.0 + 0.12 * (t * 2.4).sin()) * dot_alpha);
+        glow_dot(&painter, Pos2::new(left + 11.0, *y), 7.5 * dot_alpha.max(0.75), (1.0 + 0.12 * (now * 2.4).sin()) * dot_alpha);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
 
         // Lazily decode the 9 official world covers once when game data is ready.
@@ -756,14 +852,14 @@ impl Menu {
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
             Page::Home => self.home_page(ui, settings, data, saves, page_nav, &mut actions),
-            Page::Play => self.play_page(ui, data, saves, pad, page_nav, &mut actions),
-            Page::LevelSelect => self.level_select_page(ui, data, saves, pad, page_nav, &mut actions),
-            Page::Extras => self.extras_page(ui, data, achievements, page_nav),
-            Page::Achievements => self.achievements_page(ui, achievements),
+            Page::Play => self.play_page(ui, data, saves, pad, page_nav, lang, &mut actions),
+            Page::LevelSelect => self.level_select_page(ui, data, saves, pad, page_nav, lang, &mut actions),
+            Page::Extras => self.extras_page(ui, data, achievements, page_nav, lang),
+            Page::Achievements => self.achievements_page(ui, achievements, lang),
             Page::Dev => self.dev_page(ui, settings, data, assets, page_nav, &mut actions),
-            Page::Fonts => self.fonts_page(ui, assets),
+            Page::Fonts => self.fonts_page(ui, assets, lang),
             Page::Changelog => {
-                if self.changelog.show(ui, &mut self.updater, page_nav, &mut actions) {
+                if self.changelog.show(ui, &mut self.updater, page_nav, lang, &mut actions) {
                     self.page = self.changelog_return_page;
                     self.home_right_focused = false;
                 }
@@ -801,17 +897,50 @@ impl Menu {
                     .inner_margin(egui::Margin::symmetric(28, 24))
                     .show(ui, |ui| {
                         ui.set_max_width(420.0);
-                        ui.label(egui::RichText::new("Quit Remaster Havoc?").font(display(34.0)).color(p.ink));
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Quit Remaster Havoc?",
+                                "Quitter Remaster Havoc ?",
+                                "¿Salir de Remaster Havoc?",
+                                "Uscire da Remaster Havoc?",
+                                "Remaster Havoc beenden?",
+                            ))
+                            .font(display(34.0))
+                            .color(p.ink),
+                        );
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Your settings and campaign progress are saved automatically.").font(body(15.0)).color(p.ink_muted));
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Your settings and campaign progress are saved automatically.",
+                                "Vos paramètres et votre progression sont sauvegardés automatiquement.",
+                                "Tus ajustes y el progreso de la campaña se guardan automáticamente.",
+                                "Le impostazioni e i progressi della campagna vengono salvati automaticamente.",
+                                "Deine Einstellungen und dein Kampagnenfortschritt werden automatisch gespeichert.",
+                            ))
+                            .font(body(15.0))
+                            .color(p.ink_muted),
+                        );
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
                             let f_quit = show_f && self.quit_focus == 0;
                             let f_stay = show_f && self.quit_focus == 1;
                             let q_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("Quit to Desktop").color(p.on_berry).font(semibold(15.5)))
-                                    .fill(p.berry)
-                                    .stroke(if f_quit { egui::Stroke::new(2.5, p.ink) } else { egui::Stroke::NONE }),
+                                egui::Button::new(
+                                    egui::RichText::new(t(
+                                        lang,
+                                        "Quit to Desktop",
+                                        "Quitter vers le bureau",
+                                        "Salir al escritorio",
+                                        "Esci al desktop",
+                                        "Beenden",
+                                    ))
+                                    .color(p.on_berry)
+                                    .font(semibold(15.5)),
+                                )
+                                .fill(p.berry)
+                                .stroke(if f_quit { egui::Stroke::new(2.5, p.ink) } else { egui::Stroke::NONE }),
                             );
                             if q_resp.hovered() {
                                 self.quit_focus = 0;
@@ -820,15 +949,19 @@ impl Menu {
                                 actions.push(Action::Quit);
                             }
                             let s_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("Stay").color(p.ink).font(semibold(15.0)))
-                                    .fill(if f_stay { p.surface_hi } else { p.surface })
-                                    .stroke(if f_stay {
-                                        egui::Stroke::new(2.5, p.accent)
-                                    } else if p.dark {
-                                        egui::Stroke::NONE
-                                    } else {
-                                        egui::Stroke::new(1.0, p.border)
-                                    }),
+                                egui::Button::new(
+                                    egui::RichText::new(t(lang, "Stay", "Rester", "Quedarse", "Resta", "Bleiben"))
+                                        .color(p.ink)
+                                        .font(semibold(15.0)),
+                                )
+                                .fill(if f_stay { p.surface_hi } else { p.surface })
+                                .stroke(if f_stay {
+                                    egui::Stroke::new(2.5, p.accent)
+                                } else if p.dark {
+                                    egui::Stroke::NONE
+                                } else {
+                                    egui::Stroke::new(1.0, p.border)
+                                }),
                             );
                             if s_resp.hovered() {
                                 self.quit_focus = 1;
@@ -842,41 +975,135 @@ impl Menu {
             Page::Levels | Page::Textures => {}
         });
 
+        // Re-read language in case Options → Display → Language changed it this frame.
+        let lang = settings.language;
+
         // Clean footer: context-aware navigation hint on left, GitHub link + version + interactive update status on right
         let nav_hint = if pad.connected {
             let ps = pad.kind == ControllerKind::PlayStation;
             let nin = pad.kind == ControllerKind::Nintendo;
             let (confirm, back, bumpers) = if ps {
-                ("Cross", "Circle", "L1/R1")
+                (
+                    t(lang, "Cross", "Croix", "Equis", "Croce", "Kreuz"),
+                    t(lang, "Circle", "Rond", "Círculo", "Cerchio", "Kreis"),
+                    "L1/R1",
+                )
             } else if nin {
                 ("B", "A", "L/R")
             } else {
                 ("A", "B", "LB/RB")
             };
+            let dpad = t(lang, "D-Pad", "Croix", "Cruceta", "D-Pad", "Steuerkreuz");
             match self.page {
-                Page::Home if !self.home_right_focused => {
-                    format!("D-Pad ↑↓ Menu · → Quick Actions · {confirm} Open")
-                }
-                Page::Home => format!("D-Pad ↑↓ Select · {confirm} Confirm · ← / {back} Menu"),
-                Page::Options => format!("{bumpers} Tab · D-Pad ↑↓ Row · ←→ Adjust · {confirm} Toggle · {back} Back"),
-                Page::Play => format!("{bumpers} Save Slot · D-Pad ↑↓ Select · {confirm} Launch · {back} Back"),
+                Page::Home if !self.home_right_focused => match lang {
+                    Language::English => format!("{dpad} ↑↓ Menu · → Quick Actions · {confirm} Open"),
+                    Language::French => format!("{dpad} ↑↓ Menu · → Actions rapides · {confirm} Ouvrir"),
+                    Language::Spanish => format!("{dpad} ↑↓ Menú · → Acciones rápidas · {confirm} Abrir"),
+                    Language::Italian => format!("{dpad} ↑↓ Menu · → Azioni rapide · {confirm} Apri"),
+                    Language::German => format!("{dpad} ↑↓ Menü · → Schnellaktionen · {confirm} Öffnen"),
+                },
+                Page::Home => match lang {
+                    Language::English => format!("{dpad} ↑↓ Select · {confirm} Confirm · ← / {back} Menu"),
+                    Language::French => format!("{dpad} ↑↓ Choisir · {confirm} Valider · ← / {back} Menu"),
+                    Language::Spanish => format!("{dpad} ↑↓ Elegir · {confirm} Confirmar · ← / {back} Menú"),
+                    Language::Italian => format!("{dpad} ↑↓ Seleziona · {confirm} Conferma · ← / {back} Menu"),
+                    Language::German => format!("{dpad} ↑↓ Wählen · {confirm} Bestätigen · ← / {back} Menü"),
+                },
+                Page::Options => match lang {
+                    Language::English => format!("{bumpers} Tab · {dpad} ↑↓ Row · ←→ Adjust · {confirm} Toggle · {back} Back"),
+                    Language::French => format!("{bumpers} Onglet · {dpad} ↑↓ Ligne · ←→ Régler · {confirm} Basculer · {back} Retour"),
+                    Language::Spanish => format!("{bumpers} Pestaña · {dpad} ↑↓ Fila · ←→ Ajustar · {confirm} Cambiar · {back} Volver"),
+                    Language::Italian => format!("{bumpers} Scheda · {dpad} ↑↓ Riga · ←→ Regola · {confirm} Attiva · {back} Indietro"),
+                    Language::German => format!("{bumpers} Tab · {dpad} ↑↓ Zeile · ←→ Anpassen · {confirm} Umschalten · {back} Zurück"),
+                },
+                Page::Play => match lang {
+                    Language::English => format!("{bumpers} Save Slot · {dpad} ↑↓ Select · {confirm} Launch · {back} Back"),
+                    Language::French => format!("{bumpers} Partie · {dpad} ↑↓ Choisir · {confirm} Lancer · {back} Retour"),
+                    Language::Spanish => format!("{bumpers} Ranura · {dpad} ↑↓ Elegir · {confirm} Iniciar · {back} Volver"),
+                    Language::Italian => format!("{bumpers} Slot · {dpad} ↑↓ Seleziona · {confirm} Avvia · {back} Indietro"),
+                    Language::German => format!("{bumpers} Platz · {dpad} ↑↓ Wählen · {confirm} Starten · {back} Zurück"),
+                },
                 Page::LevelSelect => {
                     if self.level_select.in_chapters {
-                        format!("{bumpers} Slot · D-Pad ↑↓ Chapter · ←→ World · {confirm} Play · {back} Worlds")
+                        match lang {
+                            Language::English => format!("{bumpers} Slot · {dpad} ↑↓ Chapter · ←→ World · {confirm} Play · {back} Worlds"),
+                            Language::French => format!("{bumpers} Partie · {dpad} ↑↓ Chapitre · ←→ Monde · {confirm} Jouer · {back} Mondes"),
+                            Language::Spanish => format!("{bumpers} Ranura · {dpad} ↑↓ Capítulo · ←→ Mundo · {confirm} Jugar · {back} Mundos"),
+                            Language::Italian => format!("{bumpers} Slot · {dpad} ↑↓ Capitolo · ←→ Mondo · {confirm} Gioca · {back} Mondi"),
+                            Language::German => format!("{bumpers} Platz · {dpad} ↑↓ Kapitel · ←→ Welt · {confirm} Spielen · {back} Welten"),
+                        }
                     } else {
-                        format!("{bumpers} Slot · D-Pad ←→ Worlds · ↓ / {confirm} Chapters · {back} Back")
+                        match lang {
+                            Language::English => format!("{bumpers} Slot · {dpad} ←→ Worlds · ↓ / {confirm} Chapters · {back} Back"),
+                            Language::French => format!("{bumpers} Partie · {dpad} ←→ Mondes · ↓ / {confirm} Chapitres · {back} Retour"),
+                            Language::Spanish => format!("{bumpers} Ranura · {dpad} ←→ Mundos · ↓ / {confirm} Capítulos · {back} Volver"),
+                            Language::Italian => format!("{bumpers} Slot · {dpad} ←→ Mondi · ↓ / {confirm} Capitoli · {back} Indietro"),
+                            Language::German => format!("{bumpers} Platz · {dpad} ←→ Welten · ↓ / {confirm} Kapitel · {back} Zurück"),
+                        }
                     }
                 }
-                Page::Changelog => format!("D-Pad ↑↓ Select Version · {back} Back"),
-                _ => format!("D-Pad / Stick Navigate · {confirm} Select · {back} Back"),
+                Page::Changelog => match lang {
+                    Language::English => format!("{dpad} ↑↓ Select Version · {back} Back"),
+                    Language::French => format!("{dpad} ↑↓ Choisir version · {back} Retour"),
+                    Language::Spanish => format!("{dpad} ↑↓ Elegir versión · {back} Volver"),
+                    Language::Italian => format!("{dpad} ↑↓ Seleziona versione · {back} Indietro"),
+                    Language::German => format!("{dpad} ↑↓ Version wählen · {back} Zurück"),
+                },
+                _ => match lang {
+                    Language::English => format!("{dpad} / Stick Navigate · {confirm} Select · {back} Back"),
+                    Language::French => format!("{dpad} / Stick Naviguer · {confirm} Choisir · {back} Retour"),
+                    Language::Spanish => format!("{dpad} / Stick Navegar · {confirm} Elegir · {back} Volver"),
+                    Language::Italian => format!("{dpad} / Stick Naviga · {confirm} Seleziona · {back} Indietro"),
+                    Language::German => format!("{dpad} / Stick Navigieren · {confirm} Wählen · {back} Zurück"),
+                },
             }
         } else {
             match self.page {
-                Page::Home => "↑↓ Menu · → Right Panel · Enter Select · Esc Back".to_owned(),
-                Page::Options => "↑↓ Row · ←→ Adjust · Enter Toggle · Esc Back".to_owned(),
-                Page::LevelSelect => "←→ Scroll Worlds · Mouse Wheel Scroll · ↓ Chapters · Enter Play · Esc Back".to_owned(),
-                Page::Changelog => "↑↓ Select Version · Scroll Notes · Esc Back".to_owned(),
-                _ => "↑↓ Navigate · Enter Select · Esc Back".to_owned(),
+                Page::Home => t(
+                    lang,
+                    "↑↓ Menu · → Right Panel · Enter Select · Esc Back",
+                    "↑↓ Menu · → Panneau droit · Entrée Valider · Esc Retour",
+                    "↑↓ Menú · → Panel derecho · Intro Elegir · Esc Volver",
+                    "↑↓ Menu · → Pannello destro · Invio Seleziona · Esc Indietro",
+                    "↑↓ Menü · → Rechtes Feld · Enter Wählen · Esc Zurück",
+                )
+                .to_owned(),
+                Page::Options => t(
+                    lang,
+                    "↑↓ Row · ←→ Adjust · Enter Toggle · Esc Back",
+                    "↑↓ Ligne · ←→ Régler · Entrée Basculer · Esc Retour",
+                    "↑↓ Fila · ←→ Ajustar · Intro Cambiar · Esc Volver",
+                    "↑↓ Riga · ←→ Regola · Invio Attiva · Esc Indietro",
+                    "↑↓ Zeile · ←→ Anpassen · Enter Umschalten · Esc Zurück",
+                )
+                .to_owned(),
+                Page::LevelSelect => t(
+                    lang,
+                    "←→ Scroll Worlds · Mouse Wheel Scroll · ↓ Chapters · Enter Play · Esc Back",
+                    "←→ Mondes · Molette défiler · ↓ Chapitres · Entrée Jouer · Esc Retour",
+                    "←→ Mundos · Rueda desplaz. · ↓ Capítulos · Intro Jugar · Esc Volver",
+                    "←→ Mondi · Rotella scorri · ↓ Capitoli · Invio Gioca · Esc Indietro",
+                    "←→ Welten · Mausrad scrollen · ↓ Kapitel · Enter Spielen · Esc Zurück",
+                )
+                .to_owned(),
+                Page::Changelog => t(
+                    lang,
+                    "↑↓ Select Version · Scroll Notes · Esc Back",
+                    "↑↓ Choisir version · Faire défiler · Esc Retour",
+                    "↑↓ Elegir versión · Desplazar notas · Esc Volver",
+                    "↑↓ Seleziona versione · Scorri note · Esc Indietro",
+                    "↑↓ Version wählen · Hinweise scrollen · Esc Zurück",
+                )
+                .to_owned(),
+                _ => t(
+                    lang,
+                    "↑↓ Navigate · Enter Select · Esc Back",
+                    "↑↓ Naviguer · Entrée Valider · Esc Retour",
+                    "↑↓ Navegar · Intro Elegir · Esc Volver",
+                    "↑↓ Naviga · Invio Seleziona · Esc Indietro",
+                    "↑↓ Navigieren · Enter Wählen · Esc Zurück",
+                )
+                .to_owned(),
             }
         };
         painter.text(
@@ -893,63 +1120,157 @@ impl Menu {
         // Interactive version/update status indicator on far right of footer
         let (status_label, status_col, status_tip, status_clickable) = if crate::launcher::is_managed() {
             (
-                "Managed by RecompLauncher".to_owned(),
+                t(
+                    lang,
+                    "Managed by RecompLauncher",
+                    "Géré par RecompLauncher",
+                    "Gestionado por RecompLauncher",
+                    "Gestito da RecompLauncher",
+                    "Verwaltet von RecompLauncher",
+                )
+                .to_owned(),
                 p.emerald.gamma_multiply(0.9),
-                "RecompLauncher keeps Remaster Havoc up to date.".to_owned(),
+                t(
+                    lang,
+                    "RecompLauncher keeps Remaster Havoc up to date.",
+                    "RecompLauncher maintient Remaster Havoc à jour.",
+                    "RecompLauncher mantiene Remaster Havoc actualizado.",
+                    "RecompLauncher mantiene Remaster Havoc aggiornato.",
+                    "RecompLauncher hält Remaster Havoc aktuell.",
+                )
+                .to_owned(),
                 false,
             )
         } else {
             match &self.updater.state {
                 UpdateState::Checking { .. } => (
-                    "Checking updates…".to_owned(),
+                    t(lang, "Checking updates…", "Vérification…", "Comprobando…", "Verifica…", "Suche Updates…").to_owned(),
                     p.ink_muted.gamma_multiply(0.88),
-                    "Checking GitHub for newer releases…".to_owned(),
+                    t(
+                        lang,
+                        "Checking GitHub for newer releases…",
+                        "Recherche de nouvelles versions sur GitHub…",
+                        "Buscando nuevas versiones en GitHub…",
+                        "Verifica nuove versioni su GitHub…",
+                        "Suche auf GitHub nach neuen Versionen…",
+                    )
+                    .to_owned(),
                     false,
                 ),
                 UpdateState::Available(info) => (
-                    format!("Update {} available", info.tag_name),
+                    match lang {
+                        Language::English => format!("Update {} available", info.tag_name),
+                        Language::French => format!("MAJ {} disponible", info.tag_name),
+                        Language::Spanish => format!("Act. {} disponible", info.tag_name),
+                        Language::Italian => format!("Agg. {} disponibile", info.tag_name),
+                        Language::German => format!("Update {} verfügbar", info.tag_name),
+                    },
                     p.accent,
-                    format!("Update {} available — click to view or install automatically", info.tag_name),
+                    match lang {
+                        Language::English => format!("Update {} available — click to view or install automatically", info.tag_name),
+                        Language::French => format!("Mise à jour {} disponible — cliquez pour voir ou installer", info.tag_name),
+                        Language::Spanish => format!("Actualización {} disponible — pulsa para ver o instalar", info.tag_name),
+                        Language::Italian => format!("Aggiornamento {} disponibile — clicca per vedere o installare", info.tag_name),
+                        Language::German => format!("Update {} verfügbar — klicken zum Ansehen oder Installieren", info.tag_name),
+                    },
                     true,
                 ),
                 UpdateState::Downloading { downloaded, total, .. } => {
                     let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
                     (
-                        format!("Updating… {pct}%"),
+                        match lang {
+                            Language::English => format!("Updating… {pct}%"),
+                            Language::French => format!("Mise à jour… {pct} %"),
+                            Language::Spanish => format!("Actualizando… {pct}%"),
+                            Language::Italian => format!("Aggiornamento… {pct}%"),
+                            Language::German => format!("Aktualisiere… {pct} %"),
+                        },
                         p.accent,
-                        "Downloading update in background…".to_owned(),
+                        t(
+                            lang,
+                            "Downloading update in background…",
+                            "Téléchargement de la mise à jour en arrière-plan…",
+                            "Descargando actualización en segundo plano…",
+                            "Download aggiornamento in background…",
+                            "Lade Update im Hintergrund herunter…",
+                        )
+                        .to_owned(),
                         true,
                     )
                 }
                 UpdateState::Installing { .. } => (
-                    "Installing update…".to_owned(),
+                    t(lang, "Installing update…", "Installation…", "Instalando…", "Installazione…", "Installiere…").to_owned(),
                     p.accent,
-                    "Verifying and installing updated binary…".to_owned(),
+                    t(
+                        lang,
+                        "Verifying and installing updated binary…",
+                        "Vérification et installation de la mise à jour…",
+                        "Verificando e instalando la actualización…",
+                        "Verifica e installazione dell'aggiornamento…",
+                        "Prüfe und installiere die neue Version…",
+                    )
+                    .to_owned(),
                     false,
                 ),
                 UpdateState::ReadyToRestart { version, .. } => (
-                    format!("Restart to apply v{version}"),
+                    match lang {
+                        Language::English => format!("Restart to apply v{version}"),
+                        Language::French => format!("Redémarrer (v{version})"),
+                        Language::Spanish => format!("Reiniciar para v{version}"),
+                        Language::Italian => format!("Riavvia per v{version}"),
+                        Language::German => format!("Neustart für v{version}"),
+                    },
                     p.emerald,
-                    format!("Remaster Havoc v{version} is installed — click to restart now"),
+                    match lang {
+                        Language::English => format!("Remaster Havoc v{version} is installed — click to restart now"),
+                        Language::French => format!("Remaster Havoc v{version} est installé — cliquez pour redémarrer"),
+                        Language::Spanish => format!("Remaster Havoc v{version} está instalado — pulsa para reiniciar"),
+                        Language::Italian => format!("Remaster Havoc v{version} è installato — clicca per riavviare"),
+                        Language::German => format!("Remaster Havoc v{version} ist installiert — klicken zum Neustarten"),
+                    },
                     true,
                 ),
                 UpdateState::UpToDate { latest, .. } => {
-                    let tip = match latest {
-                        Some(tag) => format!("Up to date (latest on GitHub: {tag}) · Click to check again"),
-                        None => "Up to date · Click to check GitHub for updates".to_owned(),
+                    let tip = match (lang, latest) {
+                        (Language::English, Some(tag)) => format!("Up to date (latest on GitHub: {tag}) · Click to check again"),
+                        (Language::English, None) => "Up to date · Click to check GitHub for updates".to_owned(),
+                        (Language::French, Some(tag)) => format!("À jour (dernière sur GitHub : {tag}) · Cliquer pour revérifier"),
+                        (Language::French, None) => "À jour · Cliquer pour vérifier sur GitHub".to_owned(),
+                        (Language::Spanish, Some(tag)) => format!("Al día (última en GitHub: {tag}) · Pulsa para comprobar"),
+                        (Language::Spanish, None) => "Al día · Pulsa para buscar actualizaciones".to_owned(),
+                        (Language::Italian, Some(tag)) => format!("Aggiornato (ultima su GitHub: {tag}) · Clicca per ricontrollare"),
+                        (Language::Italian, None) => "Aggiornato · Clicca per cercare aggiornamenti".to_owned(),
+                        (Language::German, Some(tag)) => format!("Aktuell (neueste auf GitHub: {tag}) · Klicken zum Prüfen"),
+                        (Language::German, None) => "Aktuell · Klicken, um auf GitHub nach Updates zu suchen".to_owned(),
                     };
-                    ("Up to date".to_owned(), p.emerald.gamma_multiply(0.9), tip, true)
+                    (
+                        t(lang, "Up to date", "À jour", "Al día", "Aggiornato", "Aktuell").to_owned(),
+                        p.emerald.gamma_multiply(0.9),
+                        tip,
+                        true,
+                    )
                 }
                 UpdateState::Failed { message, .. } => (
-                    "Check updates".to_owned(),
+                    t(lang, "Check updates", "Vérifier MAJ", "Buscar act.", "Cerca agg.", "Updates prüfen").to_owned(),
                     p.ink_muted.gamma_multiply(0.9),
-                    format!("{message} · Click to retry"),
+                    format!(
+                        "{message} · {}",
+                        t(lang, "Click to retry", "Cliquer pour réessayer", "Pulsa para reintentar", "Clicca per riprovare", "Klicken zum Wiederholen")
+                    ),
                     true,
                 ),
                 UpdateState::Idle => (
-                    "Check updates".to_owned(),
+                    t(lang, "Check updates", "Vérifier MAJ", "Buscar act.", "Cerca agg.", "Updates prüfen").to_owned(),
                     p.ink_muted.gamma_multiply(0.9),
-                    "Click to check GitHub for a newer release".to_owned(),
+                    t(
+                        lang,
+                        "Click to check GitHub for a newer release",
+                        "Cliquer pour rechercher une nouvelle version sur GitHub",
+                        "Pulsa para buscar una nueva versión en GitHub",
+                        "Clicca per cercare una nuova release su GitHub",
+                        "Klicken, um auf GitHub nach neuen Versionen zu suchen",
+                    )
+                    .to_owned(),
                     true,
                 ),
             }
@@ -1009,7 +1330,14 @@ impl Menu {
         let ver_resp = ui
             .interact(ver_rect, ui.scope_id().with("footer_version_changelog"), egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("Open Version History & Patch Notes");
+            .on_hover_text(t(
+                lang,
+                "Open Version History & Patch Notes",
+                "Ouvrir l'historique des versions",
+                "Abrir historial de versiones",
+                "Apri cronologia versioni",
+                "Versionsverlauf & Patchnotes öffnen",
+            ));
         let ver_col = if ver_resp.hovered() || self.page == Page::Changelog {
             p.accent
         } else {
@@ -1078,6 +1406,7 @@ impl Menu {
         if crate::launcher::is_managed() {
             return;
         }
+        let lang = settings.language;
         let p = current();
         let mut start_download: Option<updater::UpdateInfo> = None;
         let mut cancel_download = false;
@@ -1098,7 +1427,18 @@ impl Menu {
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 40.0).max(260.0));
                         ui.horizontal(|ui| {
-                            status_pill(ui, "Outdated Version Warning", warn_amber);
+                            status_pill(
+                                ui,
+                                t(
+                                    lang,
+                                    "Outdated Version Warning",
+                                    "Version obsolète",
+                                    "Versión desactualizada",
+                                    "Versione obsoleta",
+                                    "Veraltete Version",
+                                ),
+                                warn_amber,
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(
                                     egui::RichText::new(format!("v{} → {}", updater::CURRENT_VERSION, info.tag_name))
@@ -1108,45 +1448,74 @@ impl Menu {
                             });
                         });
                         ui.add_space(7.0);
-                        ui.label(
-                            egui::RichText::new(format!("Remaster Havoc {} is available", info.tag_name))
-                                .font(semibold(18.0))
-                                .color(p.ink),
-                        );
+                        let avail_head = match lang {
+                            Language::English => format!("Remaster Havoc {} is available", info.tag_name),
+                            Language::French => format!("Remaster Havoc {} est disponible", info.tag_name),
+                            Language::Spanish => format!("Remaster Havoc {} está disponible", info.tag_name),
+                            Language::Italian => format!("Remaster Havoc {} è disponibile", info.tag_name),
+                            Language::German => format!("Remaster Havoc {} ist verfügbar", info.tag_name),
+                        };
+                        ui.label(egui::RichText::new(avail_head).font(semibold(18.0)).color(p.ink));
                         let desc = if !info.summary.is_empty() {
                             info.summary.clone()
                         } else {
-                            "A newer release is available on GitHub. Your saves, settings, and Rayman 3 files are preserved.".to_owned()
+                            t(
+                                lang,
+                                "A newer release is available on GitHub. Your saves, settings, and Rayman 3 files are preserved.",
+                                "Une nouvelle version est disponible sur GitHub. Vos sauvegardes, paramètres et fichiers Rayman 3 sont conservés.",
+                                "Hay una nueva versión disponible en GitHub. Tus partidas, ajustes y archivos de Rayman 3 se conservan.",
+                                "È disponibile una nuova release su GitHub. Salvataggi, impostazioni e file di Rayman 3 restano intatti.",
+                                "Eine neuere Version ist auf GitHub verfügbar. Spielstände, Einstellungen und Rayman-3-Dateien bleiben erhalten.",
+                            )
+                            .to_owned()
                         };
                         ui.label(egui::RichText::new(desc).font(body(13.5)).color(p.ink_muted));
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             let f_upd = nav.slot();
                             if let Some(asset) = &info.asset {
+                                let base = t(
+                                    lang,
+                                    "Update & Restart",
+                                    "Mettre à jour & redémarrer",
+                                    "Actualizar y reiniciar",
+                                    "Aggiorna e riavvia",
+                                    "Updaten & Neustarten",
+                                );
                                 let label = if asset.size > 0 {
-                                    format!("Update & Restart ({})", updater::format_bytes(asset.size))
+                                    format!("{base} ({})", updater::format_bytes(asset.size))
                                 } else {
-                                    "Update & Restart".to_owned()
+                                    base.to_owned()
                                 };
                                 let resp = primary_button(ui, &label);
                                 if f_upd.apply_ring(ui, &resp) || resp.clicked() {
                                     start_download = Some(info.clone());
                                 }
                             } else {
-                                let resp = primary_button(ui, "Check Again");
+                                let resp = primary_button(
+                                    ui,
+                                    t(lang, "Check Again", "Revérifier", "Comprobar de nuevo", "Ricontrolla", "Erneut prüfen"),
+                                );
                                 if f_upd.apply_ring(ui, &resp) || resp.clicked() {
                                     retry_check = true;
                                 }
                             }
                             let f_rn = nav.slot();
-                            let rn_resp = ui.button("Patch Notes");
+                            let rn_resp = ui.button(t(
+                                lang,
+                                "Patch Notes",
+                                "Notes de version",
+                                "Notas del parche",
+                                "Note di rilascio",
+                                "Patchnotes",
+                            ));
                             if f_rn.apply_ring(ui, &rn_resp) || rn_resp.clicked() {
                                 self.changelog_return_page = self.page;
                                 self.changelog.reset(true);
                                 self.page = Page::Changelog;
                             }
                             let f_dis = nav.slot();
-                            let dis_resp = ui.button("Dismiss");
+                            let dis_resp = ui.button(t(lang, "Dismiss", "Ignorer", "Ocultar", "Chiudi", "Ausblenden"));
                             if f_dis.apply_ring(ui, &dis_resp) || dis_resp.clicked() {
                                 dismiss = true;
                             }
@@ -1154,9 +1523,16 @@ impl Menu {
                         if info.asset.is_none() {
                             ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new("Release package for this platform is still building — click Check Again in a moment.")
-                                    .font(body(12.5))
-                                    .color(p.ink_muted.gamma_multiply(0.88)),
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Release package for this platform is still building — click Check Again in a moment.",
+                                    "Le paquet pour cette plateforme est encore en cours de compilation — réessayez dans un instant.",
+                                    "El paquete para esta plataforma aún se está compilando — vuelve a comprobar en un momento.",
+                                    "Il pacchetto per questa piattaforma è ancora in compilazione — ricontrolla tra poco.",
+                                    "Das Paket für diese Plattform wird noch erstellt — bitte gleich erneut prüfen.",
+                                ))
+                                .font(body(12.5))
+                                .color(p.ink_muted.gamma_multiply(0.88)),
                             );
                         }
                         ui.add_space(8.0);
@@ -1167,9 +1543,16 @@ impl Menu {
                         let auto_row = ui.horizontal(|ui| {
                             toggle(ui, &mut auto_before);
                             ui.label(
-                                egui::RichText::new("Update automatically on startup for future releases")
-                                    .font(body(13.0))
-                                    .color(if f_auto.highlight { p.accent } else { p.ink_muted }),
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Update automatically on startup for future releases",
+                                    "Mettre à jour automatiquement au démarrage",
+                                    "Actualizar automáticamente al iniciar en futuras versiones",
+                                    "Aggiorna automaticamente all'avvio per le prossime release",
+                                    "Zukünftige Versionen beim Start automatisch aktualisieren",
+                                ))
+                                .font(body(13.0))
+                                .color(if f_auto.highlight { p.accent } else { p.ink_muted }),
                             );
                         });
                         if f_auto.highlight {
@@ -1192,11 +1575,14 @@ impl Menu {
                         let frac = if *total > 0 { (*downloaded as f32 / *total as f32).clamp(0.0, 1.0) } else { 0.0 };
                         let pct = (frac * 100.0).round() as u32;
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("Downloading Remaster Havoc {}…", info.tag_name))
-                                    .font(semibold(16.5))
-                                    .color(p.ink),
-                            );
+                            let dl_head = match lang {
+                                Language::English => format!("Downloading Remaster Havoc {}…", info.tag_name),
+                                Language::French => format!("Téléchargement de Remaster Havoc {}…", info.tag_name),
+                                Language::Spanish => format!("Descargando Remaster Havoc {}…", info.tag_name),
+                                Language::Italian => format!("Download di Remaster Havoc {}…", info.tag_name),
+                                Language::German => format!("Lade Remaster Havoc {} herunter…", info.tag_name),
+                            };
+                            ui.label(egui::RichText::new(dl_head).font(semibold(16.5)).color(p.ink));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let prog = if *total > 0 {
                                     format!("{} / {} ({pct}%)", updater::format_bytes(*downloaded), updater::format_bytes(*total))
@@ -1214,7 +1600,7 @@ impl Menu {
                         ui.painter().rect_filled(fill, 4.0, p.accent);
                         ui.add_space(10.0);
                         let f_can = nav.slot();
-                        let c_resp = ui.button("Cancel");
+                        let c_resp = ui.button(t(lang, "Cancel", "Annuler", "Cancelar", "Annulla", "Abbrechen"));
                         if f_can.apply_ring(ui, &c_resp) || c_resp.clicked() {
                             cancel_download = true;
                         }
@@ -1229,15 +1615,25 @@ impl Menu {
                     .inner_margin(egui::Margin::symmetric(20, 15))
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 40.0).max(260.0));
+                        let inst_head = match lang {
+                            Language::English => format!("Installing Remaster Havoc {}…", info.tag_name),
+                            Language::French => format!("Installation de Remaster Havoc {}…", info.tag_name),
+                            Language::Spanish => format!("Instalando Remaster Havoc {}…", info.tag_name),
+                            Language::Italian => format!("Installazione di Remaster Havoc {}…", info.tag_name),
+                            Language::German => format!("Installiere Remaster Havoc {}…", info.tag_name),
+                        };
+                        ui.label(egui::RichText::new(inst_head).font(semibold(16.5)).color(p.ink));
                         ui.label(
-                            egui::RichText::new(format!("Installing Remaster Havoc {}…", info.tag_name))
-                                .font(semibold(16.5))
-                                .color(p.ink),
-                        );
-                        ui.label(
-                            egui::RichText::new("Verifying archive integrity and replacing executable…")
-                                .font(body(13.5))
-                                .color(p.ink_muted),
+                            egui::RichText::new(t(
+                                lang,
+                                "Verifying archive integrity and replacing executable…",
+                                "Vérification de l'archive et remplacement de l'exécutable…",
+                                "Verificando integridad del archivo y reemplazando el ejecutable…",
+                                "Verifica integrità dell'archivio e sostituzione dell'eseguibile…",
+                                "Prüfe Archivintegrität und ersetze die ausführbare Datei…",
+                            ))
+                            .font(body(13.5))
+                            .color(p.ink_muted),
                         );
                     });
                 ui.add_space(12.0);
@@ -1250,28 +1646,47 @@ impl Menu {
                     .inner_margin(egui::Margin::symmetric(20, 15))
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 40.0).max(260.0));
-                        status_pill(ui, &format!("Updated to v{version}"), p.emerald);
+                        let pill_s = match lang {
+                            Language::English => format!("Updated to v{version}"),
+                            Language::French => format!("Mis à jour vers v{version}"),
+                            Language::Spanish => format!("Actualizado a v{version}"),
+                            Language::Italian => format!("Aggiornato a v{version}"),
+                            Language::German => format!("Auf v{version} aktualisiert"),
+                        };
+                        status_pill(ui, &pill_s, p.emerald);
                         ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Remaster Havoc v{version} is installed and ready. Restart now to launch the updated version."
-                            ))
-                            .font(body(14.0))
-                            .color(p.ink),
-                        );
+                        let ready_msg = match lang {
+                            Language::English => format!("Remaster Havoc v{version} is installed and ready. Restart now to launch the updated version."),
+                            Language::French => format!("Remaster Havoc v{version} est installé. Redémarrez maintenant pour lancer la nouvelle version."),
+                            Language::Spanish => format!("Remaster Havoc v{version} está instalado. Reinicia ahora para iniciar la versión actualizada."),
+                            Language::Italian => format!("Remaster Havoc v{version} è installato. Riavvia ora per avviare la versione aggiornata."),
+                            Language::German => format!("Remaster Havoc v{version} ist installiert. Starte jetzt neu, um die neue Version zu laden."),
+                        };
+                        ui.label(egui::RichText::new(ready_msg).font(body(14.0)).color(p.ink));
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             let f_res = nav.slot();
                             let r_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("Restart Now").color(p.on_emerald).font(semibold(15.5)))
-                                    .fill(p.emerald)
-                                    .stroke(egui::Stroke::NONE),
+                                egui::Button::new(
+                                    egui::RichText::new(t(
+                                        lang,
+                                        "Restart Now",
+                                        "Redémarrer",
+                                        "Reiniciar ahora",
+                                        "Riavvia ora",
+                                        "Jetzt neu starten",
+                                    ))
+                                    .color(p.on_emerald)
+                                    .font(semibold(15.5)),
+                                )
+                                .fill(p.emerald)
+                                .stroke(egui::Stroke::NONE),
                             );
                             if f_res.apply_ring(ui, &r_resp) || r_resp.clicked() {
                                 restart_path = Some(exe_path.clone());
                             }
                             let f_lat = nav.slot();
-                            let l_resp = ui.button("Later");
+                            let l_resp = ui.button(t(lang, "Later", "Plus tard", "Más tarde", "Più tardi", "Später"));
                             if f_lat.apply_ring(ui, &l_resp) || l_resp.clicked() {
                                 dismiss = true;
                             }
@@ -1287,13 +1702,24 @@ impl Menu {
                     .inner_margin(egui::Margin::symmetric(20, 14))
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 40.0).max(260.0));
-                        ui.label(egui::RichText::new("Update Check / Install Issue").font(semibold(16.0)).color(p.berry));
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Update Check / Install Issue",
+                                "Problème de mise à jour",
+                                "Error al actualizar",
+                                "Problema aggiornamento",
+                                "Update-Fehler",
+                            ))
+                            .font(semibold(16.0))
+                            .color(p.berry),
+                        );
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(message).font(body(13.5)).color(p.ink_muted));
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             let f_ret = nav.slot();
-                            let r_resp = ui.button("Retry");
+                            let r_resp = ui.button(t(lang, "Retry", "Réessayer", "Reintentar", "Riprova", "Wiederholen"));
                             if f_ret.apply_ring(ui, &r_resp) || r_resp.clicked() {
                                 if let Some(info) = retry_info {
                                     start_download = Some(info.clone());
@@ -1302,7 +1728,14 @@ impl Menu {
                                 }
                             }
                             let f_gh = nav.slot();
-                            let gh_resp = ui.button("Open GitHub Releases");
+                            let gh_resp = ui.button(t(
+                                lang,
+                                "Open GitHub Releases",
+                                "Ouvrir GitHub Releases",
+                                "Abrir versiones GitHub",
+                                "Apri Release GitHub",
+                                "GitHub-Releases öffnen",
+                            ));
                             if f_gh.apply_ring(ui, &gh_resp) || gh_resp.clicked() {
                                 let url = retry_info
                                     .as_ref()
@@ -1311,7 +1744,7 @@ impl Menu {
                                 open_url = Some(url);
                             }
                             let f_dis = nav.slot();
-                            let d_resp = ui.button("Dismiss");
+                            let d_resp = ui.button(t(lang, "Dismiss", "Ignorer", "Ocultar", "Chiudi", "Ausblenden"));
                             if f_dis.apply_ring(ui, &d_resp) || d_resp.clicked() {
                                 dismiss = true;
                             }
@@ -1320,13 +1753,32 @@ impl Menu {
                 ui.add_space(12.0);
             }
             UpdateState::Checking { manual: true } => {
-                status_pill(ui, "Checking GitHub for updates…", p.accent);
+                status_pill(
+                    ui,
+                    t(
+                        lang,
+                        "Checking GitHub for updates…",
+                        "Recherche de mises à jour sur GitHub…",
+                        "Buscando actualizaciones en GitHub…",
+                        "Ricerca aggiornamenti su GitHub…",
+                        "Suche auf GitHub nach Updates…",
+                    ),
+                    p.accent,
+                );
                 ui.add_space(10.0);
             }
             UpdateState::UpToDate { latest, manual: true } if !self.updater.banner_dismissed => {
-                let text = match latest {
-                    Some(tag) => format!("Up to date · Remaster Havoc v{} (latest release {tag})", updater::CURRENT_VERSION),
-                    None => format!("Up to date · Remaster Havoc v{}", updater::CURRENT_VERSION),
+                let text = match (lang, latest) {
+                    (Language::English, Some(tag)) => format!("Up to date · Remaster Havoc v{} (latest release {tag})", updater::CURRENT_VERSION),
+                    (Language::English, None) => format!("Up to date · Remaster Havoc v{}", updater::CURRENT_VERSION),
+                    (Language::French, Some(tag)) => format!("À jour · Remaster Havoc v{} (dernière version {tag})", updater::CURRENT_VERSION),
+                    (Language::French, None) => format!("À jour · Remaster Havoc v{}", updater::CURRENT_VERSION),
+                    (Language::Spanish, Some(tag)) => format!("Al día · Remaster Havoc v{} (última versión {tag})", updater::CURRENT_VERSION),
+                    (Language::Spanish, None) => format!("Al día · Remaster Havoc v{}", updater::CURRENT_VERSION),
+                    (Language::Italian, Some(tag)) => format!("Aggiornato · Remaster Havoc v{} (ultima release {tag})", updater::CURRENT_VERSION),
+                    (Language::Italian, None) => format!("Aggiornato · Remaster Havoc v{}", updater::CURRENT_VERSION),
+                    (Language::German, Some(tag)) => format!("Aktuell · Remaster Havoc v{} (neuestes Release {tag})", updater::CURRENT_VERSION),
+                    (Language::German, None) => format!("Aktuell · Remaster Havoc v{}", updater::CURRENT_VERSION),
                 };
                 ui.horizontal(|ui| {
                     status_pill(ui, &text, p.emerald);
@@ -1429,11 +1881,23 @@ impl Menu {
         nav: &mut RowNav,
         actions: &mut Vec<Action>,
     ) {
+        let lang = settings.language;
         let p = current();
 
         match data {
             Ok(_) => {
-                status_pill(ui, "Rayman 3 Ready", p.emerald);
+                status_pill(
+                    ui,
+                    t(
+                        lang,
+                        "Rayman 3 Ready",
+                        "Rayman 3 prêt",
+                        "Rayman 3 listo",
+                        "Rayman 3 pronto",
+                        "Rayman 3 bereit",
+                    ),
+                    p.emerald,
+                );
                 ui.add_space(12.0);
 
                 // Primary hero card: Continue Adventure or Start New Campaign
@@ -1453,16 +1917,38 @@ impl Menu {
                             let slot = saves.active_slot;
                             let cont = s.continue_level();
                             let (world_name, stage_title) = r3_sim::campaign::find_stage(&cont)
-                                .map(|(_, w, st)| (w.name, st.title))
+                                .map(|(_, w, st)| (i18n::world_name(w.env, lang), i18n::stage_title(st.id, st.title, lang)))
                                 .unwrap_or(("Rayman 3", cont.as_str()));
                             let pct = (s.completion_fraction() * 100.0).round() as u32;
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).font(semibold(12.5)).color(p.ink_muted));
+                                ui.label(
+                                    egui::RichText::new(format!("{} {}", slot_word_upper(lang), slot + 1))
+                                        .font(semibold(12.5))
+                                        .color(p.ink_muted),
+                                );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let badge = if s.end_of_game {
-                                        ("★ Campaign Complete".to_owned(), p.emerald)
+                                        (
+                                            t(
+                                                lang,
+                                                "★ Campaign Complete",
+                                                "★ Campagne terminée",
+                                                "★ Campaña completada",
+                                                "★ Campagna completata",
+                                                "★ Kampagne abgeschlossen",
+                                            )
+                                            .to_owned(),
+                                            p.emerald,
+                                        )
                                     } else {
-                                        (format!("{pct}% complete"), p.accent)
+                                        let pct_label = match lang {
+                                            Language::English => format!("{pct}% complete"),
+                                            Language::French => format!("{pct} % terminé"),
+                                            Language::Spanish => format!("{pct}% completado"),
+                                            Language::Italian => format!("{pct}% completato"),
+                                            Language::German => format!("{pct} % abgeschlossen"),
+                                        };
+                                        (pct_label, p.accent)
                                     };
                                     ui.label(egui::RichText::new(badge.0).font(semibold(13.5)).color(badge.1));
                                 });
@@ -1481,14 +1967,21 @@ impl Menu {
                             ui.painter().rect_filled(fill, 3.0, if s.end_of_game { p.emerald } else { p.accent });
                             ui.add_space(10.0);
 
-                            let age = save::format_saved_age(s.updated_epoch_secs);
-                            let age_part = if age.is_empty() { String::new() } else { format!(" · Saved {age}") };
+                            let age = format_saved_age_in(s.updated_epoch_secs, lang);
+                            let age_part = if age.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {} {age}", t(lang, "Saved", "Sauvegardé", "Guardado", "Salvato", "Gespeichert"))
+                            };
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Score {} · Cages {}/{} · Playtime {}{age_part}",
+                                    "{} {} · {} {}/{} · {} {}{age_part}",
+                                    t(lang, "Score", "Score", "Puntos", "Punti", "Punkte"),
                                     group_digits(s.total_score().max(0) as usize),
+                                    t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"),
                                     s.total_cages(),
                                     r3_sim::campaign::TOTAL_CAMPAIGN_CAGES,
+                                    t(lang, "Playtime", "Temps", "Tiempo", "Tempo", "Spielzeit"),
                                     save::format_play_time(s.play_time_secs)
                                 ))
                                 .font(body(13.5))
@@ -1497,14 +1990,44 @@ impl Menu {
                             ui.add_space(16.0);
                             ui.horizontal_wrapped(|ui| {
                                 let f_cont = nav.slot();
-                                let cont_resp = primary_button(ui, "Continue Campaign");
+                                let cont_resp = primary_button(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "Continue Campaign",
+                                        "Continuer la campagne",
+                                        "Continuar campaña",
+                                        "Continua campagna",
+                                        "Kampagne fortsetzen",
+                                    ),
+                                );
                                 if f_cont.apply_ring(ui, &cont_resp) || cont_resp.clicked() {
                                     actions.push(Action::ContinueCampaign { slot });
                                 }
                                 if let Some(qs) = saves.quicksave.as_ref() {
                                     let f_qs = nav.slot();
                                     let qs_accent = p.cyan;
-                                    let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
+                                    let qs_stage = quicksave_stage_title_in(qs, lang);
+                                    let qs_ws = quicksave_world_and_stage_in(qs, lang);
+                                    let qs_time = format_quicksave_time_in(qs, lang);
+                                    let qs_label = format!(
+                                        "{} · {qs_stage}",
+                                        t(
+                                            lang,
+                                            "Load Last Quicksave",
+                                            "Charger sauv. rapide",
+                                            "Cargar guardado rápido",
+                                            "Carica salvataggio rapido",
+                                            "Schnellspeicherung laden",
+                                        )
+                                    );
+                                    let qs_tip = match lang {
+                                        Language::English => format!("Resume exact spot in {qs_ws} · Saved {qs_time}"),
+                                        Language::French => format!("Reprendre à l'endroit exact dans {qs_ws} · {qs_time}"),
+                                        Language::Spanish => format!("Reanudar punto exacto en {qs_ws} · {qs_time}"),
+                                        Language::Italian => format!("Riprendi dal punto esatto in {qs_ws} · {qs_time}"),
+                                        Language::German => format!("Exakte Stelle in {qs_ws} fortsetzen · {qs_time}"),
+                                    };
                                     let qs_resp = ui
                                         .add(
                                             egui::Button::new(
@@ -1515,17 +2038,20 @@ impl Menu {
                                             .corner_radius(8.0)
                                             .min_size(egui::vec2(0.0, 38.0)),
                                         )
-                                        .on_hover_text(format!(
-                                            "Resume exact spot in {} · Saved {}",
-                                            qs.world_and_stage(),
-                                            qs.time_label()
-                                        ));
+                                        .on_hover_text(qs_tip);
                                     if f_qs.apply_ring(ui, &qs_resp) || qs_resp.clicked() {
                                         actions.push(Action::LoadQuicksave);
                                     }
                                 }
                                 let f_slots = nav.slot();
-                                let slots_resp = ui.button("Level Select & Progress");
+                                let slots_resp = ui.button(t(
+                                    lang,
+                                    "Level Select & Progress",
+                                    "Niveaux & progression",
+                                    "Niveles y progreso",
+                                    "Livelli e progressi",
+                                    "Levelauswahl & Fortschritt",
+                                ));
                                 if f_slots.apply_ring(ui, &slots_resp) || slots_resp.clicked() {
                                     self.home_right_focused = false;
                                     self.level_select.open_for_save(saves.active());
@@ -1536,36 +2062,80 @@ impl Menu {
                                 ui.add_space(8.0);
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Last Quicksave (F9): {} · {}",
-                                        qs.world_and_stage(),
-                                        qs.time_label()
+                                        "{} (F9): {} · {}",
+                                        t(
+                                            lang,
+                                            "Last Quicksave",
+                                            "Dernière sauvegarde rapide",
+                                            "Último guardado rápido",
+                                            "Ultimo salvataggio rapido",
+                                            "Letzte Schnellspeicherung",
+                                        ),
+                                        quicksave_world_and_stage_in(qs, lang),
+                                        format_quicksave_time_in(qs, lang)
                                     ))
                                     .font(body(13.0))
                                     .color(p.cyan.gamma_multiply(0.92)),
                                 );
                             }
                         } else {
-                            ui.label(egui::RichText::new("Begin Your Adventure").font(display(32.0)).color(p.ink));
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Begin Your Adventure",
+                                    "Commencez l'aventure",
+                                    "Comienza tu aventura",
+                                    "Inizia la tua avventura",
+                                    "Beginne dein Abenteuer",
+                                ))
+                                .font(display(32.0))
+                                .color(p.ink),
+                            );
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new(
-                                    "Play Rayman 3: Hoodlum Havoc natively in modern widescreen with real-time lighting, \
-                                     modern materials, 3D audio, and full controller or keyboard and mouse support.",
-                                )
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Play Rayman 3: Hoodlum Havoc natively in modern widescreen with real-time lighting, modern materials, 3D audio, and full controller or keyboard and mouse support.",
+                                    "Jouez à Rayman 3: Hoodlum Havoc nativement en écran large avec éclairage temps réel, matériaux modernes, audio 3D et prise en charge complète manette et clavier/souris.",
+                                    "Juega a Rayman 3: Hoodlum Havoc de forma nativa en pantalla panorámica con iluminación en tiempo real, materiales modernos, audio 3D y soporte completo de mando o teclado y ratón.",
+                                    "Gioca a Rayman 3: Hoodlum Havoc nativamente in widescreen con illuminazione in tempo reale, materiali moderni, audio 3D e supporto completo per controller o tastiera e mouse.",
+                                    "Spiele Rayman 3: Hoodlum Havoc nativ im modernen Breitbild mit Echtzeitbeleuchtung, modernen Materialien, 3D-Audio sowie voller Controller- und Maus/Tastatur-Unterstützung.",
+                                ))
                                 .font(body(14.5))
                                 .color(p.ink_muted),
                             );
                             ui.add_space(16.0);
                             ui.horizontal_wrapped(|ui| {
                                 let f_new = nav.slot();
-                                let new_resp = primary_button(ui, "Start New Campaign");
+                                let new_resp = primary_button(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "Start New Campaign",
+                                        "Nouvelle campagne",
+                                        "Nueva campaña",
+                                        "Nuova campagna",
+                                        "Neue Kampagne starten",
+                                    ),
+                                );
                                 if f_new.apply_ring(ui, &new_resp) || new_resp.clicked() {
                                     actions.push(Action::NewCampaign { slot: saves.active_slot });
                                 }
                                 if let Some(qs) = saves.quicksave.as_ref() {
                                     let f_qs = nav.slot();
                                     let qs_accent = p.cyan;
-                                    let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
+                                    let qs_label = format!(
+                                        "{} · {}",
+                                        t(
+                                            lang,
+                                            "Load Last Quicksave",
+                                            "Charger sauv. rapide",
+                                            "Cargar guardado rápido",
+                                            "Carica salvataggio rapido",
+                                            "Schnellspeicherung laden",
+                                        ),
+                                        quicksave_stage_title_in(qs, lang)
+                                    );
                                     let qs_resp = ui.add(
                                         egui::Button::new(
                                             egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
@@ -1580,7 +2150,14 @@ impl Menu {
                                     }
                                 }
                                 let f_slots = nav.slot();
-                                let slots_resp = ui.button("Choose Save Slot");
+                                let slots_resp = ui.button(t(
+                                    lang,
+                                    "Choose Save Slot",
+                                    "Choisir une partie",
+                                    "Elegir ranura",
+                                    "Scegli slot",
+                                    "Spielstand wählen",
+                                ));
                                 if f_slots.apply_ring(ui, &slots_resp) || slots_resp.clicked() {
                                     self.home_right_focused = false;
                                     self.play_focus = 0;
@@ -1591,9 +2168,17 @@ impl Menu {
                                 ui.add_space(8.0);
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "Last Quicksave (F9): {} · {}",
-                                        qs.world_and_stage(),
-                                        qs.time_label()
+                                        "{} (F9): {} · {}",
+                                        t(
+                                            lang,
+                                            "Last Quicksave",
+                                            "Dernière sauvegarde rapide",
+                                            "Último guardado rápido",
+                                            "Ultimo salvataggio rapido",
+                                            "Letzte Schnellspeicherung",
+                                        ),
+                                        quicksave_world_and_stage_in(qs, lang),
+                                        format_quicksave_time_in(qs, lang)
                                     ))
                                     .font(body(13.0))
                                     .color(p.cyan.gamma_multiply(0.92)),
@@ -1604,7 +2189,7 @@ impl Menu {
 
                 ui.add_space(12.0);
                 // Current Update Changelog card ("What's New") + 1-click jump to full Version History
-                if changelog_ui::draw_home_changelog_card(ui, panel_w, nav) {
+                if changelog_ui::draw_home_changelog_card(ui, panel_w, lang, nav) {
                     self.home_right_focused = false;
                     self.changelog_return_page = Page::Home;
                     self.changelog.reset(false);
@@ -1621,13 +2206,64 @@ impl Menu {
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 36.0).max(260.0));
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        for (key, desc) in [
-                            ("F1 / D-Pad →", "Switch between Remastered and Classic 2003 graphics anytime in-game"),
-                            ("F2", "Toggle between Classic 2003 Rayman 3 UI and Remastered UI anytime"),
-                            ("F6 / Select", "Open Photo Mode with free camera, Depth of Field, and custom sun angle"),
-                            ("F5 / F9", "Quicksave & Quickload your exact spot while grounded on foot"),
-                            ("Esc / Start", "Pause menu with live Settings, Controls, and Cheats"),
-                        ] {
+                        let tips = [
+                            (
+                                t(lang, "F1 / D-Pad →", "F1 / Croix →", "F1 / Cruceta →", "F1 / D-Pad →", "F1 / Steuerkreuz →"),
+                                t(
+                                    lang,
+                                    "Switch between Remastered and Classic 2003 graphics anytime in-game",
+                                    "Basculer entre les graphismes Remasterisé et Classique 2003 en jeu",
+                                    "Cambiar entre gráficos Remasterizado y Clásico 2003 en cualquier momento",
+                                    "Passa tra grafica Rimasterizzata e Classica 2003 in qualsiasi momento",
+                                    "Jederzeit im Spiel zwischen Remastered- und Klassisch-2003-Grafik wechseln",
+                                ),
+                            ),
+                            (
+                                "F2",
+                                t(
+                                    lang,
+                                    "Toggle between Classic 2003 Rayman 3 UI and Remastered UI anytime",
+                                    "Basculer entre l'interface Classique 2003 et l'interface Remasterisée",
+                                    "Cambiar entre interfaz Clásica 2003 e interfaz Remasterizada",
+                                    "Passa tra interfaccia Classica 2003 e Rimasterizzata in gioco",
+                                    "Jederzeit zwischen Klassisch-2003-HUD und Remastered-HUD umschalten",
+                                ),
+                            ),
+                            (
+                                "F6 / Select",
+                                t(
+                                    lang,
+                                    "Open Photo Mode with free camera, Depth of Field, and custom sun angle",
+                                    "Ouvrir le Mode Photo avec caméra libre, profondeur de champ et soleil",
+                                    "Abrir Modo Foto con cámara libre, profundidad de campo y ángulo solar",
+                                    "Apri Modalità Foto con telecamera libera, profondità di campo e sole",
+                                    "Fotomodus mit freier Kamera, Tiefenschärfe und Sonnenwinkel öffnen",
+                                ),
+                            ),
+                            (
+                                "F5 / F9",
+                                t(
+                                    lang,
+                                    "Quicksave & Quickload your exact spot while grounded on foot",
+                                    "Sauvegarde et chargement rapides à votre position exacte au sol",
+                                    "Guardado y carga rápidos en tu posición exacta sobre el suelo",
+                                    "Salvataggio e caricamento rapidi nella tua posizione esatta a terra",
+                                    "Schnellspeichern & Schnellladen an deiner exakten Position am Boden",
+                                ),
+                            ),
+                            (
+                                "Esc / Start",
+                                t(
+                                    lang,
+                                    "Pause menu with live Settings, Controls, and Cheats",
+                                    "Menu pause avec paramètres, commandes et codes de triche en direct",
+                                    "Menú de pausa con ajustes, controles y trucos en vivo",
+                                    "Menu pausa con impostazioni, comandi e trucchi dal vivo",
+                                    "Pausenmenü mit Live-Einstellungen, Steuerung und Cheats",
+                                ),
+                            ),
+                        ];
+                        for (key, desc) in tips {
                             ui.horizontal(|ui| {
                                 egui::Frame::NONE
                                     .fill(p.surface)
@@ -1643,7 +2279,18 @@ impl Menu {
                     });
             }
             Err(e) => {
-                status_pill(ui, "Rayman 3 Installation Required", p.berry);
+                status_pill(
+                    ui,
+                    t(
+                        lang,
+                        "Rayman 3 Installation Required",
+                        "Installation de Rayman 3 requise",
+                        "Se requiere Rayman 3 instalado",
+                        "Installazione di Rayman 3 richiesta",
+                        "Rayman-3-Installation erforderlich",
+                    ),
+                    p.berry,
+                );
                 ui.add_space(16.0);
                 egui::Frame::NONE
                     .fill(p.card_fill())
@@ -1652,41 +2299,93 @@ impl Menu {
                     .inner_margin(egui::Margin::symmetric(24, 22))
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 48.0).max(260.0));
-                        ui.label(egui::RichText::new("Locate Your Rayman 3 Folder").font(display(30.0)).color(p.ink));
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Locate Your Rayman 3 Folder",
+                                "Localisez votre dossier Rayman 3",
+                                "Ubica tu carpeta de Rayman 3",
+                                "Individua la cartella di Rayman 3",
+                                "Rayman-3-Ordner auswählen",
+                            ))
+                            .font(display(30.0))
+                            .color(p.ink),
+                        );
                         ui.add_space(6.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Remaster Havoc requires a pre-installed copy of Rayman 3: Hoodlum Havoc \
-                                 (GOG, Ubisoft Connect, Steam, or Retail). Original game files are read-only and never modified.",
-                            )
+                            egui::RichText::new(t(
+                                lang,
+                                "Remaster Havoc requires a pre-installed copy of Rayman 3: Hoodlum Havoc (GOG, Ubisoft Connect, Steam, or Retail). Original game files are read-only and never modified.",
+                                "Remaster Havoc nécessite une copie installée de Rayman 3: Hoodlum Havoc (GOG, Ubisoft Connect, Steam ou CD). Les fichiers originaux ne sont jamais modifiés.",
+                                "Remaster Havoc requiere una copia instalada de Rayman 3: Hoodlum Havoc (GOG, Ubisoft Connect, Steam o disco). Los archivos originales nunca se modifican.",
+                                "Remaster Havoc richiede una copia installata di Rayman 3: Hoodlum Havoc (GOG, Ubisoft Connect, Steam o disco). I file originali sono in sola lettura e non vengono mai modificati.",
+                                "Remaster Havoc benötigt eine installierte Kopie von Rayman 3: Hoodlum Havoc (GOG, Ubisoft Connect, Steam oder Retail). Originaldateien werden nur gelesen und nie verändert.",
+                            ))
                             .font(body(14.5))
                             .color(p.ink_muted),
                         );
                         ui.add_space(10.0);
                         ui.label(egui::RichText::new(e).font(body(13.5)).color(p.berry));
-                        if let Some(note) = &self.browse_note {
+                        if self.browse_dialog_unavailable {
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(note).font(body(13.0)).color(p.accent));
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "No system folder dialog available — paste the folder path above.",
+                                    "Aucun sélecteur de dossier système disponible — collez le chemin ci-dessus.",
+                                    "No hay selector de carpetas del sistema — pega la ruta arriba.",
+                                    "Nessuna finestra di selezione cartella disponibile — incolla il percorso sopra.",
+                                    "Kein System-Ordnerdialog verfügbar — bitte den Pfad oben einfügen.",
+                                ))
+                                .font(body(13.0))
+                                .color(p.accent),
+                            );
                         }
                         ui.add_space(16.0);
                         ui.horizontal_wrapped(|ui| {
                             let picking = self.browse_rx.is_some();
                             let f_br = nav.slot();
+                            let br_label = if picking {
+                                t(lang, "Waiting for dialog…", "En attente…", "Esperando diálogo…", "In attesa…", "Warte auf Dialog…")
+                            } else {
+                                t(
+                                    lang,
+                                    "Browse for Game Folder…",
+                                    "Parcourir le dossier du jeu…",
+                                    "Buscar carpeta del juego…",
+                                    "Sfoglia cartella di gioco…",
+                                    "Spielordner suchen…",
+                                )
+                            };
                             let br_resp = ui.add_enabled(
                                 !picking,
-                                egui::Button::new(
-                                    egui::RichText::new(if picking { "Waiting for dialog…" } else { "Browse for Game Folder…" })
-                                        .color(p.on_accent)
-                                        .font(semibold(15.5)),
-                                )
-                                .fill(p.accent)
-                                .stroke(egui::Stroke::NONE),
+                                egui::Button::new(egui::RichText::new(br_label).color(p.on_accent).font(semibold(15.5)))
+                                    .fill(p.accent)
+                                    .stroke(egui::Stroke::NONE),
                             );
                             if (f_br.apply_ring(ui, &br_resp) && !picking) || br_resp.clicked() {
-                                self.start_folder_browse(BrowseTarget::GameFolder, "Select your Rayman 3 installation folder", None);
+                                self.start_folder_browse(
+                                    BrowseTarget::GameFolder,
+                                    t(
+                                        lang,
+                                        "Select your Rayman 3 installation folder",
+                                        "Sélectionnez votre dossier d'installation Rayman 3",
+                                        "Selecciona tu carpeta de instalación de Rayman 3",
+                                        "Seleziona la cartella di installazione di Rayman 3",
+                                        "Rayman-3-Installationsordner auswählen",
+                                    ),
+                                    None,
+                                );
                             }
                             let f_ad = nav.slot();
-                            let ad_resp = ui.button("Auto-Detect");
+                            let ad_resp = ui.button(t(
+                                lang,
+                                "Auto-Detect",
+                                "Détection auto",
+                                "Detectar automáticamente",
+                                "Rileva automaticamente",
+                                "Automatisch erkennen",
+                            ));
                             if f_ad.apply_ring(ui, &ad_resp) || ad_resp.clicked() {
                                 if let Some(found) = r3_data::install::guess() {
                                     self.folder_edit = found.display().to_string();
@@ -1695,7 +2394,14 @@ impl Menu {
                                 actions.push(Action::ReloadData);
                             }
                             let f_fs = nav.slot();
-                            let fs_resp = ui.button("Folder Settings");
+                            let fs_resp = ui.button(t(
+                                lang,
+                                "Folder Settings",
+                                "Paramètres des dossiers",
+                                "Ajustes de carpeta",
+                                "Impostazioni cartelle",
+                                "Ordnereinstellungen",
+                            ));
                             if f_fs.apply_ring(ui, &fs_resp) || fs_resp.clicked() {
                                 self.home_right_focused = false;
                                 self.options_tab = 4;
@@ -1714,6 +2420,7 @@ impl Menu {
         data: &Result<GameData, String>,
         achievements: &crate::achievements::Achievements,
         page_nav: PageNav,
+        lang: Language,
     ) {
         let p = current();
         if page_nav.down {
@@ -1728,43 +2435,78 @@ impl Menu {
         let panel_w = ui.max_rect().width().min(760.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Extras").font(display(38.0)).color(p.ink));
         ui.label(
-            egui::RichText::new("Track your achievements, explore any stage freely in 3D sandbox mode, or browse full release patch notes.")
-                .font(body(14.5))
-                .color(p.ink_muted),
+            egui::RichText::new(t(lang, "Extras", "Bonus", "Extras", "Extra", "Extras"))
+                .font(display(38.0))
+                .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(t(
+                lang,
+                "Track your achievements, explore any stage freely in 3D sandbox mode, or browse full release patch notes.",
+                "Suivez vos succès, explorez librement chaque niveau en mode bac à sable 3D ou consultez l'historique des mises à jour.",
+                "Sigue tus logros, explora cualquier nivel libremente en modo libre 3D o consulta todas las notas de versión.",
+                "Tieni traccia degli obiettivi, esplora ogni livello in modalità sandbox 3D o leggi le note di rilascio complete.",
+                "Verfolge deine Erfolge, erkunde jedes Level frei im 3D-Sandbox-Modus oder lies alle Patchnotes.",
+            ))
+            .font(body(14.5))
+            .color(p.ink_muted),
         );
         ui.add_space(16.0);
 
         let ready = data.is_ok();
         let (pts_earned, pts_total) = achievements.points_summary();
-        let ach_desc = format!(
-            "Track all {} Remaster Havoc achievements locally (and synced live when launched via RecompLauncher) — {}/{} unlocked · {}/{} pts.",
-            crate::achievements::ACHIEVEMENTS.len(),
-            achievements.unlocked_count(),
-            crate::achievements::ACHIEVEMENTS.len(),
-            pts_earned,
-            pts_total,
-        );
+        let total_ach = crate::achievements::ACHIEVEMENTS.len();
+        let unlocked_ach = achievements.unlocked_count();
+        let ach_desc = match lang {
+            Language::English => format!("Track all {total_ach} Remaster Havoc achievements locally (and synced live when launched via RecompLauncher) — {unlocked_ach}/{total_ach} unlocked · {pts_earned}/{pts_total} pts."),
+            Language::French => format!("Suivez les {total_ach} succès de Remaster Havoc en local (synchronisés en direct via RecompLauncher) — {unlocked_ach}/{total_ach} débloqués · {pts_earned}/{pts_total} pts."),
+            Language::Spanish => format!("Sigue los {total_ach} logros de Remaster Havoc localmente (y sincronizados en vivo con RecompLauncher) — {unlocked_ach}/{total_ach} desbloqueados · {pts_earned}/{pts_total} pts."),
+            Language::Italian => format!("Monitora tutti i {total_ach} obiettivi di Remaster Havoc in locale (e sincronizzati dal vivo via RecompLauncher) — {unlocked_ach}/{total_ach} sbloccati · {pts_earned}/{pts_total} pt."),
+            Language::German => format!("Verfolge alle {total_ach} Erfolge von Remaster Havoc lokal (und live synchronisiert über RecompLauncher) — {unlocked_ach}/{total_ach} freigeschaltet · {pts_earned}/{pts_total} Pkt."),
+        };
         let cards: [(&str, String, &str, bool, Page); 3] = [
             (
-                "Achievements",
+                t(lang, "Achievements", "Succès", "Logros", "Obiettivi", "Erfolge"),
                 ach_desc,
-                "View Trophies",
+                t(lang, "View Trophies", "Voir les succès", "Ver logros", "Vedi obiettivi", "Erfolge ansehen"),
                 true,
                 Page::Achievements,
             ),
             (
-                "Level Explorer",
-                "Browse all 61 stages, inspect their scene graphs, or jump into 3D free camera and sandbox play without touching campaign saves.".to_owned(),
-                "Open Explorer",
+                t(lang, "Level Explorer", "Explorateur de niveaux", "Explorador de niveles", "Esplora livelli", "Level-Explorer"),
+                t(
+                    lang,
+                    "Browse all 61 stages, inspect their scene graphs, or jump into 3D free camera and sandbox play without touching campaign saves.",
+                    "Parcourez les 61 niveaux, inspectez leurs graphes de scène ou explorez en caméra libre 3D sans toucher à vos sauvegardes.",
+                    "Explora las 61 fases, inspecciona sus grafos de escena o entra en cámara libre 3D sin afectar tus partidas.",
+                    "Sfoglia tutti i 61 livelli, ispeziona i grafi di scena o entra in telecamera libera 3D senza toccare i salvataggi.",
+                    "Durchstöbere alle 61 Abschnitte, prüfe Szenengraphen oder starte die freie 3D-Kamera im Sandbox-Modus ohne Spielstände zu verändern.",
+                )
+                .to_owned(),
+                t(lang, "Open Explorer", "Ouvrir", "Abrir", "Apri", "Öffnen"),
                 ready,
                 Page::Levels,
             ),
             (
-                "Version History & Patch Notes",
-                "View what changed in the current release and browse full patch notes across all previous versions.".to_owned(),
-                "Open Changelog",
+                t(
+                    lang,
+                    "Version History & Patch Notes",
+                    "Historique & notes de version",
+                    "Historial y notas de versión",
+                    "Cronologia e note di rilascio",
+                    "Versionsverlauf & Patchnotes",
+                ),
+                t(
+                    lang,
+                    "View what changed in the current release and browse full patch notes across all previous versions.",
+                    "Découvrez les nouveautés de la version actuelle et parcourez les notes de toutes les versions précédentes.",
+                    "Consulta las novedades de la versión actual y las notas completas de versiones anteriores.",
+                    "Scopri cosa è cambiato nella versione attuale e sfoglia tutte le note delle versioni precedenti.",
+                    "Sieh dir Neuerungen der aktuellen Version und vollständige Patchnotes früherer Versionen an.",
+                )
+                .to_owned(),
+                t(lang, "Open Changelog", "Historique", "Historial", "Cronologia", "Verlauf öffnen"),
                 true,
                 Page::Changelog,
             ),
@@ -1820,14 +2562,21 @@ impl Menu {
         }
         if !ready {
             ui.label(
-                egui::RichText::new("Locate your Rayman 3 installation in Options → Data & Updates to unlock Level Explorer.")
-                    .font(body(13.5))
-                    .color(p.berry),
+                egui::RichText::new(t(
+                    lang,
+                    "Locate your Rayman 3 installation in Options → Data & Updates to unlock Level Explorer.",
+                    "Indiquez votre installation de Rayman 3 dans Options → Données & MAJ pour débloquer l'Explorateur.",
+                    "Indica tu instalación de Rayman 3 en Opciones → Datos y act. para desbloquear el Explorador.",
+                    "Indica la cartella di Rayman 3 in Opzioni → Dati e agg. per sbloccare Esplora livelli.",
+                    "Wähle deinen Rayman-3-Ordner unter Optionen → Daten & Updates, um den Level-Explorer freizuschalten.",
+                ))
+                .font(body(13.5))
+                .color(p.berry),
             );
         }
     }
 
-    fn achievements_page(&mut self, ui: &mut egui::Ui, achievements: &crate::achievements::Achievements) {
+    fn achievements_page(&mut self, ui: &mut egui::Ui, achievements: &crate::achievements::Achievements, lang: Language) {
         let p = current();
         let panel_w = ui.max_rect().width().min(920.0);
         ui.set_max_width(panel_w);
@@ -1840,17 +2589,37 @@ impl Menu {
         let mastered = achievements.is_mastered();
         let gold = p.amber;
         let cyan = p.cyan;
+        let pts_unit = t(lang, "pts", "pts", "pts", "pt", "Pkt.");
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Achievements").font(display(36.0)).color(p.ink));
+            ui.label(
+                egui::RichText::new(t(lang, "Achievements", "Succès", "Logros", "Obiettivi", "Erfolge"))
+                    .font(display(36.0))
+                    .color(p.ink),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Back").clicked() {
+                if ui.button(t(lang, "Back", "Retour", "Volver", "Indietro", "Zurück")).clicked() {
                     self.page = Page::Extras;
                 }
                 if achievements.is_connected_to_launcher() {
-                    status_pill(ui, "RecompLauncher Sync", p.emerald);
+                    status_pill(
+                        ui,
+                        t(
+                            lang,
+                            "RecompLauncher Sync",
+                            "Synchro RecompLauncher",
+                            "Sinc. RecompLauncher",
+                            "Sync RecompLauncher",
+                            "RecompLauncher-Sync",
+                        ),
+                        p.emerald,
+                    );
                 } else {
-                    status_pill(ui, "Local Profile", p.ink_muted);
+                    status_pill(
+                        ui,
+                        t(lang, "Local Profile", "Profil local", "Perfil local", "Profilo locale", "Lokales Profil"),
+                        p.ink_muted,
+                    );
                 }
             });
         });
@@ -1867,22 +2636,33 @@ impl Menu {
                 ui.set_width(inner_w);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("{unlocked_count} / {total_count} Unlocked"))
-                            .font(semibold(17.0))
-                            .color(p.ink),
+                        egui::RichText::new(format!(
+                            "{unlocked_count} / {total_count} {}",
+                            t(lang, "Unlocked", "débloqués", "desbloqueados", "sbloccati", "freigeschaltet")
+                        ))
+                        .font(semibold(17.0))
+                        .color(p.ink),
                     );
                     ui.add_space(8.0);
-                    status_pill(ui, &format!("{pts_earned} / {pts_total} pts"), gold);
+                    status_pill(ui, &format!("{pts_earned} / {pts_total} {pts_unit}"), gold);
                     ui.add_space(4.0);
                     status_pill(
                         ui,
-                        if beaten { "Beaten" } else { "Story In Progress" },
+                        if beaten {
+                            t(lang, "Beaten", "Terminé", "Completado", "Completato", "Durchgespielt")
+                        } else {
+                            t(lang, "Story In Progress", "Histoire en cours", "Historia en curso", "Storia in corso", "Story läuft")
+                        },
                         if beaten { p.emerald } else { p.ink_muted.gamma_multiply(0.7) },
                     );
                     ui.add_space(4.0);
                     status_pill(
                         ui,
-                        if mastered { "Mastered!" } else { "Not Yet Mastered" },
+                        if mastered {
+                            t(lang, "Mastered!", "Maîtrisé !", "¡Dominado!", "Completato al 100%!", "Gemeistert!")
+                        } else {
+                            t(lang, "Not Yet Mastered", "Pas encore maîtrisé", "Sin completar al 100%", "Non ancora al 100%", "Noch nicht gemeistert")
+                        },
                         if mastered { gold } else { p.ink_muted.gamma_multiply(0.7) },
                     );
                 });
@@ -1898,23 +2678,38 @@ impl Menu {
                 let gmask = achievements.gems_mask();
                 let pmask = achievements.powerups_mask();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Gem Tiers:").font(semibold(12.5)).color(p.ink_muted));
+                    ui.label(
+                        egui::RichText::new(t(lang, "Gem Tiers:", "Joyaux :", "Gemas:", "Gemme:", "Edelsteine:"))
+                            .font(semibold(12.5))
+                            .color(p.ink_muted),
+                    );
                     for (bit, name, col) in [
-                        (0u8, "Yellow", gold),
-                        (1u8, "Red", p.berry),
-                        (2u8, "Green", p.emerald),
+                        (0u8, t(lang, "Yellow", "Jaune", "Amarilla", "Gialla", "Gelb"), gold),
+                        (1u8, t(lang, "Red", "Rouge", "Roja", "Rossa", "Rot"), p.berry),
+                        (2u8, t(lang, "Green", "Vert", "Verde", "Verde", "Grün"), p.emerald),
                     ] {
                         let have = (gmask & (1 << bit)) != 0;
                         status_pill(ui, name, if have { col } else { p.ink_muted.gamma_multiply(0.55) });
                     }
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Combat Fatigues:").font(semibold(12.5)).color(p.ink_muted));
+                    ui.label(
+                        egui::RichText::new(t(
+                            lang,
+                            "Combat Fatigues:",
+                            "Pouvoirs :",
+                            "Poderes:",
+                            "Poteri:",
+                            "Kräfte:",
+                        ))
+                        .font(semibold(12.5))
+                        .color(p.ink_muted),
+                    );
                     for (bit, name) in [
-                        (0u8, "Vortex"),
-                        (1u8, "Throttle"),
-                        (2u8, "LockJaw"),
-                        (3u8, "Shock Rocket"),
-                        (4u8, "Heavy Metal"),
+                        (0u8, t(lang, "Vortex", "Tourbillon", "Torbellino", "Vortice", "Wirbelwind")),
+                        (1u8, t(lang, "Throttle", "Hélice", "Helicóptero", "Elicottero", "Helikopter")),
+                        (2u8, t(lang, "LockJaw", "Grappin", "Garra", "Chela", "Klammerfaust")),
+                        (3u8, t(lang, "Shock Rocket", "Roquette", "Cohete", "Razzo", "Schockrakete")),
+                        (4u8, t(lang, "Heavy Metal", "Poing de Fer", "Puño de Hierro", "Pugno di Ferro", "Eisenfaust")),
                     ] {
                         let have = (pmask & (1 << bit)) != 0;
                         status_pill(ui, name, if have { cyan } else { p.ink_muted.gamma_multiply(0.55) });
@@ -1983,20 +2778,28 @@ impl Menu {
                                     ui.set_max_width((row_w - 230.0).max(150.0));
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(
-                                            egui::RichText::new(def.title)
+                                            egui::RichText::new(def.title_in(lang))
                                                 .font(semibold(16.0))
                                                 .color(if unlocked { p.ink } else { p.ink_muted.gamma_multiply(0.9) }),
                                         );
                                         if let Some(kind) = def.kind {
-                                            let tag = if kind == "win" { "Clear" } else { "Story" };
+                                            let tag = if kind == "win" {
+                                                t(lang, "Clear", "Fin", "Final", "Finale", "Abschluss")
+                                            } else {
+                                                t(lang, "Story", "Histoire", "Historia", "Storia", "Story")
+                                            };
                                             status_pill(ui, tag, if unlocked { p.emerald } else { p.ink_muted.gamma_multiply(0.65) });
                                         } else if def.bonus {
-                                            status_pill(ui, "Bonus", if unlocked { cyan } else { p.ink_muted.gamma_multiply(0.65) });
+                                            status_pill(
+                                                ui,
+                                                t(lang, "Bonus", "Bonus", "Extra", "Bonus", "Bonus"),
+                                                if unlocked { cyan } else { p.ink_muted.gamma_multiply(0.65) },
+                                            );
                                         }
                                     });
                                     ui.add_space(2.0);
                                     ui.label(
-                                        egui::RichText::new(def.description)
+                                        egui::RichText::new(def.description_in(lang))
                                             .font(body(13.0))
                                             .color(if unlocked { p.ink_muted } else { p.ink_muted.gamma_multiply(0.76) }),
                                     );
@@ -2005,12 +2808,16 @@ impl Menu {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     status_pill(
                                         ui,
-                                        if unlocked { "Unlocked" } else { "Locked" },
+                                        if unlocked {
+                                            t(lang, "Unlocked", "Débloqué", "Desbloqueado", "Sbloccato", "Freigeschaltet")
+                                        } else {
+                                            t(lang, "Locked", "Verrouillé", "Bloqueado", "Bloccato", "Gesperrt")
+                                        },
                                         if unlocked { p.emerald } else { p.ink_muted.gamma_multiply(0.62) },
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
-                                        egui::RichText::new(format!("+{} pts", def.points))
+                                        egui::RichText::new(format!("+{} {pts_unit}", def.points))
                                             .font(semibold(13.0))
                                             .color(if unlocked { accent } else { p.ink_muted.gamma_multiply(0.68) }),
                                     );
@@ -2031,6 +2838,7 @@ impl Menu {
         page_nav: PageNav,
         actions: &mut Vec<Action>,
     ) {
+        let lang = settings.language;
         let p = current();
         let count = self.dev_item_count.max(1);
         if self.dev_focus >= count {
@@ -2057,11 +2865,27 @@ impl Menu {
         let panel_w = ui.max_rect().width().min(820.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Dev · Asset & Model Pipeline").font(display(38.0)).color(p.ink));
         ui.label(
-            egui::RichText::new(
+            egui::RichText::new(t(
+                lang,
+                "Dev · Asset & Model Pipeline",
+                "Dev · Pipeline d'actifs et modèles",
+                "Dev · Pipeline de recursos y modelos",
+                "Dev · Pipeline asset e modelli",
+                "Dev · Asset- & Modell-Pipeline",
+            ))
+            .font(display(38.0))
+            .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(t(
+                lang,
                 "Inspect every updated 3D model in the measurement playground and manage the mesh, texture, and font replacement pipeline.",
-            )
+                "Inspectez chaque modèle 3D modernisé sur la carte de test et gérez le remplacement des maillages, textures et polices.",
+                "Inspecciona cada modelo 3D actualizado en el patio de pruebas y gestiona la sustitución de mallas, texturas y fuentes.",
+                "Ispeziona ogni modello 3D aggiornato nel campo prova e gestisci la sostituzione di mesh, texture e font.",
+                "Prüfe jedes aktualisierte 3D-Modell auf der Testkarte und verwalte die Mesh-, Textur- und Schrift-Pipeline.",
+            ))
             .font(body(14.5))
             .color(p.ink_muted),
         );
@@ -2095,46 +2919,77 @@ impl Menu {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("MODEL SHOWCASE PLAYGROUND").font(semibold(11.5)).color(p.accent));
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "MODEL SHOWCASE PLAYGROUND",
+                                    "GALERIE DES MODÈLES 3D",
+                                    "PATIO DE MODELOS 3D",
+                                    "AREA PROVA MODELLI 3D",
+                                    "3D-MODELL-TESTKARTE",
+                                ))
+                                .font(semibold(11.5))
+                                .color(p.accent),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                status_pill(
-                                    ui,
-                                    if settings.display.effective_updated_models() {
-                                        "Updated Models: ON"
-                                    } else {
-                                        "Updated Models: OFF"
-                                    },
-                                    if settings.display.effective_updated_models() { p.emerald } else { p.ink_muted },
+                                let eff = settings.display.effective_updated_models();
+                                let pill_label = format!(
+                                    "{}: {}",
+                                    t(lang, "Updated Models", "Modèles modernisés", "Modelos actualizados", "Modelli aggiornati", "Neue Modelle"),
+                                    i18n::on_off(eff, lang)
                                 );
+                                status_pill(ui, &pill_label, if eff { p.emerald } else { p.ink_muted });
                             });
                         });
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Dev Test Map — Inspect All Updated Models").font(semibold(21.0)).color(p.ink));
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Dev Test Map — Inspect All Updated Models",
+                                "Carte de test Dev — Inspecter tous les modèles",
+                                "Mapa de pruebas Dev — Inspeccionar modelos",
+                                "Mappa di test Dev — Ispeziona i modelli",
+                                "Dev-Testkarte — Alle neuen Modelle ansehen",
+                            ))
+                            .font(semibold(21.0))
+                            .color(p.ink),
+                        );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Here you can take a close look at all the updated models alongside the game's most frequently used props \
-                                 (crates, barrels, cages, gems, powerup cans, Shock Rocket, and characters) lined up on a BeamNG-style \
-                                 1 m measurement grid with a 4 m height ruler wall. Toggle Updated Models (M) or Classic 2003 (F1) live to compare.",
-                            )
+                            egui::RichText::new(t(
+                                lang,
+                                "Here you can take a close look at all the updated models alongside the game's most frequently used props (crates, barrels, cages, gems, powerup cans, Shock Rocket, and characters) lined up on a BeamNG-style 1 m measurement grid with a 4 m height ruler wall. Toggle Updated Models (M) or Classic 2003 (F1) live to compare.",
+                                "Examinez de près tous les modèles modernisés ainsi que les objets clés du jeu (caisses, tonneaux, cages, joyaux, bidons de pouvoir, Roquette et personnages) sur une grille de mesure 1 m avec règle murale de 4 m. Basculez Modèles modernisés (M) ou Classique 2003 (F1) en direct pour comparer.",
+                                "Observa de cerca todos los modelos actualizados junto con los objetos más comunes del juego (cajas, barriles, jaulas, gemas, latas de poder, Cohete y personajes) sobre una cuadrícula de 1 m con muro medidor de 4 m. Alterna Modelos actualizados (M) o Clásico 2003 (F1) en vivo.",
+                                "Esamina da vicino tutti i modelli aggiornati insieme agli oggetti principali del gioco (casse, barili, gabbie, gemme, lattine potenziamento, Razzo e personaggi) su una griglia da 1 m con parete metrica da 4 m. Attiva/disattiva Modelli aggiornati (M) o Classico 2003 (F1) dal vivo.",
+                                "Betrachte alle aktualisierten Modelle samt wichtiger Spielobjekte (Kisten, Fässer, Käfige, Edelsteine, Powerup-Dosen, Schockrakete und Charaktere) auf einem 1-m-Messraster mit 4-m-Messwand. Schalte Neue Modelle (M) oder Klassisch 2003 (F1) live zum Vergleich um.",
+                            ))
                             .font(body(13.5))
                             .color(p.ink_muted),
                         );
                         ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Built-in upgraded: Shock Rocket · Cutscene Rocket (6-part) · 5× Conserve Powerup Cans · 3× Faceted Gems · Roundflask Crate  ·  Custom .obj overrides: {override_count}"
-                            ))
-                            .font(semibold(12.5))
-                            .color(p.emerald),
-                        );
+                        let built_in_line = match lang {
+                            Language::English => format!("Built-in upgraded: Shock Rocket · Cutscene Rocket (6-part) · 5× Conserve Powerup Cans · 3× Faceted Gems · Roundflask Crate  ·  Custom .obj overrides: {override_count}"),
+                            Language::French => format!("Améliorés intégrés : Roquette · Roquette cinématique (6 pièces) · 5× Bidons de pouvoir · 3× Joyaux facettés · Caisse flacon  ·  Remplacements .obj : {override_count}"),
+                            Language::Spanish => format!("Mejoras integradas: Cohete · Cohete cinemática (6 piezas) · 5× Latas de poder · 3× Gemas facetadas · Caja frasco  ·  Archivos .obj propios: {override_count}"),
+                            Language::Italian => format!("Migliorati inclusi: Razzo · Razzo filmato (6 parti) · 5× Lattine potenziamento · 3× Gemme sfaccettate · Cassa fiasca  ·  Sostituzioni .obj: {override_count}"),
+                            Language::German => format!("Integriert überarbeitet: Schockrakete · Film-Rakete (6-teilig) · 5× Powerup-Dosen · 3× Facettierte Edelsteine · Rundflaschen-Kiste  ·  Eigene .obj-Dateien: {override_count}"),
+                        };
+                        ui.label(egui::RichText::new(built_in_line).font(semibold(12.5)).color(p.emerald));
                         ui.add_space(12.0);
                         let launch_resp = ui.add_enabled(
                             ready,
                             egui::Button::new(
-                                egui::RichText::new("Launch Dev Test Map")
-                                    .font(semibold(15.5))
-                                    .color(if ready { p.on_accent } else { p.ink_muted }),
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Launch Dev Test Map",
+                                    "Lancer la carte de test Dev",
+                                    "Abrir mapa de pruebas Dev",
+                                    "Avvia mappa di test Dev",
+                                    "Dev-Testkarte starten",
+                                ))
+                                .font(semibold(15.5))
+                                .color(if ready { p.on_accent } else { p.ink_muted }),
                             )
                             .fill(if ready { p.accent } else { p.recessed })
                             .stroke(egui::Stroke::NONE)
@@ -2156,10 +3011,28 @@ impl Menu {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("3D Model Replacement Pipeline (.obj)").font(semibold(18.5)).color(p.ink));
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "3D Model Replacement Pipeline (.obj)",
+                                    "Remplacement de modèles 3D (.obj)",
+                                    "Sustitución de modelos 3D (.obj)",
+                                    "Sostituzione modelli 3D (.obj)",
+                                    "3D-Modell-Ersatzpipeline (.obj)",
+                                ))
+                                .font(semibold(18.5))
+                                .color(p.ink),
+                            );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let ov_text = match lang {
+                                    Language::English => format!("{override_count} active override(s)"),
+                                    Language::French => format!("{override_count} remplacement(s) actif(s)"),
+                                    Language::Spanish => format!("{override_count} reemplazo(s) activo(s)"),
+                                    Language::Italian => format!("{override_count} sostituzioni attive"),
+                                    Language::German => format!("{override_count} aktive Ersetzung(en)"),
+                                };
                                 ui.label(
-                                    egui::RichText::new(format!("{override_count} active override(s)"))
+                                    egui::RichText::new(ov_text)
                                         .font(semibold(12.5))
                                         .color(if override_count > 0 { p.emerald } else { p.ink_muted }),
                                 );
@@ -2167,11 +3040,14 @@ impl Menu {
                         });
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Export original meshes by deterministic content hash into rework/meshes/exported/, edit them in Blender/Sculta, \
-                                 and place finished <name>_<hash8>.obj files inside rework/meshes/ to upgrade every instance across all levels automatically \
-                                 (with K-NN skin-weight & vertex-lighting transfer).",
-                            )
+                            egui::RichText::new(t(
+                                lang,
+                                "Export original meshes by deterministic content hash into rework/meshes/exported/, edit them in Blender/Sculta, and place finished <name>_<hash8>.obj files inside rework/meshes/ to upgrade every instance across all levels automatically (with K-NN skin-weight & vertex-lighting transfer).",
+                                "Exportez les maillages originaux par hachage dans rework/meshes/exported/, modifiez-les dans Blender et placez les fichiers <nom>_<hash8>.obj dans rework/meshes/ pour mettre à jour chaque instance automatiquement (avec transfert de skinning et d'éclairage).",
+                                "Exporta mallas originales por hash en rework/meshes/exported/, edítalas en Blender y coloca los archivos <nombre>_<hash8>.obj en rework/meshes/ para mejorar cada instancia en todos los niveles automáticamente.",
+                                "Esporta le mesh originali tramite hash in rework/meshes/exported/, modificale in Blender e inserisci i file <nome>_<hash8>.obj in rework/meshes/ per aggiornare automaticamente ogni istanza in tutti i livelli.",
+                                "Exportiere Original-Meshes per Hash nach rework/meshes/exported/, bearbeite sie in Blender und lege fertige <name>_<hash8>.obj-Dateien in rework/meshes/ ab, um alle Instanzen levelübergreifend automatisch zu ersetzen.",
+                            ))
                             .font(body(13.0))
                             .color(p.ink_muted),
                         );
@@ -2182,7 +3058,11 @@ impl Menu {
                             nav.horizontal_step(f_ew, false, true);
                             let r_ew = ui.add_enabled(
                                 ready && !exporting,
-                                egui::Button::new(if exporting { "Exporting…" } else { "Export Wood_10 Meshes" }),
+                                egui::Button::new(if exporting {
+                                    t(lang, "Exporting…", "Exportation…", "Exportando…", "Esportazione…", "Exportiere…")
+                                } else {
+                                    t(lang, "Export Wood_10 Meshes", "Exporter Wood_10", "Exportar Wood_10", "Esporta Wood_10", "Wood_10 exportieren")
+                                }),
                             );
                             if (f_ew.apply_ring(ui, &r_ew) && ready && !exporting) || r_ew.clicked() {
                                 if let Ok(d) = data {
@@ -2191,7 +3071,17 @@ impl Menu {
                             }
                             let f_ea = if ready && !exporting { nav.slot() } else { SlotFocus::disabled() };
                             nav.horizontal_step(f_ea, true, true);
-                            let r_ea = ui.add_enabled(ready && !exporting, egui::Button::new("Export All 61 Levels"));
+                            let r_ea = ui.add_enabled(
+                                ready && !exporting,
+                                egui::Button::new(t(
+                                    lang,
+                                    "Export All 61 Levels",
+                                    "Exporter les 61 niveaux",
+                                    "Exportar los 61 niveles",
+                                    "Esporta tutti i 61 livelli",
+                                    "Alle 61 Level exportieren",
+                                )),
+                            );
                             if (f_ea.apply_ring(ui, &r_ea) && ready && !exporting) || r_ea.clicked() {
                                 if let Ok(d) = data {
                                     self.start_mesh_export(d, settings.rework(), "all");
@@ -2199,7 +3089,14 @@ impl Menu {
                             }
                             let f_om = nav.slot();
                             nav.horizontal_step(f_om, true, true);
-                            let r_om = ui.button("Open Meshes Folder");
+                            let r_om = ui.button(t(
+                                lang,
+                                "Open Meshes Folder",
+                                "Ouvrir le dossier Meshes",
+                                "Abrir carpeta Meshes",
+                                "Apri cartella Meshes",
+                                "Meshes-Ordner öffnen",
+                            ));
                             if f_om.apply_ring(ui, &r_om) || r_om.clicked() {
                                 let dir = settings.rework().meshes_dir();
                                 if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| textures::open_path(&dir)) {
@@ -2208,14 +3105,14 @@ impl Menu {
                             }
                             let f_rf = nav.slot();
                             nav.horizontal_step(f_rf, true, false);
-                            let r_rf = ui.button("Rescan");
+                            let r_rf = ui.button(t(lang, "Rescan", "Actualiser", "Reescanear", "Riscansiona", "Neu scannen"));
                             if f_rf.apply_ring(ui, &r_rf) || r_rf.clicked() {
                                 self.mesh_override_count = None;
                             }
                         });
                         if let Some(note) = &self.mesh_export_note {
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new(note).font(body(13.0)).color(p.accent));
+                            ui.label(egui::RichText::new(note.format(lang)).font(body(13.0)).color(p.accent));
                         }
                     });
 
@@ -2228,13 +3125,28 @@ impl Menu {
                     .show(ui, |ui| {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
-                        ui.label(egui::RichText::new("Texture & Font Replacement Pipeline").font(semibold(18.5)).color(p.ink));
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Texture & Font Replacement Pipeline",
+                                "Remplacement des textures et polices",
+                                "Sustitución de texturas y fuentes",
+                                "Sostituzione texture e font",
+                                "Textur- & Schrift-Ersatzpipeline",
+                            ))
+                            .font(semibold(18.5))
+                            .color(p.ink),
+                        );
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new(
-                                "Browse every game texture archive, export PNG templates for painting/upscaling, preview live hot-reloaded texture packs, \
-                                 and customize UI/HUD typography via TrueType or OpenType files.",
-                            )
+                            egui::RichText::new(t(
+                                lang,
+                                "Browse every game texture archive, export PNG templates for painting/upscaling, preview live hot-reloaded texture packs, and customize UI/HUD typography via TrueType or OpenType files.",
+                                "Parcourez toutes les archives de textures, exportez des modèles PNG pour retouche/upscaling, prévisualisez vos packs en direct et personnalisez les polices TrueType/OpenType.",
+                                "Explora todos los archivos de texturas, exporta plantillas PNG para editar o escalar, previsualiza packs en vivo y personaliza las fuentes TrueType u OpenType.",
+                                "Sfoglia tutti gli archivi texture, esporta modelli PNG per modifica o upscaling, visualizza pacchetti in tempo reale e personalizza i font TrueType o OpenType.",
+                                "Durchsuche alle Texturarchive, exportiere PNG-Vorlagen, betrachte Texturpakete mit Live-Reload und passe UI-/HUD-Schriften via TrueType oder OpenType an.",
+                            ))
                             .font(body(13.0))
                             .color(p.ink_muted),
                         );
@@ -2244,9 +3156,20 @@ impl Menu {
                             nav.horizontal_step(f_tx, false, true);
                             let r_tx = ui.add_enabled(
                                 ready,
-                                egui::Button::new(egui::RichText::new("Open Texture Studio").font(semibold(14.0)).color(if ready { p.on_accent } else { p.ink_muted }))
-                                    .fill(if ready { p.accent } else { p.recessed })
-                                    .stroke(egui::Stroke::NONE),
+                                egui::Button::new(
+                                    egui::RichText::new(t(
+                                        lang,
+                                        "Open Texture Studio",
+                                        "Ouvrir le studio textures",
+                                        "Abrir estudio de texturas",
+                                        "Apri studio texture",
+                                        "Textur-Studio öffnen",
+                                    ))
+                                    .font(semibold(14.0))
+                                    .color(if ready { p.on_accent } else { p.ink_muted }),
+                                )
+                                .fill(if ready { p.accent } else { p.recessed })
+                                .stroke(egui::Stroke::NONE),
                             );
                             if (f_tx.apply_ring(ui, &r_tx) && ready) || r_tx.clicked() {
                                 if let Ok(d) = data {
@@ -2256,7 +3179,14 @@ impl Menu {
                             }
                             let f_fn = nav.slot();
                             nav.horizontal_step(f_fn, true, false);
-                            let r_fn = ui.button("Open Custom Fonts");
+                            let r_fn = ui.button(t(
+                                lang,
+                                "Open Custom Fonts",
+                                "Polices personnalisées",
+                                "Fuentes personalizadas",
+                                "Font personalizzati",
+                                "Eigene Schriften öffnen",
+                            ));
                             if f_fn.apply_ring(ui, &r_fn) || r_fn.clicked() {
                                 self.page = Page::Fonts;
                             }
@@ -2272,11 +3202,27 @@ impl Menu {
                     .show(ui, |ui| {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
-                        ui.label(egui::RichText::new("Rework & Mods Root Folder").font(semibold(17.5)).color(p.ink));
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(t(
+                                lang,
+                                "Rework & Mods Root Folder",
+                                "Dossier racine Rework & Mods",
+                                "Carpeta raíz de Rework y Mods",
+                                "Cartella principale Rework e Mod",
+                                "Rework- & Mods-Hauptordner",
+                            ))
+                            .font(semibold(17.5))
+                            .color(p.ink),
+                        );
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
                                 "Holds custom HD textures, meshes/, materials.toml, and fonts/. Automatically uses a rework/ folder next to the game if present.",
-                            )
+                                "Contient vos textures HD, meshes/, materials.toml et fonts/. Utilise automatiquement un dossier rework/ à côté du jeu s'il existe.",
+                                "Contiene texturas HD, meshes/, materials.toml y fonts/. Usa automáticamente una carpeta rework/ junto al juego si existe.",
+                                "Contiene texture HD, meshes/, materials.toml e fonts/. Usa automaticamente una cartella rework/ accanto al gioco se presente.",
+                                "Enthält HD-Texturen, meshes/, materials.toml und fonts/. Nutzt automatisch einen rework/-Ordner neben dem Spiel, falls vorhanden.",
+                            ))
                             .font(body(13.0))
                             .color(p.ink_muted),
                         );
@@ -2289,7 +3235,14 @@ impl Menu {
                             let edit = self.rework_edit.trim();
                             let f_ra = nav.slot();
                             nav.horizontal_step(f_ra, false, true);
-                            let r_ra = ui.button("Apply Folder");
+                            let r_ra = ui.button(t(
+                                lang,
+                                "Apply Folder",
+                                "Appliquer",
+                                "Aplicar carpeta",
+                                "Applica cartella",
+                                "Ordner übernehmen",
+                            ));
                             if (f_ra.apply_ring(ui, &r_ra) || r_ra.clicked()) && !edit.is_empty() {
                                 let p = PathBuf::from(edit);
                                 settings.rework_dir = (p != crate::rework::Rework::default_root()).then_some(p);
@@ -2298,14 +3251,35 @@ impl Menu {
                             }
                             let f_rb = nav.slot();
                             nav.horizontal_step(f_rb, true, true);
-                            let r_rb = ui.add_enabled(!picking, egui::Button::new("Browse…"));
+                            let r_rb = ui.add_enabled(
+                                !picking,
+                                egui::Button::new(t(lang, "Browse…", "Parcourir…", "Examinar…", "Sfoglia…", "Durchsuchen…")),
+                            );
                             if (f_rb.apply_ring(ui, &r_rb) && !picking) || r_rb.clicked() {
                                 let initial = (!self.rework_edit.trim().is_empty()).then(|| PathBuf::from(self.rework_edit.trim()));
-                                self.start_folder_browse(BrowseTarget::ReworkFolder, "Select Mods & Rework folder", initial);
+                                self.start_folder_browse(
+                                    BrowseTarget::ReworkFolder,
+                                    t(
+                                        lang,
+                                        "Select Mods & Rework folder",
+                                        "Sélectionnez le dossier Mods & Rework",
+                                        "Selecciona la carpeta Mods y Rework",
+                                        "Seleziona la cartella Mod e Rework",
+                                        "Mods- & Rework-Ordner auswählen",
+                                    ),
+                                    initial,
+                                );
                             }
                             let f_ro = nav.slot();
                             nav.horizontal_step(f_ro, true, has_reset);
-                            let r_ro = ui.button("Open Folder");
+                            let r_ro = ui.button(t(
+                                lang,
+                                "Open Folder",
+                                "Ouvrir le dossier",
+                                "Abrir carpeta",
+                                "Apri cartella",
+                                "Ordner öffnen",
+                            ));
                             if f_ro.apply_ring(ui, &r_ro) || r_ro.clicked() {
                                 let root = settings.rework().root().to_path_buf();
                                 if let Err(e) = std::fs::create_dir_all(&root).and_then(|_| textures::open_path(&root)) {
@@ -2315,7 +3289,14 @@ impl Menu {
                             if has_reset {
                                 let f_rr = nav.slot();
                                 nav.horizontal_step(f_rr, true, false);
-                                let r_rr = ui.button("Reset Default");
+                                let r_rr = ui.button(t(
+                                    lang,
+                                    "Reset Default",
+                                    "Réinitialiser",
+                                    "Restablecer",
+                                    "Ripristina",
+                                    "Zurücksetzen",
+                                ));
                                 if f_rr.apply_ring(ui, &r_rr) || r_rr.clicked() {
                                     settings.rework_dir = None;
                                     self.rework_edit = settings.rework().root().display().to_string();
@@ -2344,7 +3325,7 @@ impl Menu {
         let levels = data.levels.clone();
         let archives = data.archives.clone();
         let (tx, rx) = mpsc::channel();
-        self.mesh_export_note = Some(format!("Exporting meshes for {target}…"));
+        self.mesh_export_note = Some(MeshExportNote::Exporting(target));
         std::thread::Builder::new()
             .name("mesh-exporter".into())
             .spawn(move || {
@@ -2356,29 +3337,58 @@ impl Menu {
         self.mesh_export_rx = Some(rx);
     }
 
-    fn fonts_page(&mut self, ui: &mut egui::Ui, assets: &Assets) {
+    fn fonts_page(&mut self, ui: &mut egui::Ui, assets: &Assets, lang: Language) {
         let p = current();
         let dir = assets.rework.fonts_dir();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Custom Fonts").font(display(36.0)).color(p.ink));
+            ui.label(
+                egui::RichText::new(t(
+                    lang,
+                    "Custom Fonts",
+                    "Polices personnalisées",
+                    "Fuentes personalizadas",
+                    "Font personalizzati",
+                    "Eigene Schriften",
+                ))
+                .font(display(36.0))
+                .color(p.ink),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Back to Dev").clicked() {
+                if ui
+                    .button(t(lang, "Back to Dev", "Retour à Dev", "Volver a Dev", "Torna a Dev", "Zurück zu Dev"))
+                    .clicked()
+                {
                     self.page = Page::Dev;
                 }
             });
         });
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(
+            egui::RichText::new(t(
+                lang,
                 "Drop a TrueType (.ttf) or OpenType (.otf) file named after any role into the fonts folder to replace it live.",
-            )
+                "Déposez un fichier TrueType (.ttf) ou OpenType (.otf) nommé d'après un rôle dans le dossier fonts pour le remplacer en direct.",
+                "Coloca un archivo TrueType (.ttf) u OpenType (.otf) con el nombre del rol en la carpeta fonts para reemplazarlo en vivo.",
+                "Inserisci un file TrueType (.ttf) o OpenType (.otf) con il nome del ruolo nella cartella fonts per sostituirlo dal vivo.",
+                "Lege eine TrueType- (.ttf) oder OpenType-Datei (.otf) mit dem Namen einer Rolle im Ordner fonts ab, um sie live zu ersetzen.",
+            ))
             .font(body(14.0))
             .color(p.ink_muted),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Open Fonts Folder").clicked() {
+            if ui
+                .button(t(
+                    lang,
+                    "Open Fonts Folder",
+                    "Ouvrir le dossier Polices",
+                    "Abrir carpeta Fuentes",
+                    "Apri cartella Font",
+                    "Schriften-Ordner öffnen",
+                ))
+                .clicked()
+            {
                 if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| textures::open_path(&dir)) {
                     log::warn!("could not open {}: {e}", dir.display());
                 }
@@ -2386,7 +3396,14 @@ impl Menu {
             ui.add(egui::Label::new(egui::RichText::new(textures::pretty_path(&dir)).color(p.ink_muted).font(body(13.5))).truncate());
         });
         for e in &assets.fonts.errors {
-            ui.colored_label(p.berry, format!("Could not load font (using built-in): {e}"));
+            let err_msg = match lang {
+                Language::English => format!("Could not load font (using built-in): {e}"),
+                Language::French => format!("Impossible de charger la police (police intégrée utilisée) : {e}"),
+                Language::Spanish => format!("No se pudo cargar la fuente (usando la integrada): {e}"),
+                Language::Italian => format!("Impossibile caricare il font (in uso quello integrato): {e}"),
+                Language::German => format!("Schrift konnte nicht geladen werden (Standard verwendet): {e}"),
+            };
+            ui.colored_label(p.berry, err_msg);
         }
         ui.add_space(10.0);
         egui::ScrollArea::vertical().id_salt("fonts").auto_shrink([false, false]).show(ui, |ui| {
@@ -2395,17 +3412,23 @@ impl Menu {
             for role in Role::ALL {
                 let font = assets.fonts.get(role);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(role.label()).font(semibold(17.0)).color(p.ink));
+                    ui.label(egui::RichText::new(font_role_label(role, lang)).font(semibold(17.0)).color(p.ink));
                     let (source, color) = match &font.source {
-                        Source::BuiltIn(name) => {
-                            (format!("{name} (built-in) · fonts/{}.ttf or .otf", role.key()), p.ink_muted)
-                        }
+                        Source::BuiltIn(name) => (
+                            format!(
+                                "{name} ({}) · fonts/{}.ttf {} .otf",
+                                t(lang, "built-in", "intégrée", "integrada", "integrato", "integriert"),
+                                role.key(),
+                                t(lang, "or", "ou", "o", "o", "oder"),
+                            ),
+                            p.ink_muted,
+                        ),
                         Source::File(path) => (format!("fonts/{}", path.file_name().unwrap_or_default().to_string_lossy()), p.accent),
                     };
                     ui.add(egui::Label::new(egui::RichText::new(source).color(color).font(body(13.5))).truncate());
                 });
-                ui.label(egui::RichText::new(role.about()).color(p.ink_muted).font(body(13.5)));
-                ui.add(egui::Label::new(egui::RichText::new(role.sample()).font(role_font(role, 24.0)).color(p.ink)).truncate());
+                ui.label(egui::RichText::new(font_role_about(role, lang)).color(p.ink_muted).font(body(13.5)));
+                ui.add(egui::Label::new(egui::RichText::new(font_role_sample(role, lang)).font(role_font(role, 24.0)).color(p.ink)).truncate());
                 ui.add_space(12.0);
             }
         });
@@ -2422,6 +3445,7 @@ impl Menu {
         page_nav: PageNav,
         controller_name: Option<&str>,
     ) -> Option<Action> {
+        let lang = settings.language;
         let p = current();
         let mut action = None;
         let panel_w = ui.max_rect().width().min(820.0);
@@ -2463,9 +3487,10 @@ impl Menu {
                 bumper_badge(ui, lb);
                 ui.add_space(6.0);
             }
-            for (i, name) in ["Display", "Graphics", "Audio", "Controls", "Data & Updates"].iter().enumerate() {
+            for i in 0..5 {
+                let name = i18n::options_tab_label(i, lang);
                 let sel = self.options_tab == i;
-                let text = egui::RichText::new(*name).font(display(24.0)).color(if sel { p.ink } else { p.ink_muted });
+                let text = egui::RichText::new(name).font(display(24.0)).color(if sel { p.ink } else { p.ink_muted });
                 let resp = ui.add(egui::Button::new(text).frame(false));
                 if sel {
                     let r = resp.rect;
@@ -2501,28 +3526,44 @@ impl Menu {
                     .show(ui, |ui| {
                         let row_w = (panel_w - 16.0).max(320.0);
                         ui.set_width(row_w);
-                        let lang_note = format!("Subtitles, menus, and spoken voices ({}).", settings.language.label());
+                        let lang_note = match settings.language {
+                            Language::English => format!("Subtitles, menus, and spoken voices ({}).", settings.language.label()),
+                            Language::French => format!("Sous-titres, menus et voix ({}).", settings.language.label()),
+                            Language::Spanish => format!("Subtítulos, menús y voces ({}).", settings.language.label()),
+                            Language::Italian => format!("Sottotitoli, menu e voci ({}).", settings.language.label()),
+                            Language::German => format!("Untertitel, Menüs und Sprachausgabe ({}).", settings.language.label()),
+                        };
                         let f = nav.slot();
                         let langs = [
-                            ("EN", crate::settings::Language::English),
-                            ("FR", crate::settings::Language::French),
-                            ("ES", crate::settings::Language::Spanish),
-                            ("IT", crate::settings::Language::Italian),
-                            ("DE", crate::settings::Language::German),
+                            ("EN", Language::English),
+                            ("FR", Language::French),
+                            ("ES", Language::Spanish),
+                            ("IT", Language::Italian),
+                            ("DE", Language::German),
                         ];
                         if let Some(d) = f.cycle_delta() {
                             let vals = langs.map(|(_, v)| v);
                             cycle_option(&mut settings.language, &vals, d);
                         }
-                        setting_row(ui, row_w, "Language", &lang_note, f, |ui| {
-                            segmented(ui, &mut settings.language, &langs);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(settings.language, "Language", "Langue", "Idioma", "Lingua", "Sprache"),
+                            &lang_note,
+                            f,
+                            |ui| {
+                                segmented(ui, &mut settings.language, &langs);
+                            },
+                        );
+
+                        // Live-refresh `lang` immediately if the player just clicked a new language pill.
+                        let lang = settings.language;
 
                         let f = nav.slot();
                         let themes = [
-                            (ThemeMode::System.label(), ThemeMode::System),
-                            (ThemeMode::Light.label(), ThemeMode::Light),
-                            (ThemeMode::Dark.label(), ThemeMode::Dark),
+                            (i18n::theme_label(ThemeMode::System, lang), ThemeMode::System),
+                            (i18n::theme_label(ThemeMode::Light, lang), ThemeMode::Light),
+                            (i18n::theme_label(ThemeMode::Dark, lang), ThemeMode::Dark),
                         ];
                         if let Some(d) = f.cycle_delta() {
                             let vals = themes.map(|(_, v)| v);
@@ -2531,42 +3572,105 @@ impl Menu {
                         let theme_note = match settings.display.theme {
                             ThemeMode::System => {
                                 if is_dark() {
-                                    "Follows system preference (currently Dark)."
+                                    t(
+                                        lang,
+                                        "Follows system preference (currently Dark).",
+                                        "Suit le thème du système (actuellement Sombre).",
+                                        "Sigue la preferencia del sistema (actual: Oscuro).",
+                                        "Segue il tema di sistema (attuale: Scuro).",
+                                        "Folgt dem Systemdesign (aktuell: Dunkel).",
+                                    )
                                 } else {
-                                    "Follows system preference (currently Light)."
+                                    t(
+                                        lang,
+                                        "Follows system preference (currently Light).",
+                                        "Suit le thème du système (actuellement Clair).",
+                                        "Sigue la preferencia del sistema (actual: Claro).",
+                                        "Segue il tema di sistema (attuale: Chiaro).",
+                                        "Folgt dem Systemdesign (aktuell: Hell).",
+                                    )
                                 }
                             }
-                            ThemeMode::Light => "Light theme for menus and dialogs.",
-                            ThemeMode::Dark => "Dark theme for menus and dialogs.",
+                            ThemeMode::Light => t(
+                                lang,
+                                "Light theme for menus and dialogs.",
+                                "Thème clair pour les menus et fenêtres.",
+                                "Tema claro para menús y diálogos.",
+                                "Tema chiaro per menu e finestre.",
+                                "Helles Design für Menüs und Dialoge.",
+                            ),
+                            ThemeMode::Dark => t(
+                                lang,
+                                "Dark theme for menus and dialogs.",
+                                "Thème sombre pour les menus et fenêtres.",
+                                "Tema oscuro para menús y diálogos.",
+                                "Tema scuro per menu e finestre.",
+                                "Dunkles Design für Menüs und Dialoge.",
+                            ),
                         };
-                        setting_row(ui, row_w, "UI theme", theme_note, f, |ui| {
-                            segmented(ui, &mut settings.display.theme, &themes);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "UI theme", "Thème de l'interface", "Tema de interfaz", "Tema interfaccia", "Menü-Design"),
+                            theme_note,
+                            f,
+                            |ui| {
+                                segmented(ui, &mut settings.display.theme, &themes);
+                            },
+                        );
 
                         let f = nav.slot();
                         if f.toggled() {
                             settings.display.fullscreen = !settings.display.fullscreen;
                         }
-                        setting_row(ui, row_w, "Fullscreen", "Borderless fullscreen at your desktop resolution.", f, |ui| {
-                            toggle(ui, &mut settings.display.fullscreen);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Fullscreen", "Plein écran", "Pantalla completa", "Schermo intero", "Vollbild"),
+                            t(
+                                lang,
+                                "Borderless fullscreen at your desktop resolution.",
+                                "Plein écran sans bordure à la résolution du bureau.",
+                                "Pantalla completa sin bordes a la resolución del escritorio.",
+                                "Schermo intero senza bordi alla risoluzione del desktop.",
+                                "Randloses Vollbild in Desktop-Auflösung.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.display.fullscreen, lang);
+                            },
+                        );
 
                         let f = nav.slot();
                         if f.toggled() {
                             settings.display.vsync = !settings.display.vsync;
                         }
-                        setting_row(ui, row_w, "Vertical sync", "Match frame rate to your display to prevent tearing.", f, |ui| {
-                            toggle(ui, &mut settings.display.vsync);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Vertical sync", "Synchronisation verticale", "Sincronización vertical", "Sincronia verticale", "Vertikale Synchronisation"),
+                            t(
+                                lang,
+                                "Match frame rate to your display to prevent tearing.",
+                                "Adapte la fréquence à l'écran pour éviter le déchirement.",
+                                "Ajusta los FPS al monitor para evitar tearing.",
+                                "Sincronizza gli FPS al monitor per evitare il tearing.",
+                                "Synchronisiert die Bildrate mit dem Monitor gegen Tearing.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.display.vsync, lang);
+                            },
+                        );
 
                         let fps_enabled = !settings.display.vsync;
                         let f = if fps_enabled { nav.slot() } else { SlotFocus::disabled() };
                         let fps_opts = [
-                            ("Off", FpsCap::Off),
-                            ("60", FpsCap::Fps60),
-                            ("120", FpsCap::Fps120),
-                            ("144", FpsCap::Fps144),
-                            ("240", FpsCap::Fps240),
+                            (i18n::fps_cap_label(FpsCap::Off, lang), FpsCap::Off),
+                            (i18n::fps_cap_label(FpsCap::Fps60, lang), FpsCap::Fps60),
+                            (i18n::fps_cap_label(FpsCap::Fps120, lang), FpsCap::Fps120),
+                            (i18n::fps_cap_label(FpsCap::Fps144, lang), FpsCap::Fps144),
+                            (i18n::fps_cap_label(FpsCap::Fps240, lang), FpsCap::Fps240),
                         ];
                         if let Some(d) = f.cycle_delta() {
                             let vals = fps_opts.map(|(_, v)| v);
@@ -2576,8 +3680,15 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "FPS limit",
-                                "Frame-rate cap when VSync is off (menu caps at 120).",
+                                t(lang, "FPS limit", "Limite d'IPS", "Límite de FPS", "Limite FPS", "FPS-Limit"),
+                                t(
+                                    lang,
+                                    "Frame-rate cap when VSync is off (menu caps at 120).",
+                                    "Plafond d'images sans VSync (menus limités à 120).",
+                                    "Tope de FPS con VSync desactivado (menús a 120).",
+                                    "Limite FPS senza VSync (menu limitati a 120).",
+                                    "Bildratenlimit ohne VSync (Menü maximal 120).",
+                                ),
                                 f,
                                 |ui| {
                                     segmented(ui, &mut settings.display.fps_cap, &fps_opts);
@@ -2589,41 +3700,84 @@ impl Menu {
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.display.fov_deg, d * 5.0, 50.0, 105.0);
                         }
-                        setting_row(ui, row_w, "Field of view", "Gameplay vertical camera FOV (default 65°).", f, |ui| {
-                            ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
-                                    .font(semibold(13.5))
-                                    .color(if f.highlight { p.accent } else { p.ink_muted }),
-                            );
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Field of view", "Champ de vision", "Campo de visión", "Campo visivo", "Sichtfeld (FOV)"),
+                            t(
+                                lang,
+                                "Gameplay vertical camera FOV (default 65°).",
+                                "Champ de vision vertical en jeu (65° par défaut).",
+                                "Campo de visión vertical de la cámara (65° por defecto).",
+                                "Campo visivo verticale della telecamera (predefinito 65°).",
+                                "Vertikales Kamera-Sichtfeld im Spiel (Standard 65°).",
+                            ),
+                            f,
+                            |ui| {
+                                ui.add(egui::Slider::new(&mut settings.display.fov_deg, 50.0..=105.0).show_value(false));
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
+                                        .font(semibold(13.5))
+                                        .color(if f.highlight { p.accent } else { p.ink_muted }),
+                                );
+                            },
+                        );
 
                         let f = nav.slot();
                         if f.toggled() {
                             settings.display.show_fps = !settings.display.show_fps;
                         }
-                        setting_row(ui, row_w, "Framerate counter", "Show FPS and frame time in the top-right (F3).", f, |ui| {
-                            toggle(ui, &mut settings.display.show_fps);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Framerate counter", "Compteur d'IPS", "Contador de FPS", "Contatore FPS", "FPS-Anzeige"),
+                            t(
+                                lang,
+                                "Show FPS and frame time in the top-right (F3).",
+                                "Afficher les IPS et le temps d'image en haut à droite (F3).",
+                                "Muestra FPS y tiempo de fotograma arriba a la derecha (F3).",
+                                "Mostra FPS e frame time in alto a destra (F3).",
+                                "Zeigt FPS und Framezeit oben rechts an (F3).",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.display.show_fps, lang);
+                            },
+                        );
 
                         let f = nav.slot();
-                        let mut size = MENU_SIZES
+                        let sizes = menu_size_options(lang);
+                        let mut size = sizes
                             .iter()
                             .map(|(_, v)| *v)
                             .min_by(|a, b| (a - settings.display.ui_scale).abs().total_cmp(&(b - settings.display.ui_scale).abs()))
                             .unwrap_or(1.0);
                         if let Some(d) = f.cycle_delta() {
-                            let vals = MENU_SIZES.map(|(_, v)| v);
+                            let vals = sizes.map(|(_, v)| v);
                             if cycle_option(&mut size, &vals, d) {
                                 settings.display.ui_scale = size;
                             }
                         }
-                        setting_row(ui, row_w, "Interface scale", "Overall size of menus and text.", f, |ui| {
-                            if segmented(ui, &mut size, &MENU_SIZES).changed() {
-                                settings.display.ui_scale = size;
-                            }
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Interface scale", "Échelle de l'interface", "Escala de interfaz", "Scala interfaccia", "UI-Skalierung"),
+                            t(
+                                lang,
+                                "Overall size of menus and text.",
+                                "Taille globale des menus et du texte.",
+                                "Tamaño general de menús y textos.",
+                                "Dimensione generale di menu e testi.",
+                                "Allgemeine Größe von Menüs und Text.",
+                            ),
+                            f,
+                            |ui| {
+                                if segmented(ui, &mut size, &sizes).changed() {
+                                    settings.display.ui_scale = size;
+                                }
+                            },
+                        );
                     });
             }
             1 => {
@@ -2641,19 +3795,33 @@ impl Menu {
                         setting_row(
                             ui,
                             row_w,
-                            "Classic 2003 graphics",
-                            "Authentic 2003 rendering. Toggle anytime in-game with F1.",
+                            t(
+                                lang,
+                                "Classic 2003 graphics",
+                                "Graphismes Classique 2003",
+                                "Gráficos Clásico 2003",
+                                "Grafica Classico 2003",
+                                "Klassisch-2003-Grafik",
+                            ),
+                            t(
+                                lang,
+                                "Authentic 2003 rendering. Toggle anytime in-game with F1.",
+                                "Rendu authentique de 2003. Basculez en jeu avec F1.",
+                                "Renderizado original de 2003. Alterna en juego con F1.",
+                                "Rendering autentico del 2003. Alterna in gioco con F1.",
+                                "Authentische 2003-Optik. Im Spiel jederzeit mit F1 umschaltbar.",
+                            ),
                             f,
                             |ui| {
-                                toggle(ui, &mut settings.display.classic_graphics);
+                                toggle_with_label(ui, &mut settings.display.classic_graphics, lang);
                             },
                         );
 
                         let f = nav.slot();
                         let hud_opts = [
-                            ("Auto", crate::settings::HudStyle::Auto),
-                            ("Modern", crate::settings::HudStyle::Modern),
-                            ("Classic", crate::settings::HudStyle::Classic),
+                            (i18n::hud_style_label(HudStyle::Auto, lang), HudStyle::Auto),
+                            (i18n::hud_style_label(HudStyle::Modern, lang), HudStyle::Modern),
+                            (i18n::hud_style_label(HudStyle::Classic, lang), HudStyle::Classic),
                         ];
                         if let Some(d) = f.cycle_delta() {
                             let vals = hud_opts.map(|(_, v)| v);
@@ -2662,8 +3830,15 @@ impl Menu {
                         setting_row(
                             ui,
                             row_w,
-                            "HUD style",
-                            "Classic 2003 or Remastered UI (toggle live in-game with F2).",
+                            t(lang, "HUD style", "Style du HUD", "Estilo del HUD", "Stile HUD", "HUD-Stil"),
+                            t(
+                                lang,
+                                "Classic 2003 or Remastered UI (toggle live in-game with F2).",
+                                "Interface Classique 2003 ou Remasterisée (F2 en jeu).",
+                                "Interfaz Clásico 2003 o Remasterizado (F2 en juego).",
+                                "Interfaccia Classico 2003 o Rimasterizzato (F2 in gioco).",
+                                "Klassisch-2003- oder Remastered-HUD (im Spiel mit F2).",
+                            ),
                             f,
                             |ui| {
                                 segmented(ui, &mut settings.display.hud_style, &hud_opts);
@@ -2671,19 +3846,33 @@ impl Menu {
                         );
 
                         let dlss_note = if dlss_available {
-                            "AI upscaling and DLAA anti-aliasing. Off uses 4× MSAA."
+                            t(
+                                lang,
+                                "AI upscaling and DLAA anti-aliasing. Off uses 4× MSAA.",
+                                "Mise à l'échelle IA et DLAA. Désactivé utilise 4× MSAA.",
+                                "Reescalado IA y DLAA. Desactivado usa 4× MSAA.",
+                                "Upscaling IA e DLAA. Disattivo usa 4× MSAA.",
+                                "KI-Upscaling und DLAA. Aus nutzt natives 4× MSAA.",
+                            )
                         } else {
-                            "Not supported on this GPU — using native 4× MSAA."
+                            t(
+                                lang,
+                                "Not supported on this GPU — using native 4× MSAA.",
+                                "Non pris en charge sur ce GPU — 4× MSAA natif utilisé.",
+                                "No compatible con esta GPU — usando 4× MSAA nativo.",
+                                "Non supportato da questa GPU — 4× MSAA nativo in uso.",
+                                "Auf dieser GPU nicht unterstützt — natives 4× MSAA aktiv.",
+                            )
                         };
                         let dlss_enabled = dlss_available && !settings.display.classic_graphics;
                         let f = if dlss_enabled { nav.slot() } else { SlotFocus::disabled() };
                         let dlss_opts = [
-                            ("Off", DlssMode::Off),
-                            ("DLAA", DlssMode::Dlaa),
-                            ("Quality", DlssMode::Quality),
-                            ("Bal", DlssMode::Balanced),
-                            ("Perf", DlssMode::Performance),
-                            ("Ultra", DlssMode::UltraPerformance),
+                            (dlss_pill_label(DlssMode::Off, lang), DlssMode::Off),
+                            (dlss_pill_label(DlssMode::Dlaa, lang), DlssMode::Dlaa),
+                            (dlss_pill_label(DlssMode::Quality, lang), DlssMode::Quality),
+                            (dlss_pill_label(DlssMode::Balanced, lang), DlssMode::Balanced),
+                            (dlss_pill_label(DlssMode::Performance, lang), DlssMode::Performance),
+                            (dlss_pill_label(DlssMode::UltraPerformance, lang), DlssMode::UltraPerformance),
                         ];
                         if let Some(d) = f.cycle_delta() {
                             let vals = dlss_opts.map(|(_, v)| v);
@@ -2691,7 +3880,8 @@ impl Menu {
                         }
                         ui.add_enabled_ui(dlss_enabled, |ui| {
                             setting_row(ui, row_w, "NVIDIA DLSS", dlss_note, f, |ui| {
-                                segmented(ui, &mut settings.display.dlss, &dlss_opts);
+                                let resp = segmented(ui, &mut settings.display.dlss, &dlss_opts);
+                                resp.on_hover_text(i18n::dlss_label(settings.display.dlss, lang));
                             });
                         });
 
@@ -2705,8 +3895,15 @@ impl Menu {
                             slider_setting_row(
                                 ui,
                                 row_w,
-                                "Render scale",
-                                "Internal 3D resolution when DLSS is off (lower boosts FPS).",
+                                t(lang, "Render scale", "Échelle de rendu", "Escala de renderizado", "Scala di rendering", "Render-Skalierung"),
+                                t(
+                                    lang,
+                                    "Internal 3D resolution when DLSS is off (lower boosts FPS).",
+                                    "Résolution 3D interne sans DLSS (plus bas = plus d'IPS).",
+                                    "Resolución 3D interna sin DLSS (menor mejora los FPS).",
+                                    "Risoluzione 3D interna senza DLSS (più bassa = più FPS).",
+                                    "Interne 3D-Auflösung ohne DLSS (niedriger erhöht FPS).",
+                                ),
                                 &mut settings.display.render_scale,
                                 0.50..=1.00,
                                 f,
@@ -2717,10 +3914,10 @@ impl Menu {
                         ui.add_enabled_ui(modern_enabled, |ui| {
                             let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
                             let q_opts = [
-                                ("Low", GraphicsQuality::Low),
-                                ("Med", GraphicsQuality::Medium),
-                                ("High", GraphicsQuality::High),
-                                ("Ultra", GraphicsQuality::Ultra),
+                                (i18n::quality_label(GraphicsQuality::Low, lang), GraphicsQuality::Low),
+                                (i18n::quality_label(GraphicsQuality::Medium, lang), GraphicsQuality::Medium),
+                                (i18n::quality_label(GraphicsQuality::High, lang), GraphicsQuality::High),
+                                (i18n::quality_label(GraphicsQuality::Ultra, lang), GraphicsQuality::Ultra),
                             ];
                             let mut q = settings.display.quality;
                             if let Some(d) = f.cycle_delta() {
@@ -2732,8 +3929,15 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "Graphics quality",
-                                "Scales AO, reflections, god rays, foliage density, and shadows.",
+                                t(lang, "Graphics quality", "Qualité graphique", "Calidad gráfica", "Qualità grafica", "Grafikqualität"),
+                                t(
+                                    lang,
+                                    "Scales AO, reflections, god rays, foliage density, and shadows.",
+                                    "Ajuste l'AO, reflets, rayons lumineux, végétation et ombres.",
+                                    "Ajusta AO, reflejos, rayos de luz, follaje y sombras.",
+                                    "Regola AO, riflessi, raggi di luce, fogliame e ombre.",
+                                    "Skaliert AO, Reflexionen, Lichtstrahlen, Vegetation und Schatten.",
+                                ),
                                 f,
                                 |ui| {
                                     if segmented(ui, &mut q, &q_opts).changed() {
@@ -2749,11 +3953,18 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "Remastered materials",
-                                "Refractive water, wind-swept foliage, cloth, parallax depth, and PBR surfaces.",
+                                t(lang, "Remastered materials", "Matériaux remasterisés", "Materiales remasterizados", "Materiali rimasterizzati", "Moderne Materialien"),
+                                t(
+                                    lang,
+                                    "Refractive water, wind-swept foliage, cloth, parallax, and PBR.",
+                                    "Eau réfractive, feuillage au vent, tissus, parallaxe et PBR.",
+                                    "Agua refractiva, follaje animado, tela, paralaje y PBR.",
+                                    "Acqua rifrattiva, fogliame al vento, tessuti, parallasse e PBR.",
+                                    "Wasserbrechung, Wind-Vegetation, Stoff, Parallaxe und PBR.",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.display.modern_materials);
+                                    toggle_with_label(ui, &mut settings.display.modern_materials, lang);
                                 },
                             );
 
@@ -2764,11 +3975,18 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "Updated models",
-                                "Redesigned 3D props, powerup cans, Shock Rocket, gems, and custom rework meshes.",
+                                t(lang, "Updated models", "Modèles modernisés", "Modelos actualizados", "Modelli aggiornati", "Aktualisierte Modelle"),
+                                t(
+                                    lang,
+                                    "Redesigned 3D props, powerup cans, Shock Rocket, gems, and mods.",
+                                    "Objets 3D, bidons, Roquette, joyaux et modèles personnalisés.",
+                                    "Objetos 3D, latas, Cohete, gemas y modelos personalizados.",
+                                    "Oggetti 3D, lattine, Razzo, gemme e modelli personalizzati.",
+                                    "Neue 3D-Objekte, Dosen, Schockrakete, Edelsteine und Mods.",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.display.updated_models);
+                                    toggle_with_label(ui, &mut settings.display.updated_models, lang);
                                 },
                             );
 
@@ -2776,9 +3994,23 @@ impl Menu {
                             if f.toggled() {
                                 settings.display.character_shadows = !settings.display.character_shadows;
                             }
-                            setting_row(ui, row_w, "Character shadows", "Soft real-time shadows cast by characters.", f, |ui| {
-                                toggle(ui, &mut settings.display.character_shadows);
-                            });
+                            setting_row(
+                                ui,
+                                row_w,
+                                t(lang, "Character shadows", "Ombres des personnages", "Sombras de personajes", "Ombre personaggi", "Charakterschatten"),
+                                t(
+                                    lang,
+                                    "Soft real-time shadows cast by characters.",
+                                    "Ombres douces en temps réel projetées par les personnages.",
+                                    "Sombras suaves en tiempo real proyectadas por personajes.",
+                                    "Ombre morbide in tempo reale proiettate dai personaggi.",
+                                    "Weiche Echtzeitschatten von Charakteren.",
+                                ),
+                                f,
+                                |ui| {
+                                    toggle_with_label(ui, &mut settings.display.character_shadows, lang);
+                                },
+                            );
 
                             let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
                             if f.toggled() {
@@ -2787,47 +4019,89 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "Dynamic level lighting",
-                                "Real-time per-pixel lighting from torches, lamps, and glows.",
+                                t(lang, "Dynamic level lighting", "Éclairage dynamique", "Iluminación dinámica", "Luci dinamiche", "Dynamische Lichter"),
+                                t(
+                                    lang,
+                                    "Real-time per-pixel lighting from torches, lamps, and glows.",
+                                    "Éclairage temps réel des torches, lampes et lueurs.",
+                                    "Iluminación por píxel de antorchas, lámparas y brillos.",
+                                    "Illuminazione in tempo reale di torce, lampade e bagliori.",
+                                    "Echtzeit-Beleuchtung durch Fackeln, Lampen und Leuchtquellen.",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.display.dynamic_lights);
+                                    toggle_with_label(ui, &mut settings.display.dynamic_lights, lang);
                                 },
                             );
 
                             if settings.display.dynamic_lights {
                                 let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
-                                let ls_opts = [("Off", LightShadows::Off), ("Few", LightShadows::Few), ("Many", LightShadows::Many)];
+                                let ls_opts = [
+                                    (i18n::light_shadows_label(LightShadows::Off, lang), LightShadows::Off),
+                                    (i18n::light_shadows_label(LightShadows::Few, lang), LightShadows::Few),
+                                    (i18n::light_shadows_label(LightShadows::Many, lang), LightShadows::Many),
+                                ];
                                 if let Some(d) = f.cycle_delta() {
                                     let vals = ls_opts.map(|(_, v)| v);
                                     cycle_option(&mut settings.display.light_shadows, &vals, d);
                                 }
-                                setting_row(ui, row_w, "Light shadows", "How many nearby lights cast real-time shadows.", f, |ui| {
-                                    segmented(ui, &mut settings.display.light_shadows, &ls_opts);
-                                });
+                                setting_row(
+                                    ui,
+                                    row_w,
+                                    t(lang, "Light shadows", "Ombres des lumières", "Sombras de luces", "Ombre delle luci", "Lichtschatten"),
+                                    t(
+                                        lang,
+                                        "How many nearby lights cast real-time shadows.",
+                                        "Nombre de sources lumineuses projetant des ombres.",
+                                        "Cuántas luces cercanas proyectan sombras reales.",
+                                        "Quante luci vicine proiettano ombre in tempo reale.",
+                                        "Wie viele nahe Lichtquellen Echtzeitschatten werfen.",
+                                    ),
+                                    f,
+                                    |ui| {
+                                        segmented(ui, &mut settings.display.light_shadows, &ls_opts);
+                                    },
+                                );
                             }
 
                             let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
                             if f.toggled() {
                                 settings.display.ambient_ripples = !settings.display.ambient_ripples;
                             }
-                            setting_row(ui, row_w, "Water ripples", "Gentle ambient ripples across modern water surfaces.", f, |ui| {
-                                toggle(ui, &mut settings.display.ambient_ripples);
-                            });
+                            setting_row(
+                                ui,
+                                row_w,
+                                t(lang, "Water ripples", "Ondulations de l'eau", "Ondas en el agua", "Increspature acqua", "Wasserwellen"),
+                                t(
+                                    lang,
+                                    "Gentle ambient ripples across modern water surfaces.",
+                                    "Légères ondulations ambiantes sur l'eau moderne.",
+                                    "Suaves ondas ambientales sobre el agua moderna.",
+                                    "Leggere increspature ambientali sull'acqua moderna.",
+                                    "Sanfte Umgebungs-Wellen auf modernen Wasserflächen.",
+                                ),
+                                f,
+                                |ui| {
+                                    toggle_with_label(ui, &mut settings.display.ambient_ripples, lang);
+                                },
+                            );
 
                             ui.add_space(10.0);
                             ui.separator();
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("RAY TRACING").font(semibold(11.5)).color(p.ink));
                                 ui.label(
-                                    egui::RichText::new("RAY TRACING")
-                                        .font(semibold(11.5))
-                                        .color(p.ink),
-                                );
-                                ui.label(
-                                    egui::RichText::new("EXPERIMENTAL")
-                                        .font(semibold(10.5))
-                                        .color(p.accent),
+                                    egui::RichText::new(t(
+                                        lang,
+                                        "EXPERIMENTAL",
+                                        "EXPÉRIMENTAL",
+                                        "EXPERIMENTAL",
+                                        "SPERIMENTALE",
+                                        "EXPERIMENTELL",
+                                    ))
+                                    .font(semibold(10.5))
+                                    .color(p.accent),
                                 );
                             });
                             ui.add_space(2.0);
@@ -2838,11 +4112,25 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "RT Global Illumination",
-                                "Replaces baked ambient with real-time ray-traced multi-bounce lighting (F4 live toggle).",
+                                t(
+                                    lang,
+                                    "RT Global Illumination",
+                                    "Illumination globale RT",
+                                    "Iluminación global RT",
+                                    "Illuminazione globale RT",
+                                    "RT-Global-Illumination",
+                                ),
+                                t(
+                                    lang,
+                                    "Real-time ray-traced multi-bounce lighting (F4 live toggle).",
+                                    "Éclairage indirect ray-tracé en temps réel (F4 en jeu).",
+                                    "Iluminación indirecta por ray tracing en vivo (F4).",
+                                    "Illuminazione indiretta ray-traced dal vivo (F4).",
+                                    "Echtzeit-Raytracing-Umgebungslicht (F4 im Spiel).",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.display.rt_gi);
+                                    toggle_with_label(ui, &mut settings.display.rt_gi, lang);
                                 },
                             );
 
@@ -2853,11 +4141,18 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "RT Shadows",
-                                "Real-time ray-traced soft sun & local torch shadows across geometry and characters.",
+                                t(lang, "RT Shadows", "Ombres RT", "Sombras RT", "Ombre RT", "RT-Schatten"),
+                                t(
+                                    lang,
+                                    "Ray-traced soft sun & torch shadows on world and characters.",
+                                    "Ombres ray-tracées douces du soleil et des torches.",
+                                    "Sombras suaves por ray tracing de sol y antorchas.",
+                                    "Ombre morbide ray-traced di sole e torce.",
+                                    "Weiche Raytracing-Sonnen- und Fackelschatten.",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.display.rt_shadows);
+                                    toggle_with_label(ui, &mut settings.display.rt_shadows, lang);
                                 },
                             );
 
@@ -2868,11 +4163,18 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "RT Reflections",
-                                "Hybrid screen-space + world-space ray-traced reflections on wet, icy, polished & metallic surfaces.",
+                                t(lang, "RT Reflections", "Reflets RT", "Reflejos RT", "Riflessi RT", "RT-Reflexionen"),
+                                t(
+                                    lang,
+                                    "Hybrid ray-traced reflections on wet, icy & metallic surfaces.",
+                                    "Reflets ray-tracés hybrides sur eau, glace et métaux.",
+                                    "Reflejos híbridos ray tracing en agua, hielo y metales.",
+                                    "Riflessi ray-traced ibridi su superfici bagnate e metalli.",
+                                    "Hybride Raytracing-Reflexionen auf Wasser, Eis & Metall.",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.display.rt_reflections);
+                                    toggle_with_label(ui, &mut settings.display.rt_reflections, lang);
                                 },
                             );
                         });
@@ -2889,32 +4191,99 @@ impl Menu {
                         if f.toggled() {
                             settings.audio.muted = !settings.audio.muted;
                         }
-                        setting_row(ui, row_w, "Mute all", "Silence music, voices, and sound effects.", f, |ui| {
-                            toggle(ui, &mut settings.audio.muted);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Mute all", "Tout couper", "Silenciar todo", "Muto", "Stummschalten"),
+                            t(
+                                lang,
+                                "Silence music, voices, and sound effects.",
+                                "Coupe musique, voix et effets sonores.",
+                                "Silencia música, voces y efectos de sonido.",
+                                "Silenzia musica, voci ed effetti sonori.",
+                                "Schaltet Musik, Stimmen und Effekte stumm.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.audio.muted, lang);
+                            },
+                        );
                         let f = nav.slot();
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.audio.master, d * 0.05, 0.0, 1.0);
                         }
-                        slider_setting_row(ui, row_w, "Master volume", "Overall loudness.", &mut settings.audio.master, 0.0..=1.0, f);
+                        slider_setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Master volume", "Volume général", "Volumen general", "Volume principale", "Gesamtlautstärke"),
+                            t(lang, "Overall loudness.", "Volume sonore global.", "Volumen global del juego.", "Volume complessivo.", "Allgemeine Lautstärke."),
+                            &mut settings.audio.master,
+                            0.0..=1.0,
+                            f,
+                        );
 
                         let f = nav.slot();
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.audio.music, d * 0.05, 0.0, 1.0);
                         }
-                        slider_setting_row(ui, row_w, "Music & ambiance", "Background music and level atmosphere.", &mut settings.audio.music, 0.0..=1.0, f);
+                        slider_setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Music & ambiance", "Musique et ambiance", "Música y ambiente", "Musica e ambiente", "Musik & Atmosphäre"),
+                            t(
+                                lang,
+                                "Background music and level atmosphere.",
+                                "Musique de fond et ambiance des niveaux.",
+                                "Música de fondo y ambiente de los niveles.",
+                                "Musica di sottofondo e atmosfera dei livelli.",
+                                "Hintergrundmusik und Level-Atmosphäre.",
+                            ),
+                            &mut settings.audio.music,
+                            0.0..=1.0,
+                            f,
+                        );
 
                         let f = nav.slot();
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.audio.sfx, d * 0.05, 0.0, 1.0);
                         }
-                        slider_setting_row(ui, row_w, "Sound effects", "Footsteps, punches, jumps, and impacts.", &mut settings.audio.sfx, 0.0..=1.0, f);
+                        slider_setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Sound effects", "Effets sonores", "Efectos de sonido", "Effetti sonori", "Soundeffekte"),
+                            t(
+                                lang,
+                                "Footsteps, punches, jumps, and impacts.",
+                                "Pas, coups de poing, sauts et impacts.",
+                                "Pasos, puñetazos, saltos e impactos.",
+                                "Passi, pugni, salti e impatti.",
+                                "Schritte, Schläge, Sprünge und Treffer.",
+                            ),
+                            &mut settings.audio.sfx,
+                            0.0..=1.0,
+                            f,
+                        );
 
                         let f = nav.slot();
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.audio.voice, d * 0.05, 0.0, 1.0);
                         }
-                        slider_setting_row(ui, row_w, "Voices", "Character dialogue and Murfy's tips.", &mut settings.audio.voice, 0.0..=1.0, f);
+                        slider_setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Voices", "Voix", "Voces", "Voci", "Stimmen"),
+                            t(
+                                lang,
+                                "Character dialogue and Murfy's tips.",
+                                "Dialogues des personnages et conseils de Murfy.",
+                                "Diálogos de personajes y consejos de Murfy.",
+                                "Dialoghi dei personaggi e consigli di Murfy.",
+                                "Charakterdialoge und Murfys Tipps.",
+                            ),
+                            &mut settings.audio.voice,
+                            0.0..=1.0,
+                            f,
+                        );
                     });
             }
             3 => {
@@ -2930,14 +4299,53 @@ impl Menu {
                             .unwrap_or(pad_kind);
                         if controller_name.is_some() {
                             let layout_label = match detected_kind {
-                                ControllerKind::PlayStation => "Controller connected · PlayStation prompts",
-                                ControllerKind::Xbox => "Controller connected · Xbox prompts",
-                                ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
-                                ControllerKind::Generic => "Controller connected",
+                                ControllerKind::PlayStation => t(
+                                    lang,
+                                    "Controller connected · PlayStation prompts",
+                                    "Manette connectée · Icônes PlayStation",
+                                    "Mando conectado · Iconos PlayStation",
+                                    "Controller connesso · Icone PlayStation",
+                                    "Controller verbunden · PlayStation-Symbole",
+                                ),
+                                ControllerKind::Xbox => t(
+                                    lang,
+                                    "Controller connected · Xbox prompts",
+                                    "Manette connectée · Icônes Xbox",
+                                    "Mando conectado · Iconos Xbox",
+                                    "Controller connesso · Icone Xbox",
+                                    "Controller verbunden · Xbox-Symbole",
+                                ),
+                                ControllerKind::Nintendo => t(
+                                    lang,
+                                    "Controller connected · Nintendo prompts",
+                                    "Manette connectée · Icônes Nintendo",
+                                    "Mando conectado · Iconos Nintendo",
+                                    "Controller connesso · Icone Nintendo",
+                                    "Controller verbunden · Nintendo-Symbole",
+                                ),
+                                ControllerKind::Generic => t(
+                                    lang,
+                                    "Controller connected",
+                                    "Manette connectée",
+                                    "Mando conectado",
+                                    "Controller connesso",
+                                    "Controller verbunden",
+                                ),
                             };
                             status_pill(ui, layout_label, p.emerald);
                         } else {
-                            status_pill(ui, "No controller detected — plug in USB or Bluetooth anytime", p.ink_muted);
+                            status_pill(
+                                ui,
+                                t(
+                                    lang,
+                                    "No controller detected — plug in USB or Bluetooth anytime",
+                                    "Aucune manette détectée — branchez en USB ou Bluetooth à tout moment",
+                                    "Sin mando detectado — conecta por USB o Bluetooth cuando quieras",
+                                    "Nessun controller rilevato — collega via USB o Bluetooth quando vuoi",
+                                    "Kein Controller erkannt — jederzeit per USB oder Bluetooth verbinden",
+                                ),
+                                p.ink_muted,
+                            );
                         }
                         ui.add_space(10.0);
 
@@ -2948,8 +4356,15 @@ impl Menu {
                         slider_setting_row(
                             ui,
                             row_w,
-                            "Mouse sensitivity",
-                            "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
+                            t(lang, "Mouse sensitivity", "Sensibilité souris", "Sensibilidad del ratón", "Sensibilità mouse", "Mausempfindlichkeit"),
+                            t(
+                                lang,
+                                "Orbit camera, Look Mode, and Shock Rocket mouse speed.",
+                                "Caméra, vue libre et pilotage souris de la Roquette.",
+                                "Cámara, modo vista y control de Cohete con ratón.",
+                                "Telecamera, visuale libera e guida Razzo col mouse.",
+                                "Kamera, Ego-Sicht und Schockraketen-Mausgeschwindigkeit.",
+                            ),
                             &mut settings.mouse.sensitivity,
                             0.2..=3.0,
                             f,
@@ -2958,16 +4373,44 @@ impl Menu {
                         if f.toggled() {
                             settings.mouse.invert_y = !settings.mouse.invert_y;
                         }
-                        setting_row(ui, row_w, "Invert mouse Y", "Invert vertical mouse look and Shock Rocket pitch.", f, |ui| {
-                            toggle(ui, &mut settings.mouse.invert_y);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Invert mouse Y", "Inverser souris Y", "Invertir ratón Y", "Inverti mouse Y", "Maus Y umkehren"),
+                            t(
+                                lang,
+                                "Invert vertical mouse look and Shock Rocket pitch.",
+                                "Inverse l'axe vertical de la souris et de la Roquette.",
+                                "Invierte el eje vertical del ratón y del Cohete.",
+                                "Inverte l'asse verticale di mouse e Razzo.",
+                                "Kehrt vertikale Mausblick- und Raketensteuerung um.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.mouse.invert_y, lang);
+                            },
+                        );
                         let f = nav.slot();
                         if f.toggled() {
                             settings.mouse.invert_x = !settings.mouse.invert_x;
                         }
-                        setting_row(ui, row_w, "Invert mouse X", "Invert horizontal mouse camera orbit.", f, |ui| {
-                            toggle(ui, &mut settings.mouse.invert_x);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Invert mouse X", "Inverser souris X", "Invertir ratón X", "Inverti mouse X", "Maus X umkehren"),
+                            t(
+                                lang,
+                                "Invert horizontal mouse camera orbit.",
+                                "Inverse la rotation horizontale de la caméra à la souris.",
+                                "Invierte la órbita horizontal de la cámara.",
+                                "Inverte la rotazione orizzontale della telecamera.",
+                                "Kehrt die horizontale Maus-Kameradrehung um.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.mouse.invert_x, lang);
+                            },
+                        );
                         let f = nav.slot();
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.controller.camera_sensitivity, d * 0.10, 0.4, 2.2);
@@ -2975,8 +4418,15 @@ impl Menu {
                         slider_setting_row(
                             ui,
                             row_w,
-                            "Controller look speed",
-                            "Right Stick orbit, Look Mode, and Shock Rocket steering.",
+                            t(lang, "Controller look speed", "Vitesse caméra manette", "Velocidad cámara mando", "Velocità camera pad", "Controller-Kameratempo"),
+                            t(
+                                lang,
+                                "Right Stick orbit, Look Mode, and Shock Rocket steering.",
+                                "Stick droit, vue libre et pilotage de la Roquette.",
+                                "Stick derecho, modo vista y control del Cohete.",
+                                "Levetta destra, visuale libera e guida del Razzo.",
+                                "Rechter Stick für Kamera, Ego-Sicht und Schockrakete.",
+                            ),
                             &mut settings.controller.camera_sensitivity,
                             0.4..=2.2,
                             f,
@@ -2985,9 +4435,23 @@ impl Menu {
                         if f.toggled() {
                             settings.controller.invert_y = !settings.controller.invert_y;
                         }
-                        setting_row(ui, row_w, "Invert controller Y", "Invert vertical Right Stick pitch.", f, |ui| {
-                            toggle(ui, &mut settings.controller.invert_y);
-                        });
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Invert controller Y", "Inverser manette Y", "Invertir mando Y", "Inverti pad Y", "Controller Y umkehren"),
+                            t(
+                                lang,
+                                "Invert vertical Right Stick pitch.",
+                                "Inverse l'axe vertical du stick droit.",
+                                "Invierte el eje vertical del stick derecho.",
+                                "Inverte l'asse verticale della levetta destra.",
+                                "Kehrt die vertikale Achse des rechten Sticks um.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.controller.invert_y, lang);
+                            },
+                        );
                         let f = nav.slot();
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.controller.deadzone, d * 0.02, 0.05, 0.35);
@@ -2995,8 +4459,15 @@ impl Menu {
                         slider_setting_row(
                             ui,
                             row_w,
-                            "Stick deadzone",
-                            "Radial deadzone for Left and Right Sticks.",
+                            t(lang, "Stick deadzone", "Zone morte des sticks", "Zona muerta sticks", "Zona morta levette", "Stick-Totzone"),
+                            t(
+                                lang,
+                                "Radial deadzone for Left and Right Sticks.",
+                                "Zone morte radiale des sticks gauche et droit.",
+                                "Zona muerta radial para sticks izquierdo y derecho.",
+                                "Zona morta radiale per levette sinistra e destra.",
+                                "Radiale Totzone für linken und rechten Stick.",
+                            ),
                             &mut settings.controller.deadzone,
                             0.05..=0.35,
                             f,
@@ -3008,11 +4479,18 @@ impl Menu {
                         setting_row(
                             ui,
                             row_w,
-                            "Controller rumble",
-                            "Dual-motor haptics for punches, hits, landings, and boosts.",
+                            t(lang, "Controller rumble", "Vibrations manette", "Vibración del mando", "Vibrazione controller", "Controller-Vibration"),
+                            t(
+                                lang,
+                                "Dual-motor haptics for punches, hits, landings, and boosts.",
+                                "Vibrations pour les coups, impacts, réceptions et boosts.",
+                                "Vibración para golpes, impactos, aterrizajes e impulsos.",
+                                "Vibrazione per pugni, colpi, atterraggi e boost.",
+                                "Haptik für Schläge, Treffer, Landungen und Boosts.",
+                            ),
                             f,
                             |ui| {
-                                toggle(ui, &mut settings.controller.rumble);
+                                toggle_with_label(ui, &mut settings.controller.rumble, lang);
                             },
                         );
                         if settings.controller.rumble {
@@ -3023,8 +4501,15 @@ impl Menu {
                             slider_setting_row(
                                 ui,
                                 row_w,
-                                "Rumble strength",
-                                "Overall controller vibration intensity.",
+                                t(lang, "Rumble strength", "Intensité vibrations", "Intensidad vibración", "Intensità vibrazione", "Vibrationsstärke"),
+                                t(
+                                    lang,
+                                    "Overall controller vibration intensity.",
+                                    "Intensité globale des vibrations de la manette.",
+                                    "Intensidad general de la vibración del mando.",
+                                    "Intensità generale della vibrazione del controller.",
+                                    "Allgemeine Stärke der Controller-Vibration.",
+                                ),
                                 &mut settings.controller.rumble_strength,
                                 0.0..=1.0,
                                 f,
@@ -3033,7 +4518,18 @@ impl Menu {
 
                         ui.add_space(14.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(17.5)).color(p.ink));
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Keyboard Bindings",
+                                    "Touches clavier",
+                                    "Teclas de teclado",
+                                    "Tasti tastiera",
+                                    "Tastaturbelegung",
+                                ))
+                                .font(semibold(17.5))
+                                .color(p.ink),
+                            );
                             ui.add_space(10.0);
                             let f_wasd = nav.slot();
                             nav.horizontal_step(f_wasd, false, true);
@@ -3051,16 +4547,30 @@ impl Menu {
                             }
                             let f_def = nav.slot();
                             nav.horizontal_step(f_def, true, false);
-                            let r_def = ui.button("Reset Defaults");
+                            let r_def = ui.button(t(
+                                lang,
+                                "Reset Defaults",
+                                "Réinitialiser",
+                                "Restablecer",
+                                "Ripristina",
+                                "Zurücksetzen",
+                            ));
                             if f_def.apply_ring(ui, &r_def) || r_def.clicked() {
                                 settings.keybinds = KeyBindings::default();
                                 self.rebinding_action = None;
                             }
                         });
                         ui.label(
-                            egui::RichText::new("Click any binding to reassign it (Arrow keys also work for movement).")
-                                .font(body(13.0))
-                                .color(p.ink_muted),
+                            egui::RichText::new(t(
+                                lang,
+                                "Click any binding to reassign it (Arrow keys also work for movement).",
+                                "Cliquez sur une touche pour la modifier (les flèches déplacent aussi Rayman).",
+                                "Pulsa cualquier tecla para reasignarla (las flechas también sirven para moverse).",
+                                "Clicca su un tasto per riassegnarlo (anche le frecce muovono Rayman).",
+                                "Klicke auf eine Taste zum Ändern (Pfeiltasten funktionieren ebenfalls zum Bewegen).",
+                            ))
+                            .font(body(13.0))
+                            .color(p.ink_muted),
                         );
                         ui.add_space(6.0);
 
@@ -3068,9 +4578,21 @@ impl Menu {
                             let f = nav.slot();
                             let listening = self.rebinding_action == Some(act);
                             let key_text = if listening {
-                                "Press a key… (Esc cancel)".to_owned()
+                                t(
+                                    lang,
+                                    "Press a key… (Esc cancel)",
+                                    "Appuyez sur une touche… (Esc)",
+                                    "Pulsa una tecla… (Esc)",
+                                    "Premi un tasto… (Esc)",
+                                    "Taste drücken… (Esc)",
+                                )
+                                .to_owned()
                             } else {
-                                format!("{}{}", act.get(&settings.keybinds).label(), act.mouse_note())
+                                format!(
+                                    "{}{}",
+                                    bind_key_label(act.get(&settings.keybinds), lang),
+                                    i18n::bind_action_mouse_note(act, lang)
+                                )
                             };
                             let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 36.0));
                             f.paint_row_bg(ui, row);
@@ -3084,7 +4606,11 @@ impl Menu {
                                     .max_rect(Rect::from_min_max(row.min + Vec2::new(8.0, 0.0), Pos2::new(split - 8.0, row.max.y)))
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 |ui| {
-                                    ui.label(egui::RichText::new(act.label()).font(body(14.0)).color(if f.highlight { p.accent } else { p.ink }));
+                                    ui.label(
+                                        egui::RichText::new(i18n::bind_action_label(act, lang))
+                                            .font(body(14.0))
+                                            .color(if f.highlight { p.accent } else { p.ink }),
+                                    );
                                 },
                             );
                             ui.scope_builder(
@@ -3110,34 +4636,128 @@ impl Menu {
                         }
 
                         ui.add_space(12.0);
-                        ui.label(egui::RichText::new("Controller & System Shortcuts").font(semibold(15.5)).color(p.ink));
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Controller & System Shortcuts",
+                                "Raccourcis manette et système",
+                                "Atajos de mando y sistema",
+                                "Scorciatoie controller e sistema",
+                                "Controller- & Systemkürzel",
+                            ))
+                            .font(semibold(15.5))
+                            .color(p.ink),
+                        );
                         ui.add_space(4.0);
                         let ps = detected_kind == ControllerKind::PlayStation;
+                        let custom_keys = t(lang, "Custom keys", "Touches perso", "Teclas propias", "Tasti pers.", "Eigene Tasten");
+                        let hold_lclick = t(lang, "Hold Left Click", "Maintenir clic G", "Mantener clic izq.", "Tieni clic sx", "Linksklick halten");
+                        let enter_tab = t(lang, "Enter / Tab", "Entrée / Tab", "Intro / Tab", "Invio / Tab", "Enter / Tab");
                         let binds: [(&str, &str, &str); 10] = if ps {
                             [
-                                ("Camera & Distance", "R-Stick · R3 recenter · D-Pad ↑↓", "Mouse · Scroll zoom"),
-                                ("Jump / Shoot / Grimace", "Cross / Square / Circle", "Custom keys"),
-                                ("Strafe / Crouch / Look", "R1·R2 / L1·L2 / Triangle", "Custom keys"),
-                                ("Rocket Boost", "Hold Square in flight", "Hold Left Click"),
-                                ("Free Camera", "D-Pad ←", "P"),
-                                ("Classic / Remastered", "D-Pad →", "F1"),
-                                ("Classic / Modern UI", "—", "F2"),
-                                ("Skip Cutscene", "Cross", "Enter / Tab"),
-                                ("Photo Mode", "Create / Select", "F6"),
-                                ("Pause Menu", "Options / Start", "Esc"),
+                                (
+                                    t(lang, "Camera & Distance", "Caméra et distance", "Cámara y distancia", "Camera e distanza", "Kamera & Abstand"),
+                                    t(lang, "R-Stick · R3 recenter · D-Pad ↑↓", "Stick D · R3 centrer · Croix ↑↓", "Stick D · R3 centrar · Cruceta ↑↓", "Stick D · R3 centra · D-Pad ↑↓", "R-Stick · R3 zentrieren · Kreuz ↑↓"),
+                                    t(lang, "Mouse · Scroll zoom", "Souris · Molette zoom", "Ratón · Rueda zoom", "Mouse · Rotella zoom", "Maus · Mausrad Zoom"),
+                                ),
+                                (
+                                    t(lang, "Jump / Shoot / Grimace", "Saut / Tir / Grimace", "Salto / Disparo / Mueca", "Salto / Sparo / Smorfia", "Sprung / Schuss / Grimasse"),
+                                    t(lang, "Cross / Square / Circle", "Croix / Carré / Rond", "Equis / Cuadrado / Círculo", "Croce / Quadrato / Cerchio", "Kreuz / Viereck / Kreis"),
+                                    custom_keys,
+                                ),
+                                (
+                                    t(lang, "Strafe / Crouch / Look", "Latéral / Baisser / Vue", "Esquivar / Agachar / Vista", "Sposta / Abbassa / Vista", "Seitwärts / Ducken / Blick"),
+                                    t(lang, "R1·R2 / L1·L2 / Triangle", "R1·R2 / L1·L2 / Triangle", "R1·R2 / L1·L2 / Triángulo", "R1·R2 / L1·L2 / Triangolo", "R1·R2 / L1·L2 / Dreieck"),
+                                    custom_keys,
+                                ),
+                                (
+                                    t(lang, "Rocket Boost", "Boost Roquette", "Impulso Cohete", "Boost Razzo", "Raketen-Boost"),
+                                    t(lang, "Hold Square in flight", "Maintenir Carré en vol", "Mantener Cuadrado en vuelo", "Tieni Quadrato in volo", "Viereck im Flug halten"),
+                                    hold_lclick,
+                                ),
+                                (
+                                    t(lang, "Free Camera", "Caméra libre", "Cámara libre", "Telecamera libera", "Freie Kamera"),
+                                    t(lang, "D-Pad ←", "Croix ←", "Cruceta ←", "D-Pad ←", "Steuerkreuz ←"),
+                                    "P",
+                                ),
+                                (
+                                    t(lang, "Classic / Remastered", "Classique / Remasterisé", "Clásico / Remasterizado", "Classico / Rimasterizzato", "Klassisch / Remastered"),
+                                    t(lang, "D-Pad →", "Croix →", "Cruceta →", "D-Pad →", "Steuerkreuz →"),
+                                    "F1",
+                                ),
+                                (
+                                    t(lang, "Classic / Modern UI", "UI Classique / Moderne", "UI Clásica / Moderna", "UI Classica / Moderna", "Klassisch- / Modern-HUD"),
+                                    "—",
+                                    "F2",
+                                ),
+                                (
+                                    t(lang, "Skip Cutscene", "Passer cinématique", "Saltar cinemática", "Salta filmato", "Sequenz überspringen"),
+                                    t(lang, "Cross", "Croix", "Equis", "Croce", "Kreuz"),
+                                    enter_tab,
+                                ),
+                                (
+                                    t(lang, "Photo Mode", "Mode Photo", "Modo Foto", "Modalità Foto", "Fotomodus"),
+                                    "Create / Select",
+                                    "F6",
+                                ),
+                                (
+                                    t(lang, "Pause Menu", "Menu Pause", "Menú de pausa", "Menu Pausa", "Pausenmenü"),
+                                    "Options / Start",
+                                    "Esc",
+                                ),
                             ]
                         } else {
                             [
-                                ("Camera & Distance", "R-Stick · R3 recenter · D-Pad ↑↓", "Mouse · Scroll zoom"),
-                                ("Jump / Shoot / Grimace", "A / X / B", "Custom keys"),
-                                ("Strafe / Crouch / Look", "RB·RT / LB·LT / Y", "Custom keys"),
-                                ("Rocket Boost", "Hold X in flight", "Hold Left Click"),
-                                ("Free Camera", "D-Pad ←", "P"),
-                                ("Classic / Remastered", "D-Pad →", "F1"),
-                                ("Classic / Modern UI", "—", "F2"),
-                                ("Skip Cutscene", "A / Cross", "Enter / Tab"),
-                                ("Photo Mode", "View / Select", "F6"),
-                                ("Pause Menu", "Menu / Start", "Esc"),
+                                (
+                                    t(lang, "Camera & Distance", "Caméra et distance", "Cámara y distancia", "Camera e distanza", "Kamera & Abstand"),
+                                    t(lang, "R-Stick · R3 recenter · D-Pad ↑↓", "Stick D · R3 centrer · Croix ↑↓", "Stick D · R3 centrar · Cruceta ↑↓", "Stick D · R3 centra · D-Pad ↑↓", "R-Stick · R3 zentrieren · Kreuz ↑↓"),
+                                    t(lang, "Mouse · Scroll zoom", "Souris · Molette zoom", "Ratón · Rueda zoom", "Mouse · Rotella zoom", "Maus · Mausrad Zoom"),
+                                ),
+                                (
+                                    t(lang, "Jump / Shoot / Grimace", "Saut / Tir / Grimace", "Salto / Disparo / Mueca", "Salto / Sparo / Smorfia", "Sprung / Schuss / Grimasse"),
+                                    "A / X / B",
+                                    custom_keys,
+                                ),
+                                (
+                                    t(lang, "Strafe / Crouch / Look", "Latéral / Baisser / Vue", "Esquivar / Agachar / Vista", "Sposta / Abbassa / Vista", "Seitwärts / Ducken / Blick"),
+                                    "RB·RT / LB·LT / Y",
+                                    custom_keys,
+                                ),
+                                (
+                                    t(lang, "Rocket Boost", "Boost Roquette", "Impulso Cohete", "Boost Razzo", "Raketen-Boost"),
+                                    t(lang, "Hold X in flight", "Maintenir X en vol", "Mantener X en vuelo", "Tieni X in volo", "X im Flug halten"),
+                                    hold_lclick,
+                                ),
+                                (
+                                    t(lang, "Free Camera", "Caméra libre", "Cámara libre", "Telecamera libera", "Freie Kamera"),
+                                    t(lang, "D-Pad ←", "Croix ←", "Cruceta ←", "D-Pad ←", "Steuerkreuz ←"),
+                                    "P",
+                                ),
+                                (
+                                    t(lang, "Classic / Remastered", "Classique / Remasterisé", "Clásico / Remasterizado", "Classico / Rimasterizzato", "Klassisch / Remastered"),
+                                    t(lang, "D-Pad →", "Croix →", "Cruceta →", "D-Pad →", "Steuerkreuz →"),
+                                    "F1",
+                                ),
+                                (
+                                    t(lang, "Classic / Modern UI", "UI Classique / Moderne", "UI Clásica / Moderna", "UI Classica / Moderna", "Klassisch- / Modern-HUD"),
+                                    "—",
+                                    "F2",
+                                ),
+                                (
+                                    t(lang, "Skip Cutscene", "Passer cinématique", "Saltar cinemática", "Salta filmato", "Sequenz überspringen"),
+                                    t(lang, "A / Cross", "A / Croix", "A / Equis", "A / Croce", "A / Kreuz"),
+                                    enter_tab,
+                                ),
+                                (
+                                    t(lang, "Photo Mode", "Mode Photo", "Modo Foto", "Modalità Foto", "Fotomodus"),
+                                    "View / Select",
+                                    "F6",
+                                ),
+                                (
+                                    t(lang, "Pause Menu", "Menu Pause", "Menú de pausa", "Menu Pausa", "Pausenmenü"),
+                                    "Menu / Start",
+                                    "Esc",
+                                ),
                             ]
                         };
                         for (label, pad_bind, kb_bind) in binds {
@@ -3203,25 +4823,52 @@ impl Menu {
                         ui.set_width(row_w);
 
                         match data {
-                            Ok(d) => status_pill(
+                            Ok(d) => {
+                                let verified = match lang {
+                                    Language::English => format!("Verified Rayman 3 installation · {} levels · {} textures", d.levels.len(), group_digits(d.texture_count())),
+                                    Language::French => format!("Installation Rayman 3 vérifiée · {} niveaux · {} textures", d.levels.len(), group_digits(d.texture_count())),
+                                    Language::Spanish => format!("Instalación de Rayman 3 verificada · {} niveles · {} texturas", d.levels.len(), group_digits(d.texture_count())),
+                                    Language::Italian => format!("Installazione di Rayman 3 verificata · {} livelli · {} texture", d.levels.len(), group_digits(d.texture_count())),
+                                    Language::German => format!("Rayman-3-Installation geprüft · {} Level · {} Texturen", d.levels.len(), group_digits(d.texture_count())),
+                                };
+                                status_pill(ui, &verified, p.emerald);
+                            }
+                            Err(_) => status_pill(
                                 ui,
-                                &format!(
-                                    "Verified Rayman 3 installation · {} levels · {} textures",
-                                    d.levels.len(),
-                                    group_digits(d.texture_count())
+                                t(
+                                    lang,
+                                    "Rayman 3 installation required",
+                                    "Installation de Rayman 3 requise",
+                                    "Se requiere Rayman 3 instalado",
+                                    "Installazione di Rayman 3 richiesta",
+                                    "Rayman-3-Installation erforderlich",
                                 ),
-                                p.emerald,
+                                p.berry,
                             ),
-                            Err(_) => status_pill(ui, "Rayman 3 installation required", p.berry),
                         }
                         ui.add_space(12.0);
 
-                        ui.label(egui::RichText::new("Rayman 3 Installation Folder").font(semibold(17.5)).color(p.ink));
                         ui.label(
-                            egui::RichText::new(
-                                "Point to your pre-installed Rayman 3 folder (or its Gamedatabin subfolder). \
-                                 Original game files are read-only and never modified.",
-                            )
+                            egui::RichText::new(t(
+                                lang,
+                                "Rayman 3 Installation Folder",
+                                "Dossier d'installation de Rayman 3",
+                                "Carpeta de instalación de Rayman 3",
+                                "Cartella di installazione di Rayman 3",
+                                "Rayman-3-Installationsordner",
+                            ))
+                            .font(semibold(17.5))
+                            .color(p.ink),
+                        );
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "Point to your pre-installed Rayman 3 folder (or its Gamedatabin subfolder). Original game files are read-only and never modified.",
+                                "Indiquez votre dossier Rayman 3 installé (ou son sous-dossier Gamedatabin). Les fichiers originaux ne sont jamais modifiés.",
+                                "Indica tu carpeta de Rayman 3 instalada (o su subcarpeta Gamedatabin). Los archivos originales nunca se modifican.",
+                                "Seleziona la cartella di Rayman 3 installata (o la sottocartella Gamedatabin). I file originali non vengono mai modificati.",
+                                "Wähle deinen Rayman-3-Ordner (oder den Unterordner Gamedatabin). Originaldateien werden nur gelesen und nie verändert.",
+                            ))
                             .font(body(13.5))
                             .color(p.ink_muted),
                         );
@@ -3232,7 +4879,10 @@ impl Menu {
                         ui.horizontal_wrapped(|ui| {
                             let f_ap = nav.slot();
                             nav.horizontal_step(f_ap, false, true);
-                            let r_ap = primary_button(ui, "Apply Folder");
+                            let r_ap = primary_button(
+                                ui,
+                                t(lang, "Apply Folder", "Appliquer", "Aplicar carpeta", "Applica cartella", "Ordner übernehmen"),
+                            );
                             if f_ap.apply_ring(ui, &r_ap) || r_ap.clicked() {
                                 let p_buf = PathBuf::from(self.folder_edit.trim());
                                 settings.game_dir = (!self.folder_edit.trim().is_empty()).then_some(p_buf);
@@ -3240,14 +4890,39 @@ impl Menu {
                             }
                             let f_br = nav.slot();
                             nav.horizontal_step(f_br, true, true);
-                            let r_br = ui.add_enabled(!picking, egui::Button::new(if picking { "Waiting…" } else { "Browse…" }));
+                            let r_br = ui.add_enabled(
+                                !picking,
+                                egui::Button::new(if picking {
+                                    t(lang, "Waiting…", "En attente…", "Esperando…", "Attesa…", "Warte…")
+                                } else {
+                                    t(lang, "Browse…", "Parcourir…", "Examinar…", "Sfoglia…", "Durchsuchen…")
+                                }),
+                            );
                             if (f_br.apply_ring(ui, &r_br) && !picking) || r_br.clicked() {
                                 let initial = (!self.folder_edit.trim().is_empty()).then(|| PathBuf::from(self.folder_edit.trim()));
-                                self.start_folder_browse(BrowseTarget::GameFolder, "Select your Rayman 3 installation folder", initial);
+                                self.start_folder_browse(
+                                    BrowseTarget::GameFolder,
+                                    t(
+                                        lang,
+                                        "Select your Rayman 3 installation folder",
+                                        "Sélectionnez votre dossier d'installation Rayman 3",
+                                        "Selecciona tu carpeta de instalación de Rayman 3",
+                                        "Seleziona la cartella di installazione di Rayman 3",
+                                        "Rayman-3-Installationsordner auswählen",
+                                    ),
+                                    initial,
+                                );
                             }
                             let f_ad = nav.slot();
                             nav.horizontal_step(f_ad, true, false);
-                            let r_ad = ui.button("Auto-Detect");
+                            let r_ad = ui.button(t(
+                                lang,
+                                "Auto-Detect",
+                                "Détection auto",
+                                "Detectar",
+                                "Rileva",
+                                "Automatisch erkennen",
+                            ));
                             if f_ad.apply_ring(ui, &r_ad) || r_ad.clicked() {
                                 if let Some(found) = r3_data::install::guess() {
                                     self.folder_edit = found.display().to_string();
@@ -3260,26 +4935,60 @@ impl Menu {
                             ui.add_space(6.0);
                             ui.colored_label(p.berry, e);
                         }
-                        if let Some(note) = &self.browse_note {
+                        if self.browse_dialog_unavailable {
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(note).font(body(13.0)).color(p.accent));
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "No system folder dialog available — paste the folder path above.",
+                                    "Aucun sélecteur de dossier système disponible — collez le chemin ci-dessus.",
+                                    "No hay selector de carpetas del sistema — pega la ruta arriba.",
+                                    "Nessuna finestra di selezione cartella disponibile — incolla il percorso sopra.",
+                                    "Kein System-Ordnerdialog verfügbar — bitte den Pfad oben einfügen.",
+                                ))
+                                .font(body(13.0))
+                                .color(p.accent),
+                            );
                         }
 
                         ui.add_space(24.0);
                         ui.separator();
                         ui.add_space(16.0);
 
-                        ui.label(egui::RichText::new("Model & Texture Replacement Pipeline").font(semibold(17.5)).color(p.ink));
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(t(
+                                lang,
+                                "Model & Texture Replacement Pipeline",
+                                "Pipeline de modèles et textures",
+                                "Pipeline de modelos y texturas",
+                                "Pipeline modelli e texture",
+                                "Modell- & Textur-Ersatzpipeline",
+                            ))
+                            .font(semibold(17.5))
+                            .color(p.ink),
+                        );
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
                                 "Manage your rework folder, export/replace 3D models & textures, and launch the Dev Model Showcase Playground under Dev.",
-                            )
+                                "Gérez votre dossier rework, exportez/remplacez modèles 3D et textures, et lancez la carte de test dans l'onglet Dev.",
+                                "Gestiona tu carpeta rework, exporta o reemplaza modelos 3D y texturas, y abre el patio de pruebas en Dev.",
+                                "Gestisci la cartella rework, esporta/sostituisci modelli 3D e texture e avvia la mappa di test nella sezione Dev.",
+                                "Verwalte deinen Rework-Ordner, exportiere/ersetze 3D-Modelle & Texturen und starte die Testkarte unter Dev.",
+                            ))
                             .font(body(13.5))
                             .color(p.ink_muted),
                         );
                         ui.add_space(6.0);
                         let f_dev = nav.slot();
-                        let r_dev = ui.button("Open Dev Hub");
+                        let r_dev = ui.button(t(
+                            lang,
+                            "Open Dev Hub",
+                            "Ouvrir l'espace Dev",
+                            "Abrir sección Dev",
+                            "Apri sezione Dev",
+                            "Dev-Bereich öffnen",
+                        ));
                         if f_dev.apply_ring(ui, &r_dev) || r_dev.clicked() {
                             self.page = Page::Dev;
                             self.dev_focus = 0;
@@ -3289,11 +4998,27 @@ impl Menu {
                         ui.separator();
                         ui.add_space(16.0);
 
-                        ui.label(egui::RichText::new("Video Cutscenes (Bink .bik)").font(semibold(17.5)).color(p.ink));
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(t(
+                                lang,
+                                "Video Cutscenes (Bink .bik)",
+                                "Cinématiques vidéo (Bink .bik)",
+                                "Cinemáticas de vídeo (Bink .bik)",
+                                "Filmati video (Bink .bik)",
+                                "Video-Zwischensequenzen (Bink .bik)",
+                            ))
+                            .font(semibold(17.5))
+                            .color(p.ink),
+                        );
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
                                 "Doctor Otto, Roméo, and story FMVs decode using FFmpeg (detected automatically or stored locally).",
-                            )
+                                "Les cinématiques du docteur Otto, de Roméo et de l'histoire utilisent FFmpeg (détecté automatiquement ou installé localement).",
+                                "Las cinemáticas de Otto, Roméo y la historia usan FFmpeg (detectado automáticamente o guardado en local).",
+                                "I filmati di Otto, Roméo e della storia usano FFmpeg (rilevato automaticamente o salvato in locale).",
+                                "Videos von Doktor Otto, Roméo und der Story nutzen FFmpeg (automatisch erkannt oder lokal gespeichert).",
+                            ))
                             .font(body(13.5))
                             .color(p.ink_muted),
                         );
@@ -3307,10 +5032,32 @@ impl Menu {
                                 status_pill(ui, err, p.berry);
                             }
                             _ if ff_ok => {
-                                status_pill(ui, "FFmpeg ready — Bink (.bik) cutscenes enabled", p.emerald);
+                                status_pill(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "FFmpeg ready — Bink (.bik) cutscenes enabled",
+                                        "FFmpeg prêt — cinématiques Bink (.bik) activées",
+                                        "FFmpeg listo — cinemáticas Bink (.bik) activadas",
+                                        "FFmpeg pronto — filmati Bink (.bik) attivi",
+                                        "FFmpeg bereit — Bink-Zwischensequenzen (.bik) aktiv",
+                                    ),
+                                    p.emerald,
+                                );
                             }
                             _ => {
-                                status_pill(ui, "FFmpeg not found — story FMVs will skip", p.accent);
+                                status_pill(
+                                    ui,
+                                    t(
+                                        lang,
+                                        "FFmpeg not found — story FMVs will skip",
+                                        "FFmpeg introuvable — les cinématiques seront ignorées",
+                                        "FFmpeg no encontrado — se omitirán las cinemáticas",
+                                        "FFmpeg non trovato — i filmati verranno saltati",
+                                        "FFmpeg nicht gefunden — Videos werden übersprungen",
+                                    ),
+                                    p.accent,
+                                );
                             }
                         }
                         ui.add_space(8.0);
@@ -3323,9 +5070,20 @@ impl Menu {
                                 let r_fi = ui.add_enabled(
                                     !busy,
                                     egui::Button::new(
-                                        egui::RichText::new(if busy { "Installing…" } else { "Install FFmpeg Automatically" })
-                                            .color(p.on_accent)
-                                            .font(semibold(14.5)),
+                                        egui::RichText::new(if busy {
+                                            t(lang, "Installing…", "Installation…", "Instalando…", "Installazione…", "Installiere…")
+                                        } else {
+                                            t(
+                                                lang,
+                                                "Install FFmpeg Automatically",
+                                                "Installer FFmpeg automatiquement",
+                                                "Instalar FFmpeg automáticamente",
+                                                "Installa FFmpeg automaticamente",
+                                                "FFmpeg automatisch installieren",
+                                            )
+                                        })
+                                        .color(p.on_accent)
+                                        .font(semibold(14.5)),
                                     )
                                     .fill(p.accent)
                                     .stroke(egui::Stroke::NONE),
@@ -3336,14 +5094,28 @@ impl Menu {
                             }
                             let f_fc = nav.slot();
                             nav.horizontal_step(f_fc, has_install, !ff_ok);
-                            let r_fc = ui.button("Re-check FFmpeg");
+                            let r_fc = ui.button(t(
+                                lang,
+                                "Re-check FFmpeg",
+                                "Revérifier FFmpeg",
+                                "Comprobar FFmpeg",
+                                "Ricontrolla FFmpeg",
+                                "FFmpeg erneut prüfen",
+                            ));
                             if f_fc.apply_ring(ui, &r_fc) || r_fc.clicked() {
                                 self.ffmpeg_available = Some(video::is_ffmpeg_available());
                             }
                             if !ff_ok {
                                 let f_fd = nav.slot();
                                 nav.horizontal_step(f_fd, true, false);
-                                let r_fd = ui.button("FFmpeg Download Page");
+                                let r_fd = ui.button(t(
+                                    lang,
+                                    "FFmpeg Download Page",
+                                    "Télécharger FFmpeg",
+                                    "Descargar FFmpeg",
+                                    "Scarica FFmpeg",
+                                    "FFmpeg-Downloadseite",
+                                ));
                                 if f_fd.apply_ring(ui, &r_fd) || r_fd.clicked() {
                                     open_external_url("https://ffmpeg.org/download.html");
                                 }
@@ -3355,25 +5127,54 @@ impl Menu {
                         ui.add_space(16.0);
 
                         ui.label(
-                            egui::RichText::new(format!("Updates · Remaster Havoc v{}", updater::CURRENT_VERSION))
-                                .font(semibold(17.5))
-                                .color(p.ink),
+                            egui::RichText::new(format!(
+                                "{} · Remaster Havoc v{}",
+                                t(lang, "Updates", "Mises à jour", "Actualizaciones", "Aggiornamenti", "Updates"),
+                                updater::CURRENT_VERSION
+                            ))
+                            .font(semibold(17.5))
+                            .color(p.ink),
                         );
                         ui.add_space(6.0);
                         if crate::launcher::is_managed() {
-                            status_pill(ui, "Managed by RecompLauncher", p.emerald);
+                            status_pill(
+                                ui,
+                                t(
+                                    lang,
+                                    "Managed by RecompLauncher",
+                                    "Géré par RecompLauncher",
+                                    "Gestionado por RecompLauncher",
+                                    "Gestito da RecompLauncher",
+                                    "Verwaltet von RecompLauncher",
+                                ),
+                                p.emerald,
+                            );
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new("RecompLauncher keeps Remaster Havoc up to date.")
-                                    .font(body(13.5))
-                                    .color(p.ink_muted),
+                                egui::RichText::new(t(
+                                    lang,
+                                    "RecompLauncher keeps Remaster Havoc up to date.",
+                                    "RecompLauncher maintient Remaster Havoc à jour.",
+                                    "RecompLauncher mantiene Remaster Havoc actualizado.",
+                                    "RecompLauncher mantiene Remaster Havoc aggiornato.",
+                                    "RecompLauncher hält Remaster Havoc aktuell.",
+                                ))
+                                .font(body(13.5))
+                                .color(p.ink_muted),
                             );
                             ui.add_space(10.0);
                             let mut opt_open_url: Option<String> = None;
                             ui.horizontal_wrapped(|ui| {
                                 let f_cl = nav.slot();
                                 nav.horizontal_step(f_cl, false, true);
-                                let r_cl = ui.button("Version History & Patch Notes");
+                                let r_cl = ui.button(t(
+                                    lang,
+                                    "Version History & Patch Notes",
+                                    "Historique & notes de version",
+                                    "Historial y notas de versión",
+                                    "Cronologia e note di rilascio",
+                                    "Versionsverlauf & Patchnotes",
+                                ));
                                 if f_cl.apply_ring(ui, &r_cl) || r_cl.clicked() {
                                     self.changelog_return_page = Page::Options;
                                     self.changelog.reset(false);
@@ -3381,7 +5182,14 @@ impl Menu {
                                 }
                                 let f_gh = nav.slot();
                                 nav.horizontal_step(f_gh, true, false);
-                                let r_gh = ui.button("GitHub Releases");
+                                let r_gh = ui.button(t(
+                                    lang,
+                                    "GitHub Releases",
+                                    "Releases GitHub",
+                                    "Versiones GitHub",
+                                    "Release GitHub",
+                                    "GitHub-Releases",
+                                ));
                                 if f_gh.apply_ring(ui, &r_gh) || r_gh.clicked() {
                                     opt_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
                                 }
@@ -3396,25 +5204,76 @@ impl Menu {
                             let mut opt_open_url: Option<String> = None;
                             match &self.updater.state {
                                 UpdateState::Checking { .. } => {
-                                    status_pill(ui, "Checking GitHub for updates…", p.accent);
+                                    status_pill(
+                                        ui,
+                                        t(
+                                            lang,
+                                            "Checking GitHub for updates…",
+                                            "Recherche de mises à jour sur GitHub…",
+                                            "Buscando actualizaciones en GitHub…",
+                                            "Ricerca aggiornamenti su GitHub…",
+                                            "Suche auf GitHub nach Updates…",
+                                        ),
+                                        p.accent,
+                                    );
                                 }
                                 UpdateState::Available(info) => {
-                                    status_pill(ui, &format!("Update available: {}", info.tag_name), p.accent);
+                                    let msg = match lang {
+                                        Language::English => format!("Update available: {}", info.tag_name),
+                                        Language::French => format!("Mise à jour disponible : {}", info.tag_name),
+                                        Language::Spanish => format!("Actualización disponible: {}", info.tag_name),
+                                        Language::Italian => format!("Aggiornamento disponibile: {}", info.tag_name),
+                                        Language::German => format!("Update verfügbar: {}", info.tag_name),
+                                    };
+                                    status_pill(ui, &msg, p.accent);
                                 }
                                 UpdateState::Downloading { downloaded, total, .. } => {
                                     let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
-                                    status_pill(ui, &format!("Downloading update… {pct}%"), p.accent);
+                                    let msg = match lang {
+                                        Language::English => format!("Downloading update… {pct}%"),
+                                        Language::French => format!("Téléchargement… {pct} %"),
+                                        Language::Spanish => format!("Descargando actualización… {pct}%"),
+                                        Language::Italian => format!("Download aggiornamento… {pct}%"),
+                                        Language::German => format!("Lade Update herunter… {pct} %"),
+                                    };
+                                    status_pill(ui, &msg, p.accent);
                                 }
                                 UpdateState::Installing { .. } => {
-                                    status_pill(ui, "Installing update…", p.accent);
+                                    status_pill(
+                                        ui,
+                                        t(
+                                            lang,
+                                            "Installing update…",
+                                            "Installation de la mise à jour…",
+                                            "Instalando actualización…",
+                                            "Installazione aggiornamento…",
+                                            "Installiere Update…",
+                                        ),
+                                        p.accent,
+                                    );
                                 }
                                 UpdateState::ReadyToRestart { version, .. } => {
-                                    status_pill(ui, &format!("v{version} installed — restart required"), p.emerald);
+                                    let msg = match lang {
+                                        Language::English => format!("v{version} installed — restart required"),
+                                        Language::French => format!("v{version} installée — redémarrage requis"),
+                                        Language::Spanish => format!("v{version} instalada — requiere reinicio"),
+                                        Language::Italian => format!("v{version} installata — riavvio richiesto"),
+                                        Language::German => format!("v{version} installiert — Neustart erforderlich"),
+                                    };
+                                    status_pill(ui, &msg, p.emerald);
                                 }
                                 UpdateState::UpToDate { latest, .. } => {
-                                    let label = match latest {
-                                        Some(tag) => format!("Up to date (latest on GitHub: {tag})"),
-                                        None => "Up to date".to_owned(),
+                                    let label = match (lang, latest) {
+                                        (Language::English, Some(tag)) => format!("Up to date (latest on GitHub: {tag})"),
+                                        (Language::English, None) => "Up to date".to_owned(),
+                                        (Language::French, Some(tag)) => format!("À jour (dernière sur GitHub : {tag})"),
+                                        (Language::French, None) => "À jour".to_owned(),
+                                        (Language::Spanish, Some(tag)) => format!("Al día (última en GitHub: {tag})"),
+                                        (Language::Spanish, None) => "Al día".to_owned(),
+                                        (Language::Italian, Some(tag)) => format!("Aggiornato (ultima su GitHub: {tag})"),
+                                        (Language::Italian, None) => "Aggiornato".to_owned(),
+                                        (Language::German, Some(tag)) => format!("Aktuell (neueste auf GitHub: {tag})"),
+                                        (Language::German, None) => "Aktuell".to_owned(),
                                     };
                                     status_pill(ui, &label, p.emerald);
                                 }
@@ -3422,7 +5281,18 @@ impl Menu {
                                     status_pill(ui, message, p.berry);
                                 }
                                 UpdateState::Idle => {
-                                    status_pill(ui, "Not checked yet", p.ink_muted);
+                                    status_pill(
+                                        ui,
+                                        t(
+                                            lang,
+                                            "Not checked yet",
+                                            "Pas encore vérifié",
+                                            "Aún no comprobado",
+                                            "Non ancora verificato",
+                                            "Noch nicht geprüft",
+                                        ),
+                                        p.ink_muted,
+                                    );
                                 }
                             }
                             ui.add_space(10.0);
@@ -3430,7 +5300,14 @@ impl Menu {
                                 let busy = self.updater.is_busy();
                                 let f_chk = nav.slot();
                                 nav.horizontal_step(f_chk, false, true);
-                                let r_chk = ui.add_enabled(!busy, egui::Button::new(if busy { "Working…" } else { "Check for Updates" }));
+                                let r_chk = ui.add_enabled(
+                                    !busy,
+                                    egui::Button::new(if busy {
+                                        t(lang, "Working…", "En cours…", "Trabajando…", "In corso…", "Läuft…")
+                                    } else {
+                                        t(lang, "Check for Updates", "Vérifier les MAJ", "Buscar actualizaciones", "Cerca aggiornamenti", "Nach Updates suchen")
+                                    }),
+                                );
                                 if (f_chk.apply_ring(ui, &r_chk) && !busy) || r_chk.clicked() {
                                     opt_check = true;
                                 }
@@ -3438,7 +5315,15 @@ impl Menu {
                                     if info.asset.is_some() {
                                         let f_up = nav.slot();
                                         nav.horizontal_step(f_up, true, true);
-                                        let r_up = primary_button(ui, &format!("Update & Restart ({})", info.tag_name));
+                                        let base = t(
+                                            lang,
+                                            "Update & Restart",
+                                            "Mettre à jour & redémarrer",
+                                            "Actualizar y reiniciar",
+                                            "Aggiorna e riavvia",
+                                            "Updaten & Neustarten",
+                                        );
+                                        let r_up = primary_button(ui, &format!("{base} ({})", info.tag_name));
                                         if f_up.apply_ring(ui, &r_up) || r_up.clicked() {
                                             opt_install = Some(info.clone());
                                         }
@@ -3448,9 +5333,20 @@ impl Menu {
                                     let f_rs = nav.slot();
                                     nav.horizontal_step(f_rs, true, true);
                                     let r_rs = ui.add(
-                                        egui::Button::new(egui::RichText::new("Restart Now").color(p.on_emerald).font(semibold(15.0)))
-                                            .fill(p.emerald)
-                                            .stroke(egui::Stroke::NONE),
+                                        egui::Button::new(
+                                            egui::RichText::new(t(
+                                                lang,
+                                                "Restart Now",
+                                                "Redémarrer",
+                                                "Reiniciar ahora",
+                                                "Riavvia ora",
+                                                "Jetzt neu starten",
+                                            ))
+                                            .color(p.on_emerald)
+                                            .font(semibold(15.0)),
+                                        )
+                                        .fill(p.emerald)
+                                        .stroke(egui::Stroke::NONE),
                                     );
                                     if f_rs.apply_ring(ui, &r_rs) || r_rs.clicked() {
                                         opt_restart = Some(exe_path.clone());
@@ -3458,7 +5354,14 @@ impl Menu {
                                 }
                                 let f_cl = nav.slot();
                                 nav.horizontal_step(f_cl, true, true);
-                                let r_cl = ui.button("Version History & Patch Notes");
+                                let r_cl = ui.button(t(
+                                    lang,
+                                    "Version History & Patch Notes",
+                                    "Historique & notes de version",
+                                    "Historial y notas de versión",
+                                    "Cronologia e note di rilascio",
+                                    "Versionsverlauf & Patchnotes",
+                                ));
                                 if f_cl.apply_ring(ui, &r_cl) || r_cl.clicked() {
                                     self.changelog_return_page = Page::Options;
                                     self.changelog.reset(false);
@@ -3466,7 +5369,14 @@ impl Menu {
                                 }
                                 let f_gh = nav.slot();
                                 nav.horizontal_step(f_gh, true, false);
-                                let r_gh = ui.button("GitHub Releases");
+                                let r_gh = ui.button(t(
+                                    lang,
+                                    "GitHub Releases",
+                                    "Releases GitHub",
+                                    "Versiones GitHub",
+                                    "Release GitHub",
+                                    "GitHub-Releases",
+                                ));
                                 if f_gh.apply_ring(ui, &r_gh) || r_gh.clicked() {
                                     opt_open_url = Some(updater::RELEASES_PAGE_URL.to_owned());
                                 }
@@ -3491,11 +5401,25 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "Check for updates on startup",
-                                "Check GitHub in the background when opening the main menu.",
+                                t(
+                                    lang,
+                                    "Check for updates on startup",
+                                    "Vérifier les MAJ au démarrage",
+                                    "Buscar actualizaciones al iniciar",
+                                    "Cerca aggiornamenti all'avvio",
+                                    "Beim Start nach Updates suchen",
+                                ),
+                                t(
+                                    lang,
+                                    "Check GitHub in the background when opening the main menu.",
+                                    "Vérifie GitHub en arrière-plan à l'ouverture du menu.",
+                                    "Comprueba GitHub en segundo plano al abrir el menú.",
+                                    "Controlla GitHub in background all'apertura del menu.",
+                                    "Prüft GitHub im Hintergrund beim Öffnen des Hauptmenüs.",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.updates.check_on_startup);
+                                    toggle_with_label(ui, &mut settings.updates.check_on_startup, lang);
                                 },
                             );
                             let f = nav.slot();
@@ -3505,11 +5429,25 @@ impl Menu {
                             setting_row(
                                 ui,
                                 row_w,
-                                "Auto-update automatically",
-                                "Download and install new releases automatically when found.",
+                                t(
+                                    lang,
+                                    "Auto-update automatically",
+                                    "Mise à jour automatique",
+                                    "Actualización automática",
+                                    "Aggiornamento automatico",
+                                    "Automatische Updates",
+                                ),
+                                t(
+                                    lang,
+                                    "Download and install new releases automatically when found.",
+                                    "Télécharge et installe automatiquement les nouvelles versions.",
+                                    "Descarga e instala nuevas versiones automáticamente.",
+                                    "Scarica e installa automaticamente le nuove release.",
+                                    "Lädt und installiert neue Versionen automatisch.",
+                                ),
                                 f,
                                 |ui| {
-                                    toggle(ui, &mut settings.updates.auto_update);
+                                    toggle_with_label(ui, &mut settings.updates.auto_update, lang);
                                 },
                             );
                         }
@@ -3523,12 +5461,16 @@ impl Menu {
         if self.options_focus >= self.options_item_count {
             self.options_focus = self.options_item_count - 1;
         }
+        if settings.language != before.language {
+            ui.ctx().request_repaint();
+        }
         if *settings != before && action.is_none() {
             action = Some(Action::SettingsChanged);
         }
         action
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn level_select_page(
         &mut self,
         ui: &mut egui::Ui,
@@ -3536,19 +5478,52 @@ impl Menu {
         saves: &SaveBank,
         pad: GamepadFrame,
         page_nav: PageNav,
+        lang: Language,
         actions: &mut Vec<Action>,
     ) {
         let p = current();
         let Ok(game_data) = data else {
             if let Err(e) = data {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Progress Hub").font(display(36.0)).color(p.ink));
+                ui.label(
+                    egui::RichText::new(t(
+                        lang,
+                        "Progress Hub",
+                        "Hub de progression",
+                        "Centro de progreso",
+                        "Hub progressi",
+                        "Fortschritts-Hub",
+                    ))
+                    .font(display(36.0))
+                    .color(p.ink),
+                );
                 ui.add_space(10.0);
-                status_pill(ui, "Rayman 3 Installation Required", p.berry);
+                status_pill(
+                    ui,
+                    t(
+                        lang,
+                        "Rayman 3 Installation Required",
+                        "Installation de Rayman 3 requise",
+                        "Se requiere Rayman 3 instalado",
+                        "Installazione di Rayman 3 richiesta",
+                        "Rayman-3-Installation erforderlich",
+                    ),
+                    p.berry,
+                );
                 ui.add_space(10.0);
                 ui.colored_label(p.berry, e);
                 ui.add_space(10.0);
-                let resp = primary_button(ui, "Set Rayman 3 Folder");
+                let resp = primary_button(
+                    ui,
+                    t(
+                        lang,
+                        "Set Rayman 3 Folder",
+                        "Choisir le dossier Rayman 3",
+                        "Elegir carpeta de Rayman 3",
+                        "Imposta cartella Rayman 3",
+                        "Rayman-3-Ordner festlegen",
+                    ),
+                );
                 if page_nav.show_focus {
                     paint_focus_ring(ui, resp.rect, 8.0);
                 }
@@ -3561,9 +5536,10 @@ impl Menu {
             return;
         };
         self.level_select
-            .show(ui, game_data, saves, &self.world_covers, pad, page_nav, actions);
+            .show(ui, game_data, saves, &self.world_covers, pad, page_nav, lang, actions);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn play_page(
         &mut self,
         ui: &mut egui::Ui,
@@ -3571,6 +5547,7 @@ impl Menu {
         saves: &SaveBank,
         pad: GamepadFrame,
         page_nav: PageNav,
+        lang: Language,
         actions: &mut Vec<Action>,
     ) {
         let pal = current();
@@ -3578,7 +5555,11 @@ impl Menu {
         ui.set_max_width(panel_w);
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Play").font(display(36.0)).color(pal.ink));
+            ui.label(
+                egui::RichText::new(t(lang, "Play", "Jouer", "Jugar", "Gioca", "Spielen"))
+                    .font(display(36.0))
+                    .color(pal.ink),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if pad.connected {
                     let (lb, rb) = match pad.kind {
@@ -3587,18 +5568,43 @@ impl Menu {
                         _ => ("LB", "RB"),
                     };
                     bumper_badge(ui, rb);
-                    ui.label(egui::RichText::new("Save Slot").font(body(12.5)).color(pal.ink_muted));
+                    ui.label(
+                        egui::RichText::new(t(lang, "Save Slot", "Partie", "Ranura", "Slot", "Spielstand"))
+                            .font(body(12.5))
+                            .color(pal.ink_muted),
+                    );
                     bumper_badge(ui, lb);
                 }
             });
         });
         ui.add_space(6.0);
         if let Err(e) = data {
-            status_pill(ui, "Rayman 3 Installation Required", pal.berry);
+            status_pill(
+                ui,
+                t(
+                    lang,
+                    "Rayman 3 Installation Required",
+                    "Installation de Rayman 3 requise",
+                    "Se requiere Rayman 3 instalado",
+                    "Installazione di Rayman 3 richiesta",
+                    "Rayman-3-Installation erforderlich",
+                ),
+                pal.berry,
+            );
             ui.add_space(10.0);
             ui.colored_label(pal.berry, e);
             ui.add_space(10.0);
-            let resp = primary_button(ui, "Set Rayman 3 Folder");
+            let resp = primary_button(
+                ui,
+                t(
+                    lang,
+                    "Set Rayman 3 Folder",
+                    "Choisir le dossier Rayman 3",
+                    "Elegir carpeta de Rayman 3",
+                    "Imposta cartella Rayman 3",
+                    "Rayman-3-Ordner festlegen",
+                ),
+            );
             if page_nav.show_focus {
                 paint_focus_ring(ui, resp.rect, 8.0);
             }
@@ -3669,6 +5675,7 @@ impl Menu {
             .floor()
             .max(160.0);
         let card_h = 98.0;
+        let slot_label = slot_word(lang);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for idx in 0..SLOT_COUNT {
@@ -3714,7 +5721,7 @@ impl Menu {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.label(
-                                    egui::RichText::new(format!("Slot {}", idx + 1))
+                                    egui::RichText::new(format!("{slot_label} {}", idx + 1))
                                         .font(semibold(13.5))
                                         .color(if selected { pal.ink } else { pal.ink_muted }),
                                 );
@@ -3727,7 +5734,11 @@ impl Menu {
                                             ui.label(egui::RichText::new(format!("{pct}%")).font(semibold(12.5)).color(pal.accent));
                                         }
                                     } else {
-                                        ui.label(egui::RichText::new("Empty").font(body(11.5)).color(pal.ink_muted.gamma_multiply(0.75)));
+                                        ui.label(
+                                            egui::RichText::new(t(lang, "Empty", "Vide", "Vacía", "Vuoto", "Leer"))
+                                                .font(body(11.5))
+                                                .color(pal.ink_muted.gamma_multiply(0.75)),
+                                        );
                                     }
                                 });
                             },
@@ -3735,7 +5746,7 @@ impl Menu {
                         if let Some(s) = slot_state {
                             let cont = s.continue_level();
                             let (world_name, stage_title) = r3_sim::campaign::find_stage(&cont)
-                                .map(|(_, w, st)| (w.name, st.title))
+                                .map(|(_, w, st)| (i18n::world_name(w.env, lang), i18n::stage_title(st.id, st.title, lang)))
                                 .unwrap_or(("Rayman 3", cont.as_str()));
                             ui.add(egui::Label::new(egui::RichText::new(world_name).font(semibold(13.0)).color(pal.ink)).truncate());
                             ui.add(egui::Label::new(egui::RichText::new(stage_title).font(body(11.5)).color(pal.ink_muted)).truncate());
@@ -3750,15 +5761,38 @@ impl Menu {
                             ui.painter().rect_filled(fill_rect, 2.0, if s.end_of_game { pal.emerald } else { pal.accent });
                             ui.add_space(2.0);
                             let footer = format!(
-                                "Score {} · {}",
+                                "{} {} · {}",
+                                t(lang, "Score", "Score", "Puntos", "Punti", "Punkte"),
                                 group_digits(s.total_score().max(0) as usize),
                                 save::format_play_time(s.play_time_secs)
                             );
                             ui.add(egui::Label::new(egui::RichText::new(footer).font(body(11.0)).color(pal.ink_muted)).truncate());
                         } else {
                             ui.add_space(12.0);
-                            ui.label(egui::RichText::new("No saved progress").font(body(12.5)).color(pal.ink_muted));
-                            ui.label(egui::RichText::new("Select to start here").font(body(11.0)).color(pal.ink_muted.gamma_multiply(0.75)));
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "No saved progress",
+                                    "Aucune sauvegarde",
+                                    "Sin progreso guardado",
+                                    "Nessun salvataggio",
+                                    "Kein Spielstand",
+                                ))
+                                .font(body(12.5))
+                                .color(pal.ink_muted),
+                            );
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Select to start here",
+                                    "Choisir pour débuter ici",
+                                    "Elige para empezar aquí",
+                                    "Seleziona per iniziare qui",
+                                    "Zum Starten auswählen",
+                                ))
+                                .font(body(11.0))
+                                .color(pal.ink_muted.gamma_multiply(0.75)),
+                            );
                         }
                     },
                 );
@@ -3803,43 +5837,94 @@ impl Menu {
                                     let cont = s.continue_level();
                                     let found = r3_sim::campaign::find_stage(&cont);
                                     let world = found.map(|(_, w, _)| w);
-                                    let st_title = found.map_or(cont.as_str(), |(_, _, st)| st.title);
+                                    let st_title = found.map_or(cont.as_str(), |(_, _, st)| i18n::stage_title(st.id, st.title, lang));
                                     let pct = (s.completion_fraction() * 100.0).round() as u32;
                                     let counts = s.campaign_counts();
                                     let line = format!(
-                                        "Cages {}/{} · Secrets {}/{} · {}",
+                                        "{} {}/{} · {} {}/{} · {}",
+                                        t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"),
                                         counts.cages_found,
                                         counts.cages_total,
+                                        t(lang, "Secrets", "Secrets", "Secretos", "Segreti", "Geheimnisse"),
                                         counts.secrets_found,
                                         counts.secrets_total,
                                         save::format_play_time(s.play_time_secs)
                                     );
-                                    (world, st_title.to_owned(), Some(pct), line, format!("Play · {st_title}"))
+                                    let play_word = t(lang, "Play", "Jouer", "Jugar", "Gioca", "Spielen");
+                                    (world, st_title.to_owned(), Some(pct), line, format!("{play_word} · {st_title}"))
                                 } else {
                                     (
                                         r3_sim::campaign::world_by_env(1),
-                                        "Glade of Dreams".to_owned(),
+                                        i18n::stage_title("intro_10", "Glade of Dreams", lang).to_owned(),
                                         None,
-                                        "Starts a fresh campaign from World 1 with auto-save.".to_owned(),
-                                        format!("Start New Campaign (Slot {})", slot + 1),
+                                        t(
+                                            lang,
+                                            "Starts a fresh campaign from World 1 with auto-save.",
+                                            "Lance une nouvelle campagne dès le Monde 1 avec sauvegarde auto.",
+                                            "Inicia una campaña nueva desde el Mundo 1 con autoguardado.",
+                                            "Avvia una nuova campagna dal Mondo 1 con salvataggio automatico.",
+                                            "Startet eine neue Kampagne ab Welt 1 mit Auto-Speichern.",
+                                        )
+                                        .to_owned(),
+                                        format!(
+                                            "{} ({slot_label} {})",
+                                            t(
+                                                lang,
+                                                "Start New Campaign",
+                                                "Nouvelle campagne",
+                                                "Nueva campaña",
+                                                "Nuova campagna",
+                                                "Neue Kampagne",
+                                            ),
+                                            slot + 1
+                                        ),
                                     )
                                 };
 
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("CURRENT CHAPTER")
-                                            .font(semibold(11.5))
-                                            .color(pal.accent),
+                                        egui::RichText::new(t(
+                                            lang,
+                                            "CURRENT CHAPTER",
+                                            "CHAPITRE ACTUEL",
+                                            "CAPÍTULO ACTUAL",
+                                            "CAPITOLO ATTUALE",
+                                            "AKTUELLES KAPITEL",
+                                        ))
+                                        .font(semibold(11.5))
+                                        .color(pal.accent),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if let Some(s) = active_save {
                                             if s.end_of_game {
-                                                ui.label(egui::RichText::new("★ Complete").font(semibold(12.0)).color(pal.emerald));
+                                                ui.label(
+                                                    egui::RichText::new(t(
+                                                        lang,
+                                                        "★ Complete",
+                                                        "★ Terminé",
+                                                        "★ Completado",
+                                                        "★ Completato",
+                                                        "★ Fertig",
+                                                    ))
+                                                    .font(semibold(12.0))
+                                                    .color(pal.emerald),
+                                                );
                                             } else if let Some(p) = pct {
                                                 ui.label(egui::RichText::new(format!("{p}%")).font(semibold(12.0)).color(pal.accent));
                                             }
                                         } else {
-                                            ui.label(egui::RichText::new("New Slot").font(semibold(12.0)).color(pal.ink_muted));
+                                            ui.label(
+                                                egui::RichText::new(t(
+                                                    lang,
+                                                    "New Slot",
+                                                    "Nouvelle partie",
+                                                    "Ranura nueva",
+                                                    "Nuovo slot",
+                                                    "Neuer Platz",
+                                                ))
+                                                .font(semibold(12.0))
+                                                .color(pal.ink_muted),
+                                            );
                                         }
                                     });
                                 });
@@ -3861,7 +5946,7 @@ impl Menu {
                                     ui.vertical(|ui| {
                                         ui.set_width((inner_w - 80.0).max(120.0));
                                         ui.spacing_mut().item_spacing.y = 3.0;
-                                        let w_name = world_opt.map_or("Rayman 3", |w| w.name);
+                                        let w_name = world_opt.map_or("Rayman 3", |w| i18n::world_name(w.env, lang));
                                         ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(pal.ink));
                                         ui.label(egui::RichText::new(&stage_title).font(semibold(14.5)).color(pal.accent));
                                     });
@@ -3916,15 +6001,22 @@ impl Menu {
                                 ui.set_min_height(opt_h - 36.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("QUICK LOAD (F9)")
-                                            .font(semibold(11.5))
-                                            .color(if has_qs { qs_accent } else { pal.ink_muted.gamma_multiply(0.7) }),
+                                        egui::RichText::new(t(
+                                            lang,
+                                            "QUICK LOAD (F9)",
+                                            "CHARGEMENT RAPIDE (F9)",
+                                            "CARGA RÁPIDA (F9)",
+                                            "CARICAMENTO RAPIDO (F9)",
+                                            "SCHNELLLADEN (F9)",
+                                        ))
+                                        .font(semibold(11.5))
+                                        .color(if has_qs { qs_accent } else { pal.ink_muted.gamma_multiply(0.7) }),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if let Some(qs) = saves.quicksave.as_ref() {
                                             if let Some(qs_slot) = qs.slot {
                                                 ui.label(
-                                                    egui::RichText::new(format!("Slot {}", qs_slot + 1))
+                                                    egui::RichText::new(format!("{slot_label} {}", qs_slot + 1))
                                                         .font(semibold(12.0))
                                                         .color(pal.ink_muted),
                                                 );
@@ -3953,21 +6045,48 @@ impl Menu {
                                         ui.vertical(|ui| {
                                             ui.set_width((inner_w - 80.0).max(120.0));
                                             ui.spacing_mut().item_spacing.y = 3.0;
-                                            let w_name = qs_world.map_or("Saved Position", |w| w.name);
+                                            let w_name = qs_world.map_or(
+                                                t(
+                                                    lang,
+                                                    "Saved Position",
+                                                    "Position enregistrée",
+                                                    "Posición guardada",
+                                                    "Posizione salvata",
+                                                    "Gespeicherte Position",
+                                                ),
+                                                |w| i18n::world_name(w.env, lang),
+                                            );
                                             ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(pal.ink));
-                                            ui.label(egui::RichText::new(qs.stage_title()).font(semibold(14.5)).color(qs_accent));
+                                            ui.label(
+                                                egui::RichText::new(quicksave_stage_title_in(qs, lang))
+                                                    .font(semibold(14.5))
+                                                    .color(qs_accent),
+                                            );
                                         });
                                     });
                                     ui.add_space(10.0);
-                                    ui.label(
-                                        egui::RichText::new(format!("Saved {} · Exact spot on foot", qs.time_label()))
-                                            .font(body(12.5))
-                                            .color(pal.ink_muted),
-                                    );
+                                    let qs_time = format_quicksave_time_in(qs, lang);
+                                    let qs_desc = match lang {
+                                        Language::English => format!("Saved {qs_time} · Exact spot on foot"),
+                                        Language::French => format!("Sauvegardé {qs_time} · Position exacte"),
+                                        Language::Spanish => format!("Guardado {qs_time} · Punto exacto a pie"),
+                                        Language::Italian => format!("Salvato {qs_time} · Punto esatto a piedi"),
+                                        Language::German => format!("Gespeichert {qs_time} · Exakte Stelle zu Fuß"),
+                                    };
+                                    ui.label(egui::RichText::new(qs_desc).font(body(12.5)).color(pal.ink_muted));
                                     ui.add_space(14.0);
                                     let r_qs = ui.add(
                                         egui::Button::new(
-                                            egui::RichText::new("Load Quicksave").font(semibold(15.0)).color(pal.on_cyan),
+                                            egui::RichText::new(t(
+                                                lang,
+                                                "Load Quicksave",
+                                                "Charger sauvegarde rapide",
+                                                "Cargar guardado rápido",
+                                                "Carica salvataggio rapido",
+                                                "Schnellspeicherung laden",
+                                            ))
+                                            .font(semibold(15.0))
+                                            .color(pal.on_cyan),
                                         )
                                         .fill(qs_accent)
                                         .stroke(egui::Stroke::NONE)
@@ -3982,15 +6101,27 @@ impl Menu {
                                 } else {
                                     ui.add_space(12.0);
                                     ui.label(
-                                        egui::RichText::new("No Quicksave Yet")
-                                            .font(semibold(18.0))
-                                            .color(pal.ink_muted.gamma_multiply(0.85)),
+                                        egui::RichText::new(t(
+                                            lang,
+                                            "No Quicksave Yet",
+                                            "Aucune sauvegarde rapide",
+                                            "Sin guardado rápido",
+                                            "Nessun salvataggio rapido",
+                                            "Keine Schnellspeicherung",
+                                        ))
+                                        .font(semibold(18.0))
+                                        .color(pal.ink_muted.gamma_multiply(0.85)),
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
-                                        egui::RichText::new(
+                                        egui::RichText::new(t(
+                                            lang,
                                             "Press F5 while grounded on foot in-game to capture an instant snapshot of your exact position.",
-                                        )
+                                            "Appuyez sur F5 au sol en jeu pour enregistrer instantanément votre position exacte.",
+                                            "Pulsa F5 en tierra durante la partida para guardar tu posición exacta al instante.",
+                                            "Premi F5 a terra durante la partita per salvare istantaneamente la tua posizione esatta.",
+                                            "Drücke F5 am Boden im Spiel, um deine exakte Position sofort zu sichern.",
+                                        ))
                                         .font(body(13.0))
                                         .color(pal.ink_muted.gamma_multiply(0.78)),
                                     );
@@ -3998,9 +6129,16 @@ impl Menu {
                                     ui.add_enabled(
                                         false,
                                         egui::Button::new(
-                                            egui::RichText::new("No Quicksave Available")
-                                                .font(semibold(14.0))
-                                                .color(pal.ink_muted.gamma_multiply(0.65)),
+                                            egui::RichText::new(t(
+                                                lang,
+                                                "No Quicksave Available",
+                                                "Aucune sauvegarde rapide",
+                                                "No disponible",
+                                                "Non disponibile",
+                                                "Nicht verfügbar",
+                                            ))
+                                            .font(semibold(14.0))
+                                            .color(pal.ink_muted.gamma_multiply(0.65)),
                                         )
                                         .fill(pal.recessed)
                                         .corner_radius(8.0)
@@ -4019,11 +6157,22 @@ impl Menu {
         ui.horizontal_wrapped(|ui| {
             let f_ls = nav.slot();
             let r_ls = ui.add(
-                egui::Button::new(egui::RichText::new("Open Level Select & Progress Hub →").font(semibold(14.0)).color(pal.ink))
-                    .fill(pal.surface_hi)
-                    .stroke(egui::Stroke::new(1.0, pal.accent.gamma_multiply(0.45)))
-                    .corner_radius(8.0)
-                    .min_size(egui::vec2(0.0, 34.0)),
+                egui::Button::new(
+                    egui::RichText::new(t(
+                        lang,
+                        "Open Level Select & Progress Hub →",
+                        "Ouvrir Niveaux & Progression →",
+                        "Abrir Niveles y Progreso →",
+                        "Apri Livelli e Progressi →",
+                        "Levelauswahl & Fortschritt öffnen →",
+                    ))
+                    .font(semibold(14.0))
+                    .color(pal.ink),
+                )
+                .fill(pal.surface_hi)
+                .stroke(egui::Stroke::new(1.0, pal.accent.gamma_multiply(0.45)))
+                .corner_radius(8.0)
+                .min_size(egui::vec2(0.0, 34.0)),
             );
             if f_ls.apply_ring(ui, &r_ls) || r_ls.clicked() {
                 self.confirm_delete_slot = None;
@@ -4034,25 +6183,50 @@ impl Menu {
 
             if active_save.is_some() {
                 if self.confirm_overwrite_slot == Some(slot) {
-                    ui.label(egui::RichText::new(format!("Reset Slot {}?", slot + 1)).color(pal.accent).font(semibold(13.5)));
+                    let q_reset = match lang {
+                        Language::English => format!("Reset Slot {}?", slot + 1),
+                        Language::French => format!("Réinitialiser Partie {} ?", slot + 1),
+                        Language::Spanish => format!("¿Reiniciar Ranura {}?", slot + 1),
+                        Language::Italian => format!("Azzerare Slot {}?", slot + 1),
+                        Language::German => format!("Platz {} zurücksetzen?", slot + 1),
+                    };
+                    ui.label(egui::RichText::new(q_reset).color(pal.accent).font(semibold(13.5)));
                     let f_cr = nav.slot();
                     let r_cr = ui.add(
-                        egui::Button::new(egui::RichText::new("Confirm Reset").color(pal.on_berry).font(semibold(13.5)))
-                            .fill(pal.berry)
-                            .stroke(egui::Stroke::NONE),
+                        egui::Button::new(
+                            egui::RichText::new(t(
+                                lang,
+                                "Confirm Reset",
+                                "Confirmer",
+                                "Confirmar reinicio",
+                                "Conferma",
+                                "Zurücksetzen",
+                            ))
+                            .color(pal.on_berry)
+                            .font(semibold(13.5)),
+                        )
+                        .fill(pal.berry)
+                        .stroke(egui::Stroke::NONE),
                     );
                     if f_cr.apply_ring(ui, &r_cr) || r_cr.clicked() {
                         self.confirm_overwrite_slot = None;
                         actions.push(Action::NewCampaign { slot });
                     }
                     let f_cc = nav.slot();
-                    let r_cc = ui.button("Cancel");
+                    let r_cc = ui.button(t(lang, "Cancel", "Annuler", "Cancelar", "Annulla", "Abbrechen"));
                     if f_cc.apply_ring(ui, &r_cc) || r_cc.clicked() {
                         self.confirm_overwrite_slot = None;
                     }
                 } else {
                     let f_nc = nav.slot();
-                    let r_nc = ui.button("New Campaign");
+                    let r_nc = ui.button(t(
+                        lang,
+                        "New Campaign",
+                        "Nouvelle campagne",
+                        "Nueva campaña",
+                        "Nuova campagna",
+                        "Neue Kampagne",
+                    ));
                     if f_nc.apply_ring(ui, &r_nc) || r_nc.clicked() {
                         self.confirm_delete_slot = None;
                         self.confirm_overwrite_slot = Some(slot);
@@ -4060,25 +6234,53 @@ impl Menu {
                 }
 
                 if self.confirm_delete_slot == Some(slot) {
-                    ui.label(egui::RichText::new(format!("Delete Slot {}?", slot + 1)).color(pal.berry).font(semibold(13.5)));
+                    let q_del = match lang {
+                        Language::English => format!("Delete Slot {}?", slot + 1),
+                        Language::French => format!("Supprimer Partie {} ?", slot + 1),
+                        Language::Spanish => format!("¿Eliminar Ranura {}?", slot + 1),
+                        Language::Italian => format!("Eliminare Slot {}?", slot + 1),
+                        Language::German => format!("Platz {} löschen?", slot + 1),
+                    };
+                    ui.label(egui::RichText::new(q_del).color(pal.berry).font(semibold(13.5)));
                     let f_cd = nav.slot();
                     let r_cd = ui.add(
-                        egui::Button::new(egui::RichText::new("Confirm Delete").color(pal.on_berry).font(semibold(13.5)))
-                            .fill(pal.berry)
-                            .stroke(egui::Stroke::NONE),
+                        egui::Button::new(
+                            egui::RichText::new(t(
+                                lang,
+                                "Confirm Delete",
+                                "Supprimer",
+                                "Confirmar borrado",
+                                "Conferma",
+                                "Endgültig löschen",
+                            ))
+                            .color(pal.on_berry)
+                            .font(semibold(13.5)),
+                        )
+                        .fill(pal.berry)
+                        .stroke(egui::Stroke::NONE),
                     );
                     if f_cd.apply_ring(ui, &r_cd) || r_cd.clicked() {
                         self.confirm_delete_slot = None;
                         actions.push(Action::DeleteSlot(slot));
                     }
                     let f_cc = nav.slot();
-                    let r_cc = ui.button("Cancel");
+                    let r_cc = ui.button(t(lang, "Cancel", "Annuler", "Cancelar", "Annulla", "Abbrechen"));
                     if f_cc.apply_ring(ui, &r_cc) || r_cc.clicked() {
                         self.confirm_delete_slot = None;
                     }
                 } else {
                     let f_ds = nav.slot();
-                    let r_ds = ui.add(egui::Button::new(egui::RichText::new("Delete Slot").color(pal.berry)));
+                    let r_ds = ui.add(egui::Button::new(
+                        egui::RichText::new(t(
+                            lang,
+                            "Delete Slot",
+                            "Supprimer la partie",
+                            "Eliminar ranura",
+                            "Elimina slot",
+                            "Spielstand löschen",
+                        ))
+                        .color(pal.berry),
+                    ));
                     if f_ds.apply_ring(ui, &r_ds) || r_ds.clicked() {
                         self.confirm_overwrite_slot = None;
                         self.confirm_delete_slot = Some(slot);
@@ -4094,7 +6296,225 @@ impl Menu {
     }
 }
 
-const MENU_SIZES: [(&str, f32); 4] = [("Small", 0.85), ("Normal", 1.0), ("Large", 1.2), ("Larger", 1.4)];
+fn slot_word(lang: Language) -> &'static str {
+    t(lang, "Slot", "Partie", "Ranura", "Slot", "Platz")
+}
+
+fn slot_word_upper(lang: Language) -> &'static str {
+    t(lang, "SLOT", "PARTIE", "RANURA", "SLOT", "PLATZ")
+}
+
+fn menu_size_options(lang: Language) -> [(&'static str, f32); 4] {
+    [
+        (t(lang, "Small", "Petit", "Pequeño", "Piccolo", "Klein"), 0.85),
+        (t(lang, "Normal", "Normal", "Normal", "Normale", "Normal"), 1.0),
+        (t(lang, "Large", "Grand", "Grande", "Grande", "Groß"), 1.2),
+        (t(lang, "Larger", "Très grand", "Enorme", "Enorme", "Sehr groß"), 1.4),
+    ]
+}
+
+/// Concise DLSS pill labels sized to fit all 6 options inside the Graphics row without overflow.
+fn dlss_pill_label(mode: DlssMode, lang: Language) -> &'static str {
+    match mode {
+        DlssMode::Off => t(lang, "Off", "Non", "No", "No", "Aus"),
+        DlssMode::Dlaa => "DLAA",
+        DlssMode::Quality => t(lang, "Quality", "Qualité", "Calidad", "Qualità", "Qualität"),
+        DlssMode::Balanced => t(lang, "Bal", "Équil.", "Equil.", "Bil.", "Ausg."),
+        DlssMode::Performance => t(lang, "Perf", "Perf.", "Rend.", "Prest.", "Leist."),
+        DlssMode::UltraPerformance => "Ultra",
+    }
+}
+
+fn toggle_with_label(ui: &mut egui::Ui, on: &mut bool, lang: Language) -> egui::Response {
+    let p = current();
+    let resp = toggle(ui, on);
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(i18n::on_off(*on, lang))
+            .font(semibold(13.0))
+            .color(if *on { p.accent } else { p.ink_muted }),
+    );
+    resp
+}
+
+fn bind_key_label(key: BindKey, lang: Language) -> &'static str {
+    match key {
+        BindKey::Space => t(lang, "Space", "Espace", "Espacio", "Spazio", "Leertaste"),
+        BindKey::Enter => t(lang, "Enter", "Entrée", "Intro", "Invio", "Enter"),
+        BindKey::Backspace => t(lang, "Backspace", "Retour arr.", "Retroceso", "Backspace", "Rücktaste"),
+        BindKey::Shift => t(lang, "Shift", "Maj", "Mayús", "Maiusc", "Umschalt"),
+        BindKey::Ctrl => t(lang, "Ctrl", "Ctrl", "Ctrl", "Ctrl", "Strg"),
+        BindKey::ArrowUp => t(lang, "Up", "Haut", "Arriba", "Su", "Hoch"),
+        BindKey::ArrowDown => t(lang, "Down", "Bas", "Abajo", "Giù", "Runter"),
+        BindKey::ArrowLeft => t(lang, "Left", "Gauche", "Izq.", "Sinistra", "Links"),
+        BindKey::ArrowRight => t(lang, "Right", "Droite", "Der.", "Destra", "Rechts"),
+        other => other.label(),
+    }
+}
+
+fn font_role_label(role: Role, lang: Language) -> &'static str {
+    match role {
+        Role::MenuTitle => t(lang, "Menu titles", "Titres des menus", "Títulos de menú", "Titoli menu", "Menütitel"),
+        Role::MenuText => t(lang, "Menu text", "Texte des menus", "Texto de menú", "Testo menu", "Menütext"),
+        Role::MenuTextBold => t(lang, "Menu text, bold", "Texte des menus (gras)", "Texto de menú (negrita)", "Testo menu (grassetto)", "Menütext (fett)"),
+        Role::GameText => t(lang, "Game text", "Texte en jeu", "Texto del juego", "Testo di gioco", "Spieltext"),
+        Role::SmallText => t(lang, "Small text", "Petit texte", "Texto pequeño", "Testo piccolo", "Kleiner Text"),
+        Role::Titles => t(lang, "Title images", "Titres en images", "Imágenes de título", "Immagini titolo", "Titelgrafiken"),
+    }
+}
+
+fn font_role_about(role: Role, lang: Language) -> &'static str {
+    match role {
+        Role::MenuTitle => t(
+            lang,
+            "Headings and entries of the menus.",
+            "Titres et entrées principales des menus.",
+            "Encabezados y entradas de los menús.",
+            "Intestazioni e voci dei menu.",
+            "Überschriften und Einträge in den Menüs.",
+        ),
+        Role::MenuText => t(
+            lang,
+            "Body text of the menus.",
+            "Texte courant des menus.",
+            "Texto principal de los menús.",
+            "Testo principale dei menu.",
+            "Fließtext in den Menüs.",
+        ),
+        Role::MenuTextBold => t(
+            lang,
+            "Buttons and labels in the menus.",
+            "Boutons et libellés dans les menus.",
+            "Botones y etiquetas en los menús.",
+            "Pulsanti ed etichette nei menu.",
+            "Schaltflächen und Beschriftungen in den Menüs.",
+        ),
+        Role::GameText => t(
+            lang,
+            "Dialogue, messages and the HUD. Replaces the game's font sheet texts/typoray3.",
+            "Dialogues, messages et HUD. Remplace la feuille bitmap texts/typoray3.",
+            "Diálogos, mensajes y HUD. Sustituye la hoja bitmap texts/typoray3.",
+            "Dialoghi, messaggi e HUD. Sostituisce il foglio bitmap texts/typoray3.",
+            "Dialoge, Meldungen und HUD. Ersetzt die Bitmap-Schrift texts/typoray3.",
+        ),
+        Role::SmallText => t(
+            lang,
+            "Small print. Replaces the game's font sheet polices.",
+            "Petits caractères. Remplace la feuille bitmap polices.",
+            "Letra pequeña. Sustituye la hoja bitmap polices.",
+            "Testo piccolo. Sostituisce il foglio bitmap polices.",
+            "Kleingedrucktes. Ersetzt die Bitmap-Schrift polices.",
+        ),
+        Role::Titles => t(
+            lang,
+            "Text that the game draws as images: \"Stage clear\", the mini-game names.",
+            "Texte affiché en image par le jeu : « Niveau terminé », noms des mini-jeux.",
+            "Texto que el juego muestra como imagen: «Fase completada», minijuegos.",
+            "Testo mostrato come immagine: «Livello completato», nomi dei minigiochi.",
+            "Als Bild gezeichnete Texte: „Level geschafft“, Minispiel-Titel.",
+        ),
+    }
+}
+
+fn font_role_sample(role: Role, lang: Language) -> &'static str {
+    match role {
+        Role::MenuTitle => t(lang, "Options", "Options", "Opciones", "Opzioni", "Optionen"),
+        Role::MenuText | Role::MenuTextBold => t(
+            lang,
+            "Fullscreen, vertical sync, menu size",
+            "Plein écran, synchro verticale, taille du menu",
+            "Pantalla completa, sincronización vertical, escala",
+            "Schermo intero, sincronia verticale, scala menu",
+            "Vollbild, vertikale Synchronisation, Menügröße",
+        ),
+        Role::GameText => t(
+            lang,
+            "The quick brown fox jumps over the lazy dog. 0123456789 ÀÉÎÕÜ ß!?",
+            "Portez ce vieux whisky au juge blond qui fume. 0123456789 ÀÉÈÊÇŒ!?",
+            "El veloz murciélago hindú comía feliz cardillo y kiwi. 0123456789 ÑÁÉÍÓÚ!?",
+            "Ma la volpe col suo balzo ha raggiunto il quieto Fido. 0123456789 ÀÈÉÌÒÙ!?",
+            "Zwölf Boxkämpfer jagen Viktor quer über den großen Sylter Deich. 0123456789 ÄÖÜß!?",
+        ),
+        Role::SmallText => "ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789",
+        Role::Titles => t(
+            lang,
+            "STAGE CLEAR",
+            "NIVEAU TERMINÉ",
+            "FASE COMPLETADA",
+            "LIVELLO COMPLETATO",
+            "LEVEL GESCHAFFT",
+        ),
+    }
+}
+
+fn format_saved_age_in(epoch_secs: u64, lang: Language) -> String {
+    if epoch_secs == 0 {
+        return String::new();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let delta = now.saturating_sub(epoch_secs);
+    if delta < 60 {
+        t(lang, "Just now", "À l'instant", "Ahora mismo", "Proprio ora", "Gerade eben").to_owned()
+    } else if delta < 3600 {
+        let m = delta / 60;
+        match lang {
+            Language::English => format!("{m}m ago"),
+            Language::French => format!("il y a {m} min"),
+            Language::Spanish => format!("hace {m} min"),
+            Language::Italian => format!("{m} min fa"),
+            Language::German => format!("vor {m} Min."),
+        }
+    } else if delta < 86400 {
+        let h = delta / 3600;
+        match lang {
+            Language::English => format!("{h}h ago"),
+            Language::French => format!("il y a {h} h"),
+            Language::Spanish => format!("hace {h} h"),
+            Language::Italian => format!("{h} h fa"),
+            Language::German => format!("vor {h} Std."),
+        }
+    } else {
+        let d = delta / 86400;
+        match lang {
+            Language::English => format!("{d}d ago"),
+            Language::French => format!("il y a {d} j"),
+            Language::Spanish => format!("hace {d} d"),
+            Language::Italian => format!("{d} g fa"),
+            Language::German => format!("vor {d} T."),
+        }
+    }
+}
+
+fn format_quicksave_time_in(qs: &save::QuicksaveMeta, lang: Language) -> String {
+    let base = if !qs.saved_time_display.is_empty() {
+        qs.saved_time_display.clone()
+    } else if qs.saved_epoch_secs > 0 {
+        save::format_local_datetime(qs.saved_epoch_secs)
+    } else {
+        String::new()
+    };
+    let age = format_saved_age_in(qs.saved_epoch_secs, lang);
+    match (base.is_empty(), age.is_empty()) {
+        (false, false) => format!("{base} ({age})"),
+        (false, true) => base,
+        (true, false) => age,
+        (true, true) => t(lang, "Saved", "Sauvegardé", "Guardado", "Salvato", "Gespeichert").to_owned(),
+    }
+}
+
+fn quicksave_stage_title_in(qs: &save::QuicksaveMeta, lang: Language) -> String {
+    r3_sim::campaign::find_stage(&qs.level)
+        .map(|(_, _, st)| i18n::stage_title(st.id, st.title, lang).to_owned())
+        .unwrap_or_else(|| qs.level.clone())
+}
+
+fn quicksave_world_and_stage_in(qs: &save::QuicksaveMeta, lang: Language) -> String {
+    r3_sim::campaign::find_stage(&qs.level)
+        .map(|(_, w, st)| format!("{} · {}", i18n::world_name(w.env, lang), i18n::stage_title(st.id, st.title, lang)))
+        .unwrap_or_else(|| qs.level.clone())
+}
 
 /// Per-frame directional + confirm navigation snapshot passed into menu sub-pages.
 #[derive(Debug, Clone, Copy, Default)]

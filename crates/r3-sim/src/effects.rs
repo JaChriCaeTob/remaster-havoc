@@ -2590,6 +2590,13 @@ impl Effects {
                 continue;
             }
             if p.kind == 10022 {
+                if modern_sorcerer_3d {
+                    // Replaced in Modern mode by the 3D raymarched volumetric
+                    // Vortex cyclone, cyclonic refraction & helical slipstream
+                    // wind ribbons (`render/vortex_fx.rs`); Classic 2003 mode
+                    // (`F1`) keeps the original 7-ring 2D cards untouched.
+                    continue;
+                }
                 // Green Vortex suit conical tornado: 7 stacked swirling rings
                 // expanding from a narrow base tip to a wide luminous top funnel
                 // (~2.1u tall), plus a central vertical glow core so it reads
@@ -2912,6 +2919,10 @@ mod tests {
         }
         let sprites = e.sprites();
         assert!(sprites.len() >= 8, "Vortex tornado should emit multi-ring funnel + core (got {})", sprites.len());
+        assert!(
+            e.sprites_with_options(true).is_empty(),
+            "Modern mode must suppress legacy 2D Vortex 10022 sprite cards in favor of the 3D volumetric cyclone"
+        );
         let max_radius = sprites.iter().map(|s| s.size).fold(0.0f32, f32::max);
         assert!(max_radius > 1.2, "Vortex tornado top funnel must be full-sized (got {max_radius})");
         // Stop calling `AGO_ReInit` (simulating `YAM_Poing` returning/dying without `AGO_Kill`):

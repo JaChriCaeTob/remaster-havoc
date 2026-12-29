@@ -55,6 +55,12 @@ struct Voice {
     /// playlist (skips leading `*_In` intro segments after the first pass).
     loop_start_idx: usize,
     loop_playlist: bool,
+    /// True for continuous background ambiance theme beds (`Play_ALt_*`,
+    /// `Play_ALb_*`, `Play_AL_*`, or `CProgramResData` on `Ambiance`) that
+    /// crossfade each other on the Ambiance bus; false for 2D one-shots and
+    /// overlay loops (`Play_BDr_Timer*`, `Play_BDb_Timer*`, weather overlays,
+    /// earthquakes, arena crowd cheers/boos).
+    is_ambiance_bed: bool,
     /// Built-in DARE global semaphore ID (`CEventResData.params[1]`).
     semaphore: Option<u32>,
     /// Playback speed / pitch multiplier (`1.0` nominal; `1.0 ± params[0]` on
@@ -89,6 +95,10 @@ struct AudioSnapshot {
     music_playing: bool,
     /// Non-fading active `(event_id, handle, category)` entries.
     active: Vec<(u32, i32, SoundCategory)>,
+    /// Parallel to `active`: `(target_uuid, first_wav_uuid, actor)` so
+    /// `EventAction::Stop` can evict stopped voices from `snapshot` immediately
+    /// on the main thread without waiting for the next audio callback.
+    active_meta: Vec<(Uuid, Option<Uuid>, Option<ActorId>)>,
     /// Audible active `(semaphore_id, category)` pairs (excludes out-of-range
     /// silent looping emitters so distant loops never block nearby sounds).
     active_semaphores: Vec<(u32, SoundCategory)>,
@@ -204,6 +214,7 @@ struct InFlightEntry {
     actor: Option<ActorId>,
     semaphore: Option<u32>,
     looping: bool,
+    is_ambiance_bed: bool,
     voice_gen: u64,
 }
 
@@ -633,7 +644,10 @@ impl MixerState {
             } => {
                 self.fast_forward_muted = fast_forward;
                 if fast_forward {
-                    self.voices.retain(|v| matches!(v.category, SoundCategory::Music | SoundCategory::Ambiance));
+                    self.voices.retain(|v| {
+                        v.category == SoundCategory::Music
+                            || (v.category == SoundCategory::Ambiance && v.is_ambiance_bed)
+                    });
                 }
                 self.listener_pos = listener_pos;
                 self.listener_right = listener_right.normalize_or(Vec3::X);
@@ -653,17 +667,49 @@ impl MixerState {
 
     fn add_voice(&mut self, voice: Voice) {
         let handle = voice.handle;
-        // Music and ambiance: ignore if the exact same track is already playing,
-        // otherwise smoothly crossfade out previous tracks on the same bus.
-        if matches!(voice.category, SoundCategory::Music | SoundCategory::Ambiance) {
-            if self.voices.iter().any(|v| v.category == voice.category && v.event_id == voice.event_id && !v.is_fading_out()) {
+        // Music: ignore if the exact same track is already playing, otherwise
+        // smoothly crossfade out previous music tracks.
+        if voice.category == SoundCategory::Music {
+            if self.voices.iter().any(|v| v.category == SoundCategory::Music && v.event_id == voice.event_id && !v.is_fading_out()) {
                 self.clear_in_flight(handle);
                 return;
             }
             let fade = self.prev_music_fade_out.clamp(0.15, 3.0);
             for existing in &mut self.voices {
-                if existing.category == voice.category && !existing.is_fading_out() {
+                if existing.category == SoundCategory::Music && !existing.is_fading_out() {
                     existing.start_fade_out(fade);
+                }
+            }
+        } else if voice.category == SoundCategory::Ambiance {
+            // Ambiance theme beds (`Play_ALt_*`, `Play_ALb_*`, `Play_AL_*`)
+            // crossfade previous theme beds, whereas 2D overlay loops and
+            // one-shots sent via `SND_SendAmbianceRequest` (`Play_BDr_Timer*`,
+            // `Play_BDb_Timer*`, weather layers, earthquakes, crowd reactions)
+            // follow DARE's multi-voice 2D Ambiance bus (`Rayman3.exe`
+            // `0x40bb4d..0x40bb5c`) and layer cleanly without cutting off the
+            // background bed or each other.
+            if voice.is_ambiance_bed {
+                if self.voices.iter().any(|v| v.category == SoundCategory::Ambiance && v.event_id == voice.event_id && !v.is_fading_out()) {
+                    self.clear_in_flight(handle);
+                    return;
+                }
+                let fade = self.prev_music_fade_out.clamp(0.15, 3.0);
+                for existing in &mut self.voices {
+                    if existing.category == SoundCategory::Ambiance && existing.is_ambiance_bed && !existing.is_fading_out() {
+                        existing.start_fade_out(fade);
+                    }
+                }
+            } else if voice.loop_playlist {
+                // Never stack duplicate copies of the same looping 2D overlay
+                // (e.g. `Play_BDb_Timer01/02/03`, `Play_BDb_TimerOffAlert01`, rain/wind).
+                if self.voices.iter().any(|v| {
+                    v.category == SoundCategory::Ambiance
+                        && v.loop_playlist
+                        && !v.is_fading_out()
+                        && (v.event_id == voice.event_id || v.target_uuid == voice.target_uuid)
+                }) {
+                    self.clear_in_flight(handle);
+                    return;
                 }
             }
         }
@@ -804,10 +850,12 @@ impl MixerState {
             snap.voice_playing = self.voices.iter().any(|v| v.category == SoundCategory::Voice && !v.is_fading_out() && !v.paused);
             snap.music_playing = self.voices.iter().any(|v| v.category == SoundCategory::Music && !v.is_fading_out() && !v.paused);
             snap.active.clear();
+            snap.active_meta.clear();
             snap.active_semaphores.clear();
             for v in &self.voices {
                 if !v.is_fading_out() && !v.paused {
                     snap.active.push((v.event_id, v.handle, v.category));
+                    snap.active_meta.push((v.target_uuid, v.playlist.first().map(|s| s.wav_uuid), v.actor));
                     if let Some(sem) = v.semaphore {
                         let audible = v.position.is_none_or(|p| {
                             let cd = p.distance(self.listener_pos);
@@ -1276,6 +1324,16 @@ fn ambient_throttle_rule(event_id: u32) -> Option<AmbientThrottle> {
         }),
         _ => None,
     }
+}
+
+/// Returns true when an event played on `SoundCategory::Ambiance` is a
+/// continuous background ambiance bed (`CProgramResData` such as `Play_ALt_*` /
+/// `Play_ALb_*`, or the 32s `Play_AL_*` ambient beds) rather than a 2D one-shot
+/// or overlay loop emitted via `SND_SendAmbianceRequest` (e.g. `NIN_m_TrigChrono`
+/// `Play_BDr_TimerOn/Off*`, `Play_BDb_Timer*`, `Play_BDb_TimerOffAlert01`,
+/// weather layers, earthquakes, or arena crowd cheers/boos).
+fn is_ambiance_theme_bed(event_name: &str, is_program: bool, one_shot: bool) -> bool {
+    !one_shot && (is_program || r3_data::sound::is_ambiance_bed_name(event_name))
 }
 
 /// Returns true for one-shot music jingles, powerup pickup fanfares, and short
@@ -1761,16 +1819,19 @@ impl AudioEngine {
                         let mut handed_to_mixer = false;
                         if !cancelled_before && !stale_voice {
                             if let Some(voice) = build_voice(&archives, &cache, req) {
-                                let still_valid = in_flight_bg.lock().ok().is_some_and(|m| {
-                                    m.get(&handle).is_some_and(|e| {
+                                // Hold `in_flight_bg` across `send(AddVoice)` so any concurrent
+                                // `StopTarget`/`StopCategory`/`StopActor`/`StopAll` on the main
+                                // thread is strictly ordered after `AddVoice` on `mixer_tx`.
+                                if let Ok(map) = in_flight_bg.lock() {
+                                    let still_valid = map.get(&handle).is_some_and(|e| {
                                         voice.category != SoundCategory::Voice
                                             || e.voice_gen == voice_gen_bg.load(Ordering::Acquire)
-                                    })
-                                });
-                                if still_valid && mixer_tx.send(MixerOp::AddVoice(voice)).is_ok() {
-                                    // Mixer will remove `handle` from `in_flight` once
-                                    // the voice is added and published to `snapshot`.
-                                    handed_to_mixer = true;
+                                    });
+                                    if still_valid && mixer_tx.send(MixerOp::AddVoice(voice)).is_ok() {
+                                        // Mixer will remove `handle` from `in_flight` once
+                                        // the voice is added and published to `snapshot`.
+                                        handed_to_mixer = true;
+                                    }
                                 }
                             }
                         }
@@ -1976,6 +2037,7 @@ impl AudioEngine {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -2030,7 +2092,10 @@ impl AudioEngine {
         if fast_forward {
             self.voice_gen.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut map) = self.in_flight.lock() {
-                map.retain(|_, e| matches!(e.category, SoundCategory::Music | SoundCategory::Ambiance));
+                map.retain(|_, e| {
+                    e.category == SoundCategory::Music
+                        || (e.category == SoundCategory::Ambiance && e.is_ambiance_bed)
+                });
             }
         }
 
@@ -2079,7 +2144,7 @@ impl AudioEngine {
                         if let Some(sev) = self.bank.event(stop_ev) {
                             if sev.action == EventAction::Stop
                                 && sev.target == target
-                                && (stop_actor.is_none() || stop_actor == play_actor)
+                                && (stop_actor.is_none() || stop_actor == play_actor || play_actor.is_none())
                             {
                                 cancelled_plays[i] = true;
                                 break;
@@ -2096,16 +2161,20 @@ impl AudioEngine {
             if cancelled_plays[idx] {
                 continue;
             }
-            if fast_forward
-                && matches!(
-                    cmd,
-                    SoundCommand::Play {
-                        category: SoundCategory::Sound | SoundCategory::Voice | SoundCategory::Jingle | SoundCategory::Menu,
-                        ..
+            if fast_forward {
+                if let SoundCommand::Play { category, event_id, .. } = cmd {
+                    let is_stop = self.bank.event(event_id).is_some_and(|e| e.action == EventAction::Stop);
+                    let skip_non_bed_amb = category == SoundCategory::Ambiance
+                        && !is_stop
+                        && !self.bank.is_ambiance_bed(event_id);
+                    if matches!(
+                        category,
+                        SoundCategory::Sound | SoundCategory::Voice | SoundCategory::Jingle | SoundCategory::Menu
+                    ) || skip_non_bed_amb
+                    {
+                        continue;
                     }
-                )
-            {
-                continue;
+                }
             }
             if matches!(cmd, SoundCommand::LoadBank(_)) {
                 loaded_bank = true;
@@ -2214,15 +2283,54 @@ impl AudioEngine {
                 let (semaphore, pitch_jitter) = if let Some(ev) = self.bank.event(event_id) {
                     if ev.action == EventAction::Stop {
                         let target = ev.target;
-                        // Also cancel any still-decoding in-flight request matching this target.
-                        if let Ok(mut map) = self.in_flight.lock() {
-                            map.retain(|_, e| {
-                                let matches_target = e.target_uuid == target || e.wav_uuids.contains(&target);
-                                let matches_actor = actor.is_none() || e.actor == actor || e.actor.is_none();
-                                !(matches_target && matches_actor)
+                        // Cancel any still-decoding in-flight request matching this target
+                        // while holding `in_flight` across `send_op(StopTarget)` so no
+                        // background decode can enqueue `AddVoice` after `StopTarget`.
+                        {
+                            let _guard = self.in_flight.lock().map(|mut map| {
+                                map.retain(|_, e| {
+                                    let matches_target = e.target_uuid == target || e.wav_uuids.contains(&target);
+                                    let matches_actor = actor.is_none() || e.actor == actor || e.actor.is_none();
+                                    !(matches_target && matches_actor)
+                                });
+                                map
                             });
+                            self.send_op(MixerOp::StopTarget { target, actor });
                         }
-                        self.send_op(MixerOp::StopTarget { target, actor });
+                        if let Ok(mut snap) = self.snapshot.lock() {
+                            let snap = &mut *snap;
+                            let mut removed = false;
+                            let mut i = 0;
+                            while i < snap.active.len() {
+                                let (ev_id, _, _) = snap.active[i];
+                                let (v_target, v_wav, v_actor) =
+                                    snap.active_meta.get(i).copied().unwrap_or(((0, 0), None, None));
+                                let matches_target = v_target == target
+                                    || v_wav == Some(target)
+                                    || self.bank.event(ev_id).is_some_and(|e| e.target == target);
+                                let matches_actor = actor.is_none() || v_actor == actor || v_actor.is_none();
+                                if matches_target && matches_actor {
+                                    snap.active.swap_remove(i);
+                                    if i < snap.active_meta.len() {
+                                        snap.active_meta.swap_remove(i);
+                                    }
+                                    removed = true;
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if removed {
+                                snap.voice_playing = snap.active.iter().any(|&(_, _, c)| c == SoundCategory::Voice);
+                                snap.music_playing = snap.active.iter().any(|&(_, _, c)| c == SoundCategory::Music);
+                                let active = &snap.active;
+                                let bank = &self.bank;
+                                snap.active_semaphores.retain(|&(sem, cat)| {
+                                    active.iter().any(|&(ev_id, _, c)| {
+                                        c == cat && bank.event(ev_id).and_then(|e| e.semaphore_id()) == Some(sem)
+                                    })
+                                });
+                            }
+                        }
                         return;
                     }
                     (ev.semaphore_id(), ev.pitch_jitter())
@@ -2230,11 +2338,17 @@ impl AudioEngine {
                     (None, 0.0)
                 };
 
-                // Avoid restarting music, ambiance, or an identical voice line
-                // that is already actively playing or decoding.
-                if matches!(category, SoundCategory::Music | SoundCategory::Ambiance | SoundCategory::Voice)
-                    && self.is_event_active_on_bus(category, event_id)
-                {
+                // Avoid restarting music, looping/bed ambiance, or an identical voice line
+                // that is already actively playing or decoding. One-shot 2D SFX emitted on
+                // `SoundCategory::Ambiance` (e.g. `Play_BDr_TimerOn/Off*`) are allowed to
+                // re-trigger cleanly.
+                let is_ambiance_bed_ev = category == SoundCategory::Ambiance && self.bank.is_ambiance_bed(event_id);
+                let dedup_on_bus = match category {
+                    SoundCategory::Music | SoundCategory::Voice => true,
+                    SoundCategory::Ambiance => is_ambiance_bed_ev || self.bank.is_looping_event(event_id),
+                    _ => false,
+                };
+                if dedup_on_bus && self.is_event_active_on_bus(category, event_id) {
                     return;
                 }
 
@@ -2432,6 +2546,11 @@ impl AudioEngine {
                                 snap.music_playing = true;
                             }
                             snap.active.push((voice.event_id, voice.handle, voice.category));
+                            snap.active_meta.push((
+                                voice.target_uuid,
+                                voice.playlist.first().map(|s| s.wav_uuid),
+                                voice.actor,
+                            ));
                             if let Some(sem) = voice.semaphore {
                                 if dist.is_none_or(|d| d < rolloff.1) {
                                     snap.active_semaphores.push((sem, voice.category));
@@ -2443,6 +2562,8 @@ impl AudioEngine {
                 } else if let Some(tx) = &self.decode_tx {
                     let target_uuid = req.resolved.target_uuid;
                     let wav_uuids: Vec<Uuid> = req.resolved.segments.iter().map(|s| s.wav_uuid).collect();
+                    let is_ambiance_bed = category == SoundCategory::Ambiance
+                        && is_ambiance_theme_bed(&req.resolved.event_name, req.resolved.is_program, req.resolved.one_shot);
                     if let Ok(mut map) = self.in_flight.lock() {
                         map.insert(
                             handle,
@@ -2454,6 +2575,7 @@ impl AudioEngine {
                                 actor,
                                 semaphore: dist.is_none_or(|d| d < rolloff.1).then_some(semaphore).flatten(),
                                 looping: resolved_looping,
+                                is_ambiance_bed,
                                 voice_gen,
                             },
                         );
@@ -2469,11 +2591,25 @@ impl AudioEngine {
                 if cat == SoundCategory::Voice {
                     self.voice_gen.fetch_add(1, Ordering::AcqRel);
                 }
-                if let Ok(mut map) = self.in_flight.lock() {
-                    map.retain(|_, e| e.category != cat);
+                {
+                    let _guard = self.in_flight.lock().map(|mut map| {
+                        map.retain(|_, e| e.category != cat);
+                        map
+                    });
+                    self.send_op(MixerOp::StopCategory(cat));
                 }
                 if let Ok(mut snap) = self.snapshot.lock() {
-                    snap.active.retain(|&(_, _, c)| c != cat);
+                    let mut i = 0;
+                    while i < snap.active.len() {
+                        if snap.active[i].2 == cat {
+                            snap.active.swap_remove(i);
+                            if i < snap.active_meta.len() {
+                                snap.active_meta.swap_remove(i);
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
                     snap.active_semaphores.retain(|&(_, c)| c != cat);
                     if cat == SoundCategory::Voice {
                         snap.voice_playing = false;
@@ -2481,29 +2617,35 @@ impl AudioEngine {
                         snap.music_playing = false;
                     }
                 }
-                self.send_op(MixerOp::StopCategory(cat));
             }
             SoundCommand::StopActor(actor) => {
                 // Only cancel *looping* in-flight decodes on actor death/deactivation
                 // (matching `MixerOp::StopActor`), so one-shot ADPCM death SFX emitted
                 // right before `KillPerso(Me)` still finish playing cleanly.
-                if let Ok(mut map) = self.in_flight.lock() {
-                    map.retain(|_, e| !(e.actor == Some(actor) && e.looping));
+                {
+                    let _guard = self.in_flight.lock().map(|mut map| {
+                        map.retain(|_, e| !(e.actor == Some(actor) && e.looping));
+                        map
+                    });
+                    self.send_op(MixerOp::StopActor(actor));
                 }
-                self.send_op(MixerOp::StopActor(actor));
             }
             SoundCommand::StopAll => {
                 self.voice_gen.fetch_add(1, Ordering::AcqRel);
-                if let Ok(mut map) = self.in_flight.lock() {
-                    map.clear();
+                {
+                    let _guard = self.in_flight.lock().map(|mut map| {
+                        map.clear();
+                        map
+                    });
+                    self.send_op(MixerOp::StopAll);
                 }
                 if let Ok(mut snap) = self.snapshot.lock() {
                     snap.voice_playing = false;
                     snap.music_playing = false;
                     snap.active.clear();
+                    snap.active_meta.clear();
                     snap.active_semaphores.clear();
                 }
-                self.send_op(MixerOp::StopAll);
             }
             SoundCommand::SetVolume { category, volume, fade_secs } => {
                 self.send_op(MixerOp::SetVolume { category, volume, fade_secs });
@@ -2574,13 +2716,16 @@ fn build_voice(
         return None;
     }
 
+    let is_ambiance_bed = req.category == SoundCategory::Ambiance
+        && is_ambiance_theme_bed(&req.resolved.event_name, req.resolved.is_program, req.resolved.one_shot);
     let is_one_shot = req.resolved.one_shot || is_one_shot_music(req.category, &req.resolved.event_name, &playlist);
     let loop_playlist = !is_one_shot
         && req.category != SoundCategory::Voice
-        && (matches!(req.category, SoundCategory::Music | SoundCategory::Ambiance)
+        && (req.category == SoundCategory::Music
+            || is_ambiance_bed
             || playlist.iter().any(|s| s.looping));
     let loop_start_idx = req.resolved.loop_start_idx.min(playlist.len().saturating_sub(1));
-    let fade_in = matches!(req.category, SoundCategory::Music | SoundCategory::Ambiance);
+    let fade_in = req.category == SoundCategory::Music || is_ambiance_bed;
 
     Some(Voice {
         handle: req.handle,
@@ -2594,6 +2739,7 @@ fn build_voice(
         segment_idx: 0,
         loop_start_idx,
         loop_playlist,
+        is_ambiance_bed,
         semaphore: req.semaphore,
         pitch_ratio: req.pitch_ratio,
         cursor: 0.0,
@@ -2867,6 +3013,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -2911,6 +3058,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: true,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -2954,6 +3102,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -2986,6 +3135,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: true,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3012,6 +3162,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3047,6 +3198,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3165,6 +3317,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3235,6 +3388,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3337,6 +3491,7 @@ mod tests {
                 segment_idx: 0,
                 loop_start_idx: 0,
                 loop_playlist: false,
+                is_ambiance_bed: false,
                 semaphore: None,
                 pitch_ratio: 1.0,
                 cursor: 0.0,
@@ -3377,6 +3532,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3411,6 +3567,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3432,6 +3589,7 @@ mod tests {
                 segment_idx: 0,
                 loop_start_idx: 0,
                 loop_playlist: false,
+                is_ambiance_bed: false,
                 semaphore: None,
                 pitch_ratio: 1.0,
                 cursor: 0.0,
@@ -3454,6 +3612,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: false,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3478,6 +3637,7 @@ mod tests {
                     actor: None,
                     semaphore: Some(7),
                     looping: false,
+                    is_ambiance_bed: false,
                     voice_gen: 1,
                 },
             );
@@ -3493,6 +3653,7 @@ mod tests {
                 segment_idx: 0,
                 loop_start_idx: 0,
                 loop_playlist: false,
+                is_ambiance_bed: false,
                 semaphore: Some(7),
                 pitch_ratio: 1.0,
                 cursor: 0.0,
@@ -3583,6 +3744,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 1,
             loop_playlist: true,
+            is_ambiance_bed: false,
             semaphore: None,
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3650,6 +3812,7 @@ mod tests {
             segment_idx: 0,
             loop_start_idx: 0,
             loop_playlist: true,
+            is_ambiance_bed: false,
             semaphore: Some(7),
             pitch_ratio: 1.0,
             cursor: 0.0,
@@ -3683,5 +3846,237 @@ mod tests {
             snap.lock().unwrap().active_semaphores.contains(&(7, SoundCategory::Sound)),
             "audible voice must publish its semaphore"
         );
+    }
+
+    #[test]
+    fn ambiance_one_shots_do_not_loop_and_layer_with_ambiance_bed() {
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap, in_flight, beat);
+
+        // 1. Background ambiance bed (`Play_ALt_Flash01`, 0xee) loops continuously.
+        mixer.add_voice(Voice {
+            handle: 1,
+            event_id: 0x0000_00ee,
+            target_uuid: (3, 119),
+            category: SoundCategory::Ambiance,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment {
+                wav_uuid: (3, 112),
+                audio: test_tone(48_000, 4800, 4_000),
+                gain_linear: 1.0,
+                looping: false,
+            }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: true,
+            is_ambiance_bed: true,
+            semaphore: None,
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 4.0,
+            paused: false,
+        });
+
+        // 2. One-shot chime (`Play_BDr_TimerOn01`) + looping timer tick (`Play_BDb_Timer03`)
+        //    both launch on `SoundCategory::Ambiance` without killing the bed or each other.
+        mixer.add_voice(Voice {
+            handle: 2,
+            event_id: 0x002a_0083,
+            target_uuid: (3, 0x2a00f0),
+            category: SoundCategory::Ambiance,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment {
+                wav_uuid: (3, 0x2a00f0),
+                audio: test_tone(48_000, 2400, 12_000), // 50 ms
+                gain_linear: 1.0,
+                looping: false,
+            }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: false,
+            is_ambiance_bed: false,
+            semaphore: Some(3),
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        mixer.add_voice(Voice {
+            handle: 3,
+            event_id: 0x002a_008b,
+            target_uuid: (3, 0x2a0100),
+            category: SoundCategory::Ambiance,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment {
+                wav_uuid: (3, 0x2a0100),
+                audio: test_tone(48_000, 2400, 12_000),
+                gain_linear: 1.0,
+                looping: true,
+            }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: true,
+            is_ambiance_bed: false,
+            semaphore: Some(2),
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        assert_eq!(mixer.voices.len(), 3, "bed + one-shot chime + ticking loop must coexist");
+        assert!(mixer.voices.iter().all(|v| !v.is_fading_out()), "non-bed Ambiance sounds must not fade out the bed or each other");
+
+        // Advance 100 ms: one-shot TimerOn01 finishes cleanly, bed + Timer03 remain active.
+        let mut buf = vec![0.0f32; 4800 * 2];
+        mixer.mix_into(&mut buf, 2);
+        assert!(!mixer.voices.iter().any(|v| v.event_id == 0x002a_0083), "one-shot TimerOn01 must finish naturally");
+        assert!(mixer.voices.iter().any(|v| v.event_id == 0x0000_00ee), "background ambiance bed must keep playing");
+        assert!(mixer.voices.iter().any(|v| v.event_id == 0x002a_008b), "looping Timer03 must keep playing until stopped");
+
+        // 3. On timer expiry: Stop_BDb_Timer03 stops Timer03 and one-shot TimerOff01 plays once then finishes.
+        mixer.apply_op(MixerOp::StopTarget { target: (3, 0x2a0100), actor: None });
+        mixer.add_voice(Voice {
+            handle: 4,
+            event_id: 0x002a_0086,
+            target_uuid: (3, 0x2a00fc),
+            category: SoundCategory::Ambiance,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment {
+                wav_uuid: (3, 0x2a00fc),
+                audio: test_tone(48_000, 2400, 12_000), // 50 ms
+                gain_linear: 1.0,
+                looping: false,
+            }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: false,
+            is_ambiance_bed: false,
+            semaphore: Some(3),
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        // Mix 120 ms -> Timer03 finishes 60 ms fade-out and TimerOff01 finishes its 50 ms one-shot.
+        let mut buf2 = vec![0.0f32; 5760 * 2];
+        mixer.mix_into(&mut buf2, 2);
+        assert_eq!(mixer.voices.len(), 1, "only background ambiance bed should remain after timer expiry");
+        assert_eq!(mixer.voices[0].event_id, 0x0000_00ee);
+    }
+
+    #[test]
+    fn installed_flash_10_trig_chrono_timer_off_stops_all_loops_and_goes_silent() {
+        let Some(data_dir) = r3_data::install::guess() else { return };
+        let bank = SoundBank::load_for_level(&data_dir, "flash_10").expect("load flash_10 bank");
+        let archives = AudioArchives::open(&data_dir).expect("open audio archives");
+        let cache = Mutex::new(HashMap::new());
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap, in_flight, beat);
+
+        let mut next_h = 1i32;
+        let mut play_amb = |mixer: &mut MixerState, ev_id: u32| {
+            let ev = bank.event(ev_id).unwrap_or_else(|| panic!("missing event {ev_id:#x}"));
+            if ev.action == EventAction::Stop {
+                mixer.apply_op(MixerOp::StopTarget { target: ev.target, actor: None });
+                return;
+            }
+            let resolved = bank
+                .resolve(ev_id, r3_data::sound::LANG_EN, 1)
+                .unwrap_or_else(|| panic!("resolve {ev_id:#x}"));
+            let h = next_h;
+            next_h += 1;
+            let voice = build_voice(
+                &archives,
+                &cache,
+                DecodeRequest {
+                    handle: h,
+                    category: SoundCategory::Ambiance,
+                    resolved,
+                    actor: None,
+                    position: None,
+                    rolloff: DEFAULT_ROLLOFF,
+                    semaphore: ev.semaphore_id(),
+                    pitch_ratio: 1.0,
+                    voice_gen: 0,
+                },
+            )
+            .unwrap_or_else(|| panic!("build_voice {ev_id:#x}"));
+            mixer.add_voice(voice);
+        };
+
+        // 1. `NIN_m_TrigChrono.rule[2]`: TimerOn01 (0.69s one-shot) + Timer03 (0.40s loop).
+        play_amb(&mut mixer, 0x002a_0083);
+        play_amb(&mut mixer, 0x002a_008b);
+        assert_eq!(mixer.voices.len(), 2, "TimerOn01 and Timer03 must coexist on Ambiance");
+        assert!(!mixer.voices[0].loop_playlist, "Play_BDr_TimerOn01 must NOT loop");
+        assert!(mixer.voices[1].loop_playlist, "Play_BDb_Timer03 must loop");
+        assert!(mixer.voices.iter().all(|v| !v.is_fading_out()), "Timer03 must not fade out TimerOn01");
+
+        // Advance 1.0s -> TimerOn01 finishes naturally, Timer03 keeps looping.
+        let mut buf = vec![0.0f32; 48_000 * 2];
+        mixer.mix_into(&mut buf, 2);
+        assert_eq!(mixer.voices.len(), 1);
+        assert_eq!(mixer.voices[0].event_id, 0x002a_008b);
+
+        // 2. Near expiry (`NIN_m_TrigChrono.rule[3]`): Stop_BDb_Timer03 + Play_BDb_TimerOffAlert01.
+        play_amb(&mut mixer, 0x002a_008c);
+        play_amb(&mut mixer, 0x002a_008e);
+        mixer.mix_into(&mut buf, 2);
+        assert_eq!(mixer.voices.len(), 1);
+        assert_eq!(mixer.voices[0].event_id, 0x002a_008e);
+        assert!(mixer.voices[0].loop_playlist, "Play_BDb_TimerOffAlert01 must loop until stopped");
+
+        // 3. Timer expiry (`NIN_m_TrigChrono.rule[3]` else branch):
+        //    Stop all 4 timer loops + play one-shot Play_BDr_TimerOff01 (0x2a0086, ~0.91s).
+        for ev in [0x002a_0088u32, 0x002a_008a, 0x002a_008c, 0x002a_008f, 0x002a_0086] {
+            play_amb(&mut mixer, ev);
+        }
+        let timer_off = mixer
+            .voices
+            .iter()
+            .find(|v| v.event_id == 0x002a_0086)
+            .expect("Play_BDr_TimerOff01 must be queued");
+        assert!(!timer_off.loop_playlist, "Play_BDr_TimerOff01 MUST be a one-shot, not an infinite loop!");
+
+        // First 200ms: TimerOff01 plays audibly while TimerOffAlert01 fades out.
+        let mut early = vec![0.0f32; (48_000 / 5) * 2];
+        mixer.mix_into(&mut early, 2);
+        let early_peak = early.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(early_peak > 0.05, "Play_BDr_TimerOff01 should play audibly on expiry (peak={early_peak})");
+
+        // Advance another 1.2s (past 0.91s duration of BD_TimerOff01): ALL timer voices must be gone!
+        let mut after = vec![0.0f32; (48_000 * 12 / 10) * 2];
+        mixer.mix_into(&mut after, 2);
+        assert!(
+            mixer.voices.is_empty(),
+            "all timer/alert/TimerOff voices must terminate after expiry, still active: {:?}",
+            mixer.voices.iter().map(|v| format!("{:#x}", v.event_id)).collect::<Vec<_>>()
+        );
+
+        // Next 0.5s must be completely silent!
+        let mut silent = vec![0.0f32; 24_000 * 2];
+        mixer.mix_into(&mut silent, 2);
+        let silent_peak = silent.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert_eq!(silent_peak, 0.0, "mixer must stay completely silent after timer expiry (peak={silent_peak})");
     }
 }

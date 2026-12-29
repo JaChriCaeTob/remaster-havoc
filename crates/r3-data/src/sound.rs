@@ -277,18 +277,36 @@ impl SoundBank {
             .collect()
     }
 
-    /// All `Play_A*` ambiance event IDs in this bank (`Play_ALt_*`, `Play_AWb_*`, `Play_ABb_*`).
+    /// True for continuous background ambiance beds (`Play_ALt_*`,
+    /// `Play_ALb_*`, `Play_AL_*`, or any `Play_A*` `CProgramResData` theme)
+    /// rather than 2D one-shots or overlay loops emitted via
+    /// `SND_SendAmbianceRequest` (such as `NIN_m_TrigChrono`'s
+    /// `Play_BDr_TimerOn/Off*`, `Play_BDb_Timer*`, `Play_BDb_TimerOffAlert01`,
+    /// weather overlays, earthquakes, or arena crowd cheers/boos).
+    pub fn is_ambiance_bed(&self, event_id: u32) -> bool {
+        let Some(ev) = self.events.get(&event_id) else {
+            return false;
+        };
+        if ev.action != EventAction::Play {
+            return false;
+        }
+        is_ambiance_bed_name(&ev.name)
+            || (self.programs.contains_key(&ev.target)
+                && ev.name.len() >= 6
+                && ev.name.as_bytes()[..5].eq_ignore_ascii_case(b"play_")
+                && ev.name.as_bytes()[5].eq_ignore_ascii_case(&b'a'))
+    }
+
+    /// All continuous background ambiance bed event IDs in this bank
+    /// (`Play_ALt_*`, `Play_ALb_*`, `Play_AL_*`, plus any `Play_A*`
+    /// `CProgramResData`). One-shot ambient SFX (`Play_AEr_*`, `Play_AOr_*`,
+    /// etc.) and 2D timer/switch SFX (`Play_BDr_*`, `Play_BDb_*`) are excluded
+    /// so they never clobber `current_ambiance`.
     pub fn ambiance_event_ids(&self) -> std::collections::HashSet<u32> {
         self.events
-            .iter()
-            .filter_map(|(&id, ev)| {
-                let n = ev.name.as_bytes();
-                let is_amb = ev.action == EventAction::Play
-                    && n.len() >= 6
-                    && n[..5].eq_ignore_ascii_case(b"play_")
-                    && n[5].eq_ignore_ascii_case(&b'a');
-                is_amb.then_some(id)
-            })
+            .keys()
+            .copied()
+            .filter(|&id| self.is_ambiance_bed(id))
             .collect()
     }
 
@@ -737,6 +755,16 @@ impl SoundBank {
             }
         }
     }
+}
+
+/// True for Ubisoft DARE continuous background ambiance bed event names
+/// (`Play_AL_*`, `Play_ALt_*`, `Play_ALb_*`).
+pub fn is_ambiance_bed_name(name: &str) -> bool {
+    let n = name.as_bytes();
+    n.len() >= 8
+        && n[..5].eq_ignore_ascii_case(b"play_")
+        && n[5..7].eq_ignore_ascii_case(b"al")
+        && matches!(n[7], b'_' | b't' | b'T' | b'b' | b'B')
 }
 
 fn is_silence_sentinel(name: &str) -> bool {
@@ -1561,5 +1589,30 @@ mod tests {
         assert_eq!(fixe.event(0x000b_0000).and_then(|e| e.semaphore_id()), Some(8));
         assert_eq!(fixe.event(0x000d_0006).and_then(|e| e.semaphore_id()), Some(7));
         assert_eq!(fixe.event(0x000d_0009).and_then(|e| e.semaphore_id()), Some(7));
+
+        // 7. `flash_10` `NIN_m_TrigChrono` timer events: `Play_BDr_TimerOn/Off*` are
+        //    non-looping one-shots (never ambiance beds), `Play_BDb_Timer*` &
+        //    `Play_BDb_TimerOffAlert01` are looping overlays with matching `Stop_*`
+        //    targets, and `Play_ALt_Flash01` (`0xee`) is a continuous ambiance bed.
+        let flash10 = SoundBank::load_for_level(&data_dir, "flash_10").expect("load flash_10");
+        for one_shot_ev in [0x002a_0083u32, 0x002a_0084, 0x002a_0085, 0x002a_0086] {
+            assert!(!flash10.is_looping_event(one_shot_ev), "{one_shot_ev:#x} must be non-looping");
+            assert!(!flash10.is_ambiance_bed(one_shot_ev), "{one_shot_ev:#x} must not be an ambiance bed");
+        }
+        for (play_ev, stop_ev) in [
+            (0x002a_0087u32, 0x002a_0088u32),
+            (0x002a_0089, 0x002a_008a),
+            (0x002a_008b, 0x002a_008c),
+            (0x002a_008e, 0x002a_008f),
+        ] {
+            assert!(flash10.is_looping_event(play_ev), "{play_ev:#x} must be looping");
+            assert!(!flash10.is_ambiance_bed(play_ev), "{play_ev:#x} must not be an ambiance bed");
+            assert_eq!(
+                flash10.stop_target(stop_ev),
+                flash10.event(play_ev).map(|e| e.target),
+                "stop {stop_ev:#x} must target play {play_ev:#x}"
+            );
+        }
+        assert!(flash10.is_ambiance_bed(0x0000_00ee), "Play_ALt_Flash01 must be an ambiance bed");
     }
 }

@@ -34,7 +34,7 @@ use super::shells::ShellDraw;
 use super::tessellate::TessInputTri;
 use crate::modern::{
     BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, FurLook, GlassLook, GoldLook, HeatHazeLook, LiquidGlassLook, MetalLook, ModernLook, ModernMaterials,
-    PbrCharacterLook, PbrInsectWingLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
+    PbrCharacterLook, PbrInsectWingLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, VortexTornadoLook, WaterLook,
 };
 use super::texture::{AlphaUse, TextureData};
 use super::shadow::{self, ShadowFit};
@@ -932,6 +932,13 @@ impl MaterialData {
         }
     }
 
+    pub fn vortex_tornado(&self) -> Option<VortexTornadoLook> {
+        match self.modern {
+            Some(ModernLook::VortexTornado(v)) => Some(v),
+            _ => None,
+        }
+    }
+
     pub fn gold(&self) -> Option<GoldLook> {
         match self.modern {
             Some(ModernLook::Gold(g)) => Some(g),
@@ -1017,6 +1024,7 @@ impl MaterialData {
             && self.shockwave().is_none()
             && self.rune_shield().is_none()
             && self.heat_haze().is_none()
+            && self.vortex_tornado().is_none()
             && self.gold().is_none()
             && self.cobweb().is_none()
             && self.liquid_glass().is_none()
@@ -1179,6 +1187,9 @@ pub struct LevelSceneData {
     /// Synthetic camera-facing optical heat-haze puff material (`crystal.wgsl` mode 8)
     /// directly behind the Shock Rocket rear nozzle during Aiming (`rule[6]`) & Flight (`rule[4]`).
     pub rocket_exhaust_puff_haze_material: usize,
+    /// Synthetic volumetric 3D Vortex cyclone material (`crystal.wgsl` mode 9)
+    /// for Rayman's green Vortex powerup tornado (`LaunchAGO(10022)`).
+    pub vortex_tornado_material: usize,
     /// Synthetic unlit HDR additive material for freed Teensie 3D arcane lightning
     /// bolts, spiralling plasma streams, and conjuration halo rings (`LaunchAGO(2026/3500)`).
     pub teensie_magic_material: usize,
@@ -1299,6 +1310,7 @@ impl LevelSceneData {
             fire_jet_heat_haze_material: 0,
             rocket_flight_haze_material: 0,
             rocket_exhaust_puff_haze_material: 0,
+            vortex_tornado_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
             lockjaw_chain_material: 0,
@@ -2656,6 +2668,7 @@ impl LevelSceneData {
             super::heat_haze::ROCKET_EXHAUST_PUFF_HAZE_LOOK,
             false,
         );
+        out.vortex_tornado_material = super::vortex_fx::register_vortex_tornado_material(&mut out);
         out.teensie_magic_material = out.materials.len();
         out.materials.push(MaterialData {
             layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
@@ -2975,6 +2988,7 @@ impl LevelSceneData {
             fire_jet_heat_haze_material: 0,
             rocket_flight_haze_material: 0,
             rocket_exhaust_puff_haze_material: 0,
+            vortex_tornado_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
             lockjaw_chain_material: 0,
@@ -3034,6 +3048,7 @@ impl LevelSceneData {
             super::heat_haze::ROCKET_EXHAUST_PUFF_HAZE_LOOK,
             false,
         );
+        out.vortex_tornado_material = super::vortex_fx::register_vortex_tornado_material(&mut out);
         out.teensie_magic_material = out.materials.len();
         out.materials.push(white_mat());
         out.balloon_shred_material = out.materials.len();
@@ -5359,6 +5374,7 @@ impl LevelSceneData {
                     || m.shockwave().is_some()
                     || m.rune_shield().is_some()
                     || m.heat_haze().is_some()
+                    || m.vortex_tornado().is_some()
                     || m.gold().is_some()
                     || m.cobweb().is_some()
                     || m.liquid_glass().is_some()
@@ -7610,6 +7626,8 @@ impl LevelScene {
                 let p0 = self.data.textures[m.layers[0].texture].path.as_str();
                 let (water, water2, liquid_foam) = if let Some(hh) = m.heat_haze() {
                     ([hh.strength, hh.rise_speed, hh.wave_freq, hh.mode as f32], [8.0, hh.warmth, 0.0, 0.0], None)
+                } else if let Some(vt) = m.vortex_tornado() {
+                    ([vt.refract_strength, vt.density, vt.spin_speed, vt.glow], [9.0, 0.0, 0.0, 0.0], None)
                 } else {
                     match (m.water(), m.crystal(), m.glass(), m.bubble(), m.shockwave(), m.rune_shield(), m.gold(), m.cobweb(), m.liquid_glass(), m.surface(), m.foliage()) {
                     (Some(w), _, _, _, _, _, _, _, _, _, _) => {
@@ -8902,6 +8920,7 @@ impl LevelScene {
                     || model.eq_ignore_ascii_case("YAM_GenGratPonctuel")
                     || model.eq_ignore_ascii_case("ODA_GenCamera")
                     || model.eq_ignore_ascii_case("YAM_GenInterrupteurBox")
+                    || model.eq_ignore_ascii_case("NIK_mSpoAnimate")
             };
             let is_logic_relay = |model: &str| -> bool {
                 model.eq_ignore_ascii_case("YAM_GenEt")
@@ -8990,9 +9009,12 @@ impl LevelScene {
                         sf.visited_linked.clear();
                         sf.visited_linked.insert(aid);
                         sf.queue_linked.clear();
+                        let skip_own_spos = model.eq_ignore_ascii_case("NIK_mSpoAnimate");
                         for_each_mind_ptr(a, &mut |ptr| {
                             if let Some(&sidx) = spo_idx_by_ptr.get(&ptr) {
-                                bind_spo_tree(sidx, skey, phase);
+                                if !skip_own_spos {
+                                    bind_spo_tree(sidx, skey, phase);
+                                }
                             } else if let Some(&other_aid) = actor_idx_by_ptr.get(&ptr) {
                                 if sf.visited_linked.insert(other_aid) {
                                     let om = world.actors[other_aid].model.as_deref().unwrap_or("");
@@ -9027,13 +9049,26 @@ impl LevelScene {
                             }
                             let opos = oa.position();
                             if is_sw {
+                                let mut first_sidx = None;
                                 let mut last_sidx = None;
                                 for_each_mind_ptr(oa, &mut |p| {
                                     if let Some(&sidx) = spo_idx_by_ptr.get(&p) {
+                                        if first_sidx.is_none() {
+                                            first_sidx = Some(sidx);
+                                        }
                                         last_sidx = Some(sidx);
                                     }
                                 });
-                                let sw_target = last_sidx.map_or(opos, |sidx| world.spos[sidx].world.w_axis.truncate());
+                                // `MAT_Gen_Switch_Ground` puts the lever arm in `SuperObject_0`
+                                // (`SuperObject_1` can have its transform pivot far above the lever,
+                                // e.g. `tower_20` SPO[10] at z=-377.5 vs lever SPO[16] at z=-392.1);
+                                // `MAT_Gen_Switch_Mural` puts the wall switchball in `SuperObject_1`.
+                                let chosen_sidx = if om.eq_ignore_ascii_case("MAT_Gen_Switch_Ground") {
+                                    first_sidx
+                                } else {
+                                    last_sidx
+                                };
+                                let sw_target = chosen_sidx.map_or(opos, |sidx| world.spos[sidx].world.w_axis.truncate());
                                 let sw_entry = sf.secret_switch_targets.entry(skey).or_default();
                                 if !sw_entry.iter().any(|(id, _)| *id == other_aid) {
                                     sw_entry.push((other_aid, sw_target));
@@ -9061,6 +9096,7 @@ impl LevelScene {
                     }
                 }
             }
+            drop(bind_spo_tree);
             for (&skey, &entry) in &sf.secret_fallback_ctrl_beacons {
                 sf.secret_beacon_candidates.entry(skey).or_insert(entry);
             }
@@ -9081,11 +9117,26 @@ impl LevelScene {
                     if let Some(&(skey, _, phase)) = sf
                         .secret_trigger_positions
                         .iter()
-                        .find(|(_, spos, _)| spos.distance_squared(pos) <= 14.0 * 14.0)
+                        .find(|&&(k, spos, _)| {
+                            !outlined_secret_keys.contains(k)
+                                && !sf.actor_colors.values().any(|&(_, _, ak)| ak == Some(k))
+                                && spos.distance_squared(pos) <= 14.0 * 14.0
+                        })
                     {
                         for_each_mind_ptr(a, &mut |ptr| {
-                            if let Some(&sidx) = spo_idx_by_ptr.get(&ptr) {
-                                bind_spo_tree(sidx, skey, phase);
+                            if let Some(&root_idx) = spo_idx_by_ptr.get(&ptr) {
+                                spo_stack.clear();
+                                spo_stack.push(root_idx);
+                                while let Some(sidx) = spo_stack.pop() {
+                                    let Some(s) = world.spos.get(sidx) else { continue };
+                                    if s.visible() {
+                                        if let Some(&slot) = mover_slot_by_spo.get(&sidx) {
+                                            outlined_mover_slots.entry(slot).or_insert((COL_SECRET, phase, skey));
+                                            outlined_secret_keys.insert(skey);
+                                        }
+                                    }
+                                    spo_stack.extend_from_slice(&s.children);
+                                }
                             }
                         });
                     }
@@ -9282,6 +9333,14 @@ impl LevelScene {
                     eye,
                     right,
                     up,
+                    &mut vertices,
+                    &mut posed,
+                );
+                super::vortex_fx::vortex_tornado_draws(
+                    &world.effects.particles,
+                    world.effects.elapsed,
+                    self.data.vortex_tornado_material,
+                    eye,
                     &mut vertices,
                     &mut posed,
                 );
@@ -9921,6 +9980,22 @@ impl LevelScene {
             .is_some_and(|m| m.heat_haze().is_some())
     }
 
+    /// True when draw `index` is a volumetric 3D Vortex cyclone (`crystal.wgsl` mode 9),
+    /// rendered in Stage 3 (`ALPHA_BLENDING`, `depth_write = false`, reading `scene_bg`).
+    pub fn is_vortex_tornado_draw(&self, index: usize) -> bool {
+        self.draws
+            .get(index)
+            .is_some_and(|d| self.data.materials[d.material].vortex_tornado().is_some())
+    }
+
+    /// True when material `mat_idx` is `ModernLook::VortexTornado` (omitted from planar reflections).
+    pub fn is_vortex_tornado_material(&self, mat_idx: usize) -> bool {
+        self.data
+            .materials
+            .get(mat_idx)
+            .is_some_and(|m| m.vortex_tornado().is_some())
+    }
+
     /// Whether draw `index` runs in Stage 2 (`level glass`) of the crystal pass so
     /// glass panes, diamond platforms, expanding blast shockwaves, and Reflux's rune
     /// magic-wall shields refract Reflux, his 25u bubble, and volumetric fireballs right behind them.
@@ -9945,13 +10020,14 @@ impl LevelScene {
             !(m.shockwave().is_some()
                 || m.rune_shield().is_some()
                 || m.heat_haze().is_some()
+                || m.vortex_tornado().is_some()
                 || m.bubble().is_some_and(|b| b.world_scale < 0.5))
         })
     }
 
     /// True for `Blend::Crystal` materials that are transparent shells (soap bubbles,
-    /// refractive diamond platforms, shockwaves, rune magic walls, heat haze) so planar reflections
-    /// blend them translucently with `Blend::Alpha` instead of solid opaque fallback shading.
+    /// refractive diamond platforms, shockwaves, rune magic walls, heat haze, volumetric vortex)
+    /// so planar reflections blend them translucently with `Blend::Alpha` instead of solid opaque fallback shading.
     pub fn is_translucent_crystal_material(&self, mat_idx: usize) -> bool {
         self.data.materials.get(mat_idx).is_some_and(|m| {
             m.bubble().is_some()
@@ -9959,6 +10035,7 @@ impl LevelScene {
                 || m.shockwave().is_some()
                 || m.rune_shield().is_some()
                 || m.heat_haze().is_some()
+                || m.vortex_tornado().is_some()
         })
     }
 
@@ -10029,6 +10106,25 @@ impl LevelScene {
                     [0.65, 0.90, 1.0, imp_int],
                 ));
             }
+        }
+
+        // Dynamic emerald-mint point light cast by Rayman's volumetric Vortex Tornado attacks (`LaunchAGO(10022)`).
+        for p in &world.effects.particles {
+            if p.kind != 10022 || p.size <= 0.01 {
+                continue;
+            }
+            let alive = (1.0 - (p.age / p.lifetime.max(0.05)).clamp(0.0, 1.0)).powf(0.8);
+            if alive <= 0.05 {
+                continue;
+            }
+            let scale = (p.size * 1.15).clamp(0.65, 2.2);
+            let intensity = 1.45 * alive;
+            let lp = p.position + Vec3::Z * (0.65 * scale);
+            candidates.push((
+                intensity,
+                [lp.x, lp.y, lp.z, 7.2 * scale],
+                [0.20, 1.0, 0.56, intensity],
+            ));
         }
 
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -11430,8 +11526,14 @@ pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool)
         return Blend::Water;
     }
     // 3D soap bubbles, blast shockwaves, Reflux's multi-color rune magic-wall
-    // shields, and optical heat-haze meshes stay ahead of the additive guard.
-    if modern && (m.bubble().is_some() || m.shockwave().is_some() || m.rune_shield().is_some() || m.heat_haze().is_some()) {
+    // shields, optical heat-haze meshes, and volumetric Vortex cyclones stay ahead of the additive guard.
+    if modern
+        && (m.bubble().is_some()
+            || m.shockwave().is_some()
+            || m.rune_shield().is_some()
+            || m.heat_haze().is_some()
+            || m.vortex_tornado().is_some())
+    {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];
