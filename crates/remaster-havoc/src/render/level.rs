@@ -33,7 +33,7 @@ use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
 use super::tessellate::TessInputTri;
 use crate::modern::{
-    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, FurLook, GlassLook, GoldLook, LiquidGlassLook, MetalLook, ModernLook, ModernMaterials,
+    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, FurLook, GlassLook, GoldLook, HeatHazeLook, LiquidGlassLook, MetalLook, ModernLook, ModernMaterials,
     PbrCharacterLook, PbrInsectWingLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, WaterLook,
 };
 use super::texture::{AlphaUse, TextureData};
@@ -925,6 +925,13 @@ impl MaterialData {
         }
     }
 
+    pub fn heat_haze(&self) -> Option<HeatHazeLook> {
+        match self.modern {
+            Some(ModernLook::HeatHaze(h)) => Some(h),
+            _ => None,
+        }
+    }
+
     pub fn gold(&self) -> Option<GoldLook> {
         match self.modern {
             Some(ModernLook::Gold(g)) => Some(g),
@@ -1009,6 +1016,7 @@ impl MaterialData {
             && self.bubble().is_none()
             && self.shockwave().is_none()
             && self.rune_shield().is_none()
+            && self.heat_haze().is_none()
             && self.gold().is_none()
             && self.cobweb().is_none()
             && self.liquid_glass().is_none()
@@ -1162,6 +1170,12 @@ pub struct LevelSceneData {
     /// Synthetic refractive expanding blast shockwave dome material (`crystal.wgsl` mode 6)
     /// for `lept_15` floor missile detonations and boss shield bounce ripples.
     pub shockwave_refract_material: usize,
+    /// Synthetic optical heat-haze material (`crystal.wgsl` mode 8) for active
+    /// directional `LaunchAGO(10010)` `ago_steamfire` fire jets.
+    pub fire_jet_heat_haze_material: usize,
+    /// Synthetic optical heat-haze material (`crystal.wgsl` mode 8) for the
+    /// high-velocity trailing exhaust wake of a flying Shock Rocket (`rule[4]`).
+    pub rocket_flight_haze_material: usize,
     /// Synthetic unlit HDR additive material for freed Teensie 3D arcane lightning
     /// bolts, spiralling plasma streams, and conjuration halo rings (`LaunchAGO(2026/3500)`).
     pub teensie_magic_material: usize,
@@ -1279,6 +1293,8 @@ impl LevelSceneData {
             sorcerer_shield_material: 0,
             boss_bubble_shield_material: 0,
             shockwave_refract_material: 0,
+            fire_jet_heat_haze_material: 0,
+            rocket_flight_haze_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
             lockjaw_chain_material: 0,
@@ -1671,7 +1687,7 @@ impl LevelSceneData {
                         }
                     }
                     let positions: Vec<Vec3> = out.vertices[start as usize..].iter().map(|v| Vec3::from(v.position)).collect();
-                    let (lo, hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+                    let (mut lo, mut hi) = positions.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
                     let box_w = (hi.x - lo.x).max(hi.y - lo.y);
                     let box_h = hi.z - lo.z;
                     let layer0_path = out.textures[out.materials[index].layers[0].texture].path.as_str();
@@ -2382,6 +2398,11 @@ impl LevelSceneData {
                                 &mut out, mesh, inst_mat, avg_lit,
                             ),
                         };
+                        for v in &out.vertices[prop_range.start as usize..prop_range.end as usize] {
+                            let wp = Vec3::from(v.position);
+                            lo = lo.min(wp);
+                            hi = hi.max(wp);
+                        }
                         draw_modern_vertices = Some(prop_range);
                         draw_modern_material = Some(prop_mat);
                     }
@@ -2616,6 +2637,16 @@ impl LevelSceneData {
             sector_fog: SectorFogOverride::Inherit,
             glitch_wall: false,
         });
+        out.fire_jet_heat_haze_material = super::heat_haze::register_heat_haze_material(
+            &mut out,
+            super::heat_haze::FIRE_JET_HEAT_HAZE_LOOK,
+            false,
+        );
+        out.rocket_flight_haze_material = super::heat_haze::register_heat_haze_material(
+            &mut out,
+            super::heat_haze::ROCKET_FLIGHT_HEAT_HAZE_LOOK,
+            true,
+        );
         out.teensie_magic_material = out.materials.len();
         out.materials.push(MaterialData {
             layers: vec![LayerData { texture: WHITE, wrap: repeat(), scroll: [0.0; 2], sphere_map: false }],
@@ -2798,6 +2829,7 @@ impl LevelSceneData {
         }
         out.build_factory_chute_glass(&mut mirrored);
         out.build_factory_lava_pours(&mut mirrored);
+        super::heat_haze::build_lava_heat_haze(&mut out, &mut mirrored);
         out.build_factory_lamp_glows(&sectors);
         out.align_corner_pivoted_lens_flares();
         out.extract_and_snap_lens_flares(&sectors);
@@ -2931,6 +2963,8 @@ impl LevelSceneData {
             sorcerer_shield_material: 0,
             boss_bubble_shield_material: 0,
             shockwave_refract_material: 0,
+            fire_jet_heat_haze_material: 0,
+            rocket_flight_haze_material: 0,
             teensie_magic_material: 0,
             balloon_shred_material: 0,
             lockjaw_chain_material: 0,
@@ -2975,6 +3009,16 @@ impl LevelSceneData {
         out.materials.push(white_mat());
         out.shockwave_refract_material = out.materials.len();
         out.materials.push(white_mat());
+        out.fire_jet_heat_haze_material = super::heat_haze::register_heat_haze_material(
+            &mut out,
+            super::heat_haze::FIRE_JET_HEAT_HAZE_LOOK,
+            false,
+        );
+        out.rocket_flight_haze_material = super::heat_haze::register_heat_haze_material(
+            &mut out,
+            super::heat_haze::ROCKET_FLIGHT_HEAT_HAZE_LOOK,
+            true,
+        );
         out.teensie_magic_material = out.materials.len();
         out.materials.push(white_mat());
         out.balloon_shred_material = out.materials.len();
@@ -4262,7 +4306,7 @@ impl LevelSceneData {
     fn extract_and_snap_lens_flares(&mut self, sectors: &[r3_data::level::sector::Sector]) {
         // 1. Gather true light-source anchors: volumetric flames, small glowing lamp/lantern
         //    meshes, and active spherical sector point lights.
-        let flame_anchors: Vec<(Vec3, Vec3)> = self
+        let flame_anchors: Vec<(Vec3, Vec3, f32)> = self
             .flames
             .iter()
             .filter(|f| f.palette != 6 && f.palette != 10)
@@ -4274,7 +4318,7 @@ impl LevelSceneData {
                     9 => Vec3::new(1.0, 0.30, 0.22),
                     _ => Vec3::new(1.0, 0.78, 0.40),
                 };
-                (f.center, col)
+                (f.center, col, f.radius)
             })
             .collect();
 
@@ -4347,17 +4391,19 @@ impl LevelSceneData {
             lamp_anchors.push((anchor, tint, bind_node));
         }
 
-        let snap_flare = |raw_pos: Vec3, raw_col: Vec3, orig_node: Option<NodeId>| -> (Vec3, [f32; 3], Option<NodeId>) {
+        let snap_flare = |raw_pos: Vec3, raw_col: Vec3, orig_node: Option<NodeId>| -> (Vec3, [f32; 3], Option<NodeId>, bool) {
             let mut pos = raw_pos;
             let mut col = raw_col;
             let mut node = orig_node;
-            if let Some(&(fp, fc)) = flame_anchors
+            let mut small_flame = false;
+            if let Some(&(fp, fc, fr)) = flame_anchors
                 .iter()
                 .min_by(|a, b| a.0.distance_squared(raw_pos).total_cmp(&b.0.distance_squared(raw_pos)))
-                .filter(|&&(fp, _)| fp.distance_squared(raw_pos) <= 3.6 * 3.6)
+                .filter(|&&(fp, _, _)| fp.distance_squared(raw_pos) <= 3.6 * 3.6)
             {
                 pos = fp;
                 col = fc * 0.70 + raw_col * 0.30;
+                small_flame = fr < 0.65;
             } else if let Some(&(lp, lc, lnode)) = lamp_anchors
                 .iter()
                 .min_by(|a, b| a.0.distance_squared(raw_pos).total_cmp(&b.0.distance_squared(raw_pos)))
@@ -4386,14 +4432,16 @@ impl LevelSceneData {
             }
             let pk = col.x.max(col.y).max(col.z).max(0.15);
             let norm = (col / pk).clamp(Vec3::splat(0.16), Vec3::ONE);
-            (pos, norm.into(), node)
+            (pos, norm.into(), node, small_flame)
         };
 
         let mut extracted: Vec<super::flame::LensFlareInstance> = Vec::new();
         let push_dedup = |list: &mut Vec<super::flame::LensFlareInstance>, fl: super::flame::LensFlareInstance| {
-            if let Some(existing) = list.iter_mut().find(|e| e.position.distance_squared(fl.position) < 1.35 * 1.35) {
+            if let Some(existing) = list.iter_mut().find(|e| e.position.distance_squared(fl.position) < 1.25 * 1.25) {
                 existing.radius = existing.radius.max(fl.radius);
                 existing.intensity = existing.intensity.max(fl.intensity);
+                existing.ghost_strength = existing.ghost_strength.max(fl.ghost_strength);
+                existing.anamorphic = existing.anamorphic.max(fl.anamorphic);
             } else {
                 list.push(fl);
             }
@@ -4435,14 +4483,17 @@ impl LevelSceneData {
             } else {
                 Vec3::ONE
             };
-            let (pos, color, bound_node) = snap_flare(raw_center, vcol * tex_tint, Some(bb.node));
+            let (pos, color, bound_node, small_flame) = snap_flare(raw_center, vcol * tex_tint, Some(bb.node));
             let span = (hi - lo).length();
             let snapped_to_hanging = bound_node.is_some_and(|n| hanging_lamp_nodes.contains(&n));
-            let is_candle = path.ends_with("lens_ad.gf") && span < 3.6;
-            let (radius, intensity) = if snapped_to_hanging {
-                (1.85, 0.52)
+            let is_candle = small_flame || (path.ends_with("lens_ad.gf") && span < 3.8);
+            let is_lantern = snapped_to_hanging || path.ends_with("/lan_light00.gf") || path.ends_with("/lan_light01.gf") || path.contains("mar_lucarn_light");
+            let (radius, intensity, ghost_strength, anamorphic) = if is_candle {
+                ((span * 0.24).clamp(1.05, 1.50), 0.46, 0.0, 0.10)
+            } else if is_lantern {
+                (1.75, 0.56, 0.34, 0.36)
             } else {
-                ((span * 0.28).clamp(1.5, 4.2), if is_candle { 0.58 } else { 0.78 })
+                ((span * 0.28).clamp(1.65, 3.6), 0.72, 0.72, 0.62)
             };
             push_dedup(
                 &mut extracted,
@@ -4451,6 +4502,8 @@ impl LevelSceneData {
                     color: if snapped_to_hanging { [1.0, 0.72, 0.34] } else { color },
                     radius,
                     intensity,
+                    ghost_strength,
+                    anamorphic,
                     sector: bb.sector,
                     node: bound_node,
                 },
@@ -4536,12 +4589,16 @@ impl LevelSceneData {
                 } else {
                     Vec3::ONE
                 };
-                let (pos, color, bound_node) = snap_flare((lo + hi) * 0.5, vcol * tex_tint, Some(d.node));
+                let (pos, color, bound_node, small_flame) = snap_flare((lo + hi) * 0.5, vcol * tex_tint, Some(d.node));
                 let snapped_to_hanging = bound_node.is_some_and(|n| hanging_lamp_nodes.contains(&n));
-                let (radius, intensity) = if snapped_to_hanging {
-                    (1.85, 0.52)
+                let is_candle = small_flame || (path.ends_with("lens_ad.gf") && span < 3.8);
+                let is_lantern = snapped_to_hanging || path.ends_with("/lan_light00.gf") || path.ends_with("/lan_light01.gf") || path.contains("mar_lucarn_light");
+                let (radius, intensity, ghost_strength, anamorphic) = if is_candle {
+                    ((span * 0.24).clamp(1.05, 1.50), 0.46, 0.0, 0.10)
+                } else if is_lantern {
+                    (1.75, 0.56, 0.34, 0.36)
                 } else {
-                    ((span * 0.26).clamp(1.4, 4.0), 0.70)
+                    ((span * 0.26).clamp(1.60, 3.6), 0.70, 0.68, 0.58)
                 };
                 push_dedup(
                     &mut extracted,
@@ -4550,6 +4607,8 @@ impl LevelSceneData {
                         color: if snapped_to_hanging { [1.0, 0.72, 0.34] } else { color },
                         radius,
                         intensity,
+                        ghost_strength,
+                        anamorphic,
                         sector: d.sector,
                         node: bound_node,
                     },
@@ -4571,8 +4630,10 @@ impl LevelSceneData {
                 super::flame::LensFlareInstance {
                     position: globe_pos,
                     color: [1.0, 0.72, 0.34],
-                    radius: 1.90,
-                    intensity: 0.52,
+                    radius: 1.75,
+                    intensity: 0.54,
+                    ghost_strength: 0.32,
+                    anamorphic: 0.34,
                     sector,
                     node: Some(lamp_node),
                 },
@@ -5282,6 +5343,7 @@ impl LevelSceneData {
                     || m.bubble().is_some()
                     || m.shockwave().is_some()
                     || m.rune_shield().is_some()
+                    || m.heat_haze().is_some()
                     || m.gold().is_some()
                     || m.cobweb().is_some()
                     || m.liquid_glass().is_some()
@@ -5301,11 +5363,30 @@ impl LevelSceneData {
                 let [a, b, c] = [t[0], t[1], t[2]].map(|v| Vec3::from(v.position));
                 let normal = (b - a).cross(c - a).normalize_or_zero();
                 if normal != Vec3::ZERO {
-                    world.add(Surface { a, b, c, normal, flags: 0, ai_type: 0, spo: None });
+                    // Bit 0: cutout/transparent surface (e.g. swamp duckweed overlay);
+                    // Bit 1: vertical wall or ceiling (`normal.z <= 0.5`).
+                    // `is_water_covered_by_solid` tests strictly opaque upward-facing floors (`flags == 0`).
+                    let surf_flags = u16::from(texture.transparent) | if normal.z <= 0.5 { 2 } else { 0 };
+                    world.add(Surface { a, b, c, normal, flags: surf_flags, ai_type: 0, spo: None });
                 }
             }
         }
         world
+    }
+
+    /// True when an opaque upward-facing static solid floor (e.g. a stone walkway,
+    /// dock, bridge deck, or dry cave bank) sits above `water_z` at XY point `xy`
+    /// and below the player/query height `ref_z`, meaning the water/acid sheet at
+    /// `water_z` is buried underneath dry solid ground rather than open liquid.
+    pub(crate) fn is_water_covered_by_solid(&self, xy: Vec2, water_z: f32, ref_z: f32) -> bool {
+        let top_z = (ref_z + 0.65).max(water_z + 0.85);
+        let bottom_z = water_z + 0.004;
+        if top_z <= bottom_z + 0.002 {
+            return false;
+        }
+        self.camera_collision
+            .ray_where(Vec3::new(xy.x, xy.y, top_z), Vec3::new(xy.x, xy.y, bottom_z), true, |f| f == 0)
+            .is_some()
     }
 
     /// Makes cloth of the parts that are cloth (`kind = "cloth"`): they are
@@ -5817,9 +5898,24 @@ impl LevelSceneData {
         }
         let resolved = resolve(&path);
         let is_peeking_eye = is_peeking_eye_tex(&path);
+        let is_mul_smoke = path == "sfx/ago_blacksmoke_mul_effect.gf";
         let images = resolved.images.map(|mut imgs| {
             if is_peeking_eye {
                 key_peeking_eye_alpha(&mut imgs);
+            } else if is_mul_smoke {
+                // `sfx/ago_blacksmoke_mul_effect.gf` (`Levelwood_19` `LaunchAGO(10010)`) is an
+                // `Rgb888` multiplicative dark-smoke puff on pure white; convert inverted brightness
+                // to smooth straight alpha so rising dark smoke blends cleanly without white squares.
+                for img in &mut imgs {
+                    for px in img.rgba.chunks_exact_mut(4) {
+                        let min_c = px[0].min(px[1]).min(px[2]) as f32 / 255.0;
+                        let a = ((1.0 - min_c) * 1.45).clamp(0.0, 1.0);
+                        px[0] = (px[0] as f32 * 0.35).round() as u8;
+                        px[1] = (px[1] as f32 * 0.32).round() as u8;
+                        px[2] = (px[2] as f32 * 0.30).round() as u8;
+                        px[3] = (a * 255.0).round() as u8;
+                    }
+                }
             }
             imgs
         });
@@ -5831,13 +5927,13 @@ impl LevelSceneData {
                     path: path.clone(),
                     source: resolved.source,
                     data,
-                    transparent: is_cagjuice || is_peeking_eye || info.flags & (1 << 3) != 0,
+                    transparent: is_cagjuice || is_peeking_eye || is_mul_smoke || info.flags & (1 << 3) != 0,
                     // Bit 5 (`0x20`): light sprite. Bit 19 (`0x80000`): CPA `*_reflect2`
                     // black-background reflection glow cards (`lan_reflect2.gf`,
                     // `mar_moon_reflect2.gf`, etc.) that blend additively so their pure
                     // black edges disappear instead of rendering as opaque dark 2D cards.
-                    // Never mark `sfx/cagjuice.gf` as an additive light card.
-                    light: !is_cagjuice && info.flags & ((1 << 5) | (1 << 19)) != 0,
+                    // Never mark `sfx/cagjuice.gf` or `ago_blacksmoke_mul_effect.gf` as additive.
+                    light: !is_cagjuice && !is_mul_smoke && info.flags & ((1 << 5) | (1 << 19)) != 0,
                 });
                 self.textures.len() - 1
             }
@@ -6238,6 +6334,8 @@ pub struct LevelScene {
     lava_draws: Vec<usize>,
     /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
     world_shadow_casters: Vec<(usize, bool)>,
+    /// Sorted static draw indices belonging to script-controlled moving SPOs that can cast shadows.
+    mover_shadow_draws: Vec<usize>,
     /// Bumped whenever any script-controlled static mover updates its transform.
     mover_version: u64,
     /// Reusable per-frame CPU scratch buffers (eliminates hundreds of Vec/HashMap allocs/frame).
@@ -6365,6 +6463,8 @@ struct MoverPart {
     is_cauldron_legacy: bool,
     /// True when this SPO part is a legacy flame/portal mesh replaced volumetrically in modern mode.
     is_flame: bool,
+    /// True when this SPO part is synthesized exclusively for modern mode (e.g. SPO rising lava heat haze).
+    modern_only: bool,
 }
 
 impl Mover {
@@ -6389,7 +6489,9 @@ impl Mover {
                 *dst = super::GpuMoverTransform::from_delta(delta);
             }
             for part in &self.parts {
-                let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
+                let show = visible
+                    && !(modern && (part.is_cauldron_legacy || part.is_flame))
+                    && !(!modern && part.modern_only);
                 let active_range = if show {
                     if modern && updated_models {
                         part.modern_range.clone().unwrap_or_else(|| part.vertices.clone())
@@ -6411,7 +6513,9 @@ impl Mover {
         }
         let mut cpu_verts = 0usize;
         for part in &self.parts {
-            let show = visible && !(modern && (part.is_cauldron_legacy || part.is_flame));
+            let show = visible
+                && !(modern && (part.is_cauldron_legacy || part.is_flame))
+                && !(!modern && part.modern_only);
             let Some((rest, modern_rest)) = part.cpu_rest.as_ref() else { continue };
             let (dst_range, src_rest) = match (part.modern_range.as_ref(), modern_rest.as_deref(), modern && updated_models) {
                 (Some(m_range), Some(m_rest), true) => (m_range, m_rest),
@@ -7298,6 +7402,7 @@ impl LevelScene {
             reflection_plane_draws: Vec::new(),
             lava_draws: Vec::new(),
             world_shadow_casters: Vec::new(),
+            mover_shadow_draws: Vec::new(),
             mover_version: 0,
             pose_scratch: CharacterPoseScratch::default(),
             pose_cache: super::characters::CharacterPoseCache::default(),
@@ -7335,9 +7440,9 @@ impl LevelScene {
         let mut static_lamp_mover_slots: HashMap<NodeId, u32> = HashMap::new();
         let mut movers = Vec::new();
         if let Some(world) = data.world.as_ref() {
-            let mut by_spo: HashMap<usize, Vec<(usize, bool, bool, bool, Range<u32>, Option<Range<u32>>, Vec3, Vec3)>> = HashMap::new();
+            let mut by_spo: HashMap<usize, Vec<(usize, bool, bool, bool, bool, Range<u32>, Option<Range<u32>>, Vec3, Vec3)>> = HashMap::new();
             for (i, d) in data.draws.iter().enumerate() {
-                if d.modern_only {
+                if d.modern_only && data.materials[d.material].heat_haze().is_none() {
                     continue;
                 }
                 let Some(spo) = world.spo_for_node(d.node) else { continue };
@@ -7350,6 +7455,7 @@ impl LevelScene {
                     is_bird,
                     d.is_cauldron_legacy,
                     d.is_flame,
+                    d.modern_only,
                     d.vertices.clone(),
                     d.modern_vertices.clone(),
                     Vec3::from(d.lo),
@@ -7370,7 +7476,7 @@ impl LevelScene {
                     None
                 };
                 let mut parts = Vec::with_capacity(raw_parts.len());
-                for (draw, is_bird, is_cauldron_legacy, is_flame, vertices, modern_range, lo, hi) in raw_parts {
+                for (draw, is_bird, is_cauldron_legacy, is_flame, modern_only, vertices, modern_range, lo, hi) in raw_parts {
                     if let Some(slot) = gpu_slot {
                         slot_of_draw.insert(draw, slot);
                     }
@@ -7393,6 +7499,7 @@ impl LevelScene {
                         is_bird,
                         is_cauldron_legacy,
                         is_flame,
+                        modern_only,
                     });
                 }
                 movers.push(Mover { spo, gpu_slot, seen: 0, has_birds, parts });
@@ -7486,7 +7593,10 @@ impl LevelScene {
                 let blend = blend_of(m, &self.data.textures, self.modern);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
                 let p0 = self.data.textures[m.layers[0].texture].path.as_str();
-                let (water, water2, liquid_foam) = match (m.water(), m.crystal(), m.glass(), m.bubble(), m.shockwave(), m.rune_shield(), m.gold(), m.cobweb(), m.liquid_glass(), m.surface(), m.foliage()) {
+                let (water, water2, liquid_foam) = if let Some(hh) = m.heat_haze() {
+                    ([hh.strength, hh.rise_speed, hh.wave_freq, hh.mode as f32], [8.0, hh.warmth, 0.0, 0.0], None)
+                } else {
+                    match (m.water(), m.crystal(), m.glass(), m.bubble(), m.shockwave(), m.rune_shield(), m.gold(), m.cobweb(), m.liquid_glass(), m.surface(), m.foliage()) {
                     (Some(w), _, _, _, _, _, _, _, _, _, _) => {
                         let texture = &self.data.textures[m.layers[0].texture].data;
                         let c = w.color.or_else(|| texture.average_color()).unwrap_or([0.2, 0.3, 0.3]);
@@ -7570,6 +7680,7 @@ impl LevelScene {
                             }
                         }
                     },
+                    }
                 };
                 let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
                 let refl_scale = reflection_scale(m, &self.data.textures);
@@ -7798,13 +7909,20 @@ impl LevelScene {
         self.reflection_plane_draws.clear();
         self.lava_draws.clear();
         self.world_shadow_casters.clear();
+        self.mover_shadow_draws.clear();
+        let mover_draw_set: std::collections::HashSet<usize> = self
+            .movers
+            .iter()
+            .flat_map(|m| m.parts.iter().map(|p| p.draw))
+            .collect();
         let mut mask_tris: Vec<[Vec2; 3]> = Vec::new();
 
         for (i, d) in self.draws[..self.static_draws].iter().enumerate() {
-            if d.vertices.is_empty() {
+            let is_mover = mover_draw_set.contains(&i);
+            if d.vertices.is_empty() && !is_mover {
                 continue;
             }
-            if d.blend == Blend::Water {
+            if !d.vertices.is_empty() && d.blend == Blend::Water {
                 self.has_water_draws = true;
                 let mat = &self.data.materials[d.material];
                 if is_polished_reflective_floor(mat, &self.data.textures) {
@@ -7856,11 +7974,17 @@ impl LevelScene {
                     }
                 }
             }
-            if !d.reflection_only && matches!(d.blend, Blend::Opaque | Blend::Cutout) && self.is_world_shadow_caster(d) {
-                let is_foliage = self.data.materials[d.material].foliage().is_some();
-                self.world_shadow_casters.push((i, is_foliage));
+            if !d.reflection_only && matches!(d.blend, Blend::Opaque | Blend::Cutout) {
+                if is_mover {
+                    self.mover_shadow_draws.push(i);
+                }
+                if self.is_world_shadow_caster(d) {
+                    let is_foliage = self.data.materials[d.material].foliage().is_some();
+                    self.world_shadow_casters.push((i, is_foliage));
+                }
             }
         }
+        self.mover_shadow_draws.sort_unstable();
         self.world_shadow_casters.sort_unstable_by_key(|&(i, _)| {
             let d = &self.draws[i];
             (d.blend == Blend::Cutout, d.material)
@@ -8530,20 +8654,28 @@ impl LevelScene {
         // walking on dry riverbanks inside a curved river's AABB never false-triggers.
         let nearest_surf = player_now.and_then(|pos| self.water_surface_at(pos, 3.5));
         let mut touch_hazard_water = false;
+        let mut on_dry_ground = false;
         let in_water = if let (Some(pos), Some(world)) = (player_now, self.world.as_ref()) {
-            let touch_water = world.main_actor.is_some_and(|a| world.actors[a].motion.report.water.is_some());
-            // Deadly swamp water (e.g. `Swamp_60` node 205 at z=0.37) uses collision flags
-            // `LAVA_DEATH | DEATH` right beneath a real `Blend::Water` surface (`z=0.42`)
-            // rather than `WATER`, stopping Rayman at `z=0.37` before he can sink below `z-0.12`.
-            touch_hazard_water = nearest_surf.is_some_and(|(_, z)| pos.z <= z + 0.25 && pos.z >= z - 2.0)
-                && world.main_actor.is_some_and(|a| {
-                    world.actors[a].motion.report.ground.is_some_and(|g| {
-                        g.flags & (r3_data::level::collision::flags::LAVA_DEATH | r3_data::level::collision::flags::DEATH) != 0
-                    })
-                });
-            // Require genuine ankle/waist immersion below the water plane (not standing
-            // on dry riverbank rocks 0.2..0.35u above water) when collision didn't report water.
-            let under_plane = nearest_surf.is_some_and(|(_, z)| pos.z <= z - 0.12 && pos.z >= z - 3.5);
+            const HAZARD_WATER_FLAGS: u16 = r3_data::level::collision::flags::LAVA_DEATH
+                | r3_data::level::collision::flags::DEATH
+                | r3_data::level::collision::flags::HURT_TRIGGER;
+            let report = world.main_actor.map(|a| &world.actors[a].motion.report);
+            let touch_water = report.is_some_and(|r| r.water.is_some());
+            let ground = report.and_then(|r| r.ground);
+            let ground_is_liquid = ground.is_some_and(|g| {
+                g.flags & (r3_data::level::collision::flags::WATER | HAZARD_WATER_FLAGS) != 0
+            });
+            // Deadly swamp water (`Swamp_60/81/82/83`) and desert acid pools (`Knaar_10/30/45`)
+            // use `LAVA_DEATH | DEATH | HURT_TRIGGER` right beneath/above a real `Blend::Water`
+            // surface rather than `WATER`, stopping Rayman before he sinks below `z - 0.12`.
+            touch_hazard_water = nearest_surf.is_some_and(|(_, z)| pos.z <= z + 0.45 && pos.z >= z - 2.0)
+                && ground.is_some_and(|g| g.flags & HAZARD_WATER_FLAGS != 0);
+            // Standing on dry solid ground (stone walkway, dock, boat, bridge, moving platform)
+            // with NO water/hazard collision flag: never splash unless Rayman's feet are genuinely
+            // submerged below the open water surface (`z - 0.12`).
+            on_dry_ground = !touch_water && !ground_is_liquid && ground.is_some();
+            let under_plane = !on_dry_ground
+                && nearest_surf.is_some_and(|(_, z)| pos.z <= z - 0.12 && pos.z >= z - 3.5);
             touch_water || touch_hazard_water || under_plane
         } else {
             false
@@ -8555,13 +8687,16 @@ impl LevelScene {
                 let plunge_down = (-vel.z).max(0.0);
                 // 1. Horizontal pool entry / plunge splash + GPU ripple drop.
                 // Require genuine dry-to-wet transition (`was_dry_time >= 0.35s`) plus real
-                // downward plunge, brisk run-in speed, or deadly swamp-water impact so
-                // changing direction while wading never spams splashes, while hopping from
-                // mushrooms into `Swamp_60` water always splashes cleanly.
-                let crossed_surface = nearest_surf.is_some_and(|(_, z)| {
-                    prev.z > z + 0.16 && pos.z <= z + 0.16 && (plunge_down > 1.6 || (touch_hazard_water && plunge_down > 0.3))
-                });
-                let entered_briskly = !was_in_water && in_water && (plunge_down > 1.6 || horiz_speed > 3.8 || touch_hazard_water);
+                // downward plunge, brisk run-in speed, or deadly swamp/acid impact, and never
+                // fire when landing on dry solid ground (`on_dry_ground`) next to a water edge.
+                let crossed_surface = !on_dry_ground
+                    && nearest_surf.is_some_and(|(_, z)| {
+                        prev.z > z + 0.16 && pos.z <= z + 0.16 && (plunge_down > 1.6 || (touch_hazard_water && plunge_down > 0.3))
+                    });
+                let entered_briskly = !on_dry_ground
+                    && !was_in_water
+                    && in_water
+                    && (plunge_down > 1.6 || horiz_speed > 3.8 || touch_hazard_water);
                 if self.water_splash_cooldown <= 0.0 && was_dry_time >= 0.35 && (entered_briskly || crossed_surface) {
                     let (origin, normal) = match nearest_surf {
                         Some((n, z)) => (Vec3::new(pos.x, pos.y, z + 0.06), n),
@@ -9121,6 +9256,33 @@ impl LevelScene {
                     &mut vertices,
                     &mut posed,
                 );
+            }
+            if self.modern && !world.effects.particles.is_empty() {
+                super::heat_haze::fire_jet_heat_haze_draws(
+                    &world.effects.particles,
+                    &self.data.effect_materials,
+                    &self.data.materials,
+                    &self.data.textures,
+                    self.data.fire_jet_heat_haze_material,
+                    eye,
+                    right,
+                    up,
+                    &mut vertices,
+                    &mut posed,
+                );
+            }
+            if self.modern {
+                if let Some(rid) = world.shock_rocket_actor() {
+                    let rocket_m = world.display_transform(rid, self.sim_time, SIM_STEP);
+                    let boosting = world.actors[rid].motion.overrides.speed_max.is_some();
+                    super::heat_haze::rocket_flight_wake_draws(
+                        rocket_m,
+                        boosting,
+                        self.data.rocket_flight_haze_material,
+                        &mut vertices,
+                        &mut posed,
+                    );
+                }
             }
             if self.modern
                 && (!world.effects.beams.is_empty()
@@ -9712,7 +9874,7 @@ impl LevelScene {
                     point_in_tri_xy(p2, a, b, c)
                 })
             };
-            if inside_tri {
+            if inside_tri && !self.data.is_water_covered_by_solid(p2, z, pos.z) {
                 best = Some((dz, n, z));
             }
         }
@@ -9722,6 +9884,23 @@ impl LevelScene {
     /// Exact triangle-tested water surface height at XY point `p` closest to `ref_z`.
     pub fn water_height_at(&self, p: Vec2, ref_z: f32) -> Option<f32> {
         self.water_surface_at(p.extend(ref_z), f32::INFINITY).map(|(_, z)| z)
+    }
+
+    /// True when draw `index` is a 3D optical heat-haze distortion mesh (`crystal.wgsl`
+    /// mode 8), rendered in Stage 3 (`level heat haze`) right after `level blended` so
+    /// molten lava, directional fire jets, and Shock Rocket exhaust refract the full scene.
+    pub fn is_heat_haze_draw(&self, index: usize) -> bool {
+        self.draws
+            .get(index)
+            .is_some_and(|d| self.data.materials[d.material].heat_haze().is_some())
+    }
+
+    /// True when material `mat_idx` is `ModernLook::HeatHaze` (omitted from planar reflections).
+    pub fn is_heat_haze_material(&self, mat_idx: usize) -> bool {
+        self.data
+            .materials
+            .get(mat_idx)
+            .is_some_and(|m| m.heat_haze().is_some())
     }
 
     /// Whether draw `index` runs in Stage 2 (`level glass`) of the crystal pass so
@@ -9747,12 +9926,13 @@ impl LevelScene {
             let m = &self.data.materials[d.material];
             !(m.shockwave().is_some()
                 || m.rune_shield().is_some()
+                || m.heat_haze().is_some()
                 || m.bubble().is_some_and(|b| b.world_scale < 0.5))
         })
     }
 
     /// True for `Blend::Crystal` materials that are transparent shells (soap bubbles,
-    /// refractive diamond platforms, shockwaves, rune magic walls) so planar reflections
+    /// refractive diamond platforms, shockwaves, rune magic walls, heat haze) so planar reflections
     /// blend them translucently with `Blend::Alpha` instead of solid opaque fallback shading.
     pub fn is_translucent_crystal_material(&self, mat_idx: usize) -> bool {
         self.data.materials.get(mat_idx).is_some_and(|m| {
@@ -9760,6 +9940,7 @@ impl LevelScene {
                 || m.crystal().is_some_and(|c| c.diamond)
                 || m.shockwave().is_some()
                 || m.rune_shield().is_some()
+                || m.heat_haze().is_some()
         })
     }
 
@@ -9961,6 +10142,16 @@ impl LevelScene {
     /// Pre-filtered & sorted `(draw_idx, is_foliage)` static world shadow casters.
     pub fn world_shadow_casters(&self) -> &[(usize, bool)] {
         &self.world_shadow_casters
+    }
+
+    /// Sorted static draw indices belonging to script-controlled moving SPOs that can cast shadows.
+    pub fn mover_shadow_draws(&self) -> &[usize] {
+        &self.mover_shadow_draws
+    }
+
+    /// Returns `true` if static draw `idx` belongs to a script-controlled moving SPO shadow caster.
+    pub fn is_mover_shadow_draw(&self, idx: usize) -> bool {
+        self.mover_shadow_draws.binary_search(&idx).is_ok()
     }
 
     /// Monotonic counter bumped whenever any script-controlled static mover updates.
@@ -10869,12 +11060,10 @@ impl LevelScene {
             }
         };
 
-        // 1. Active Shock Rocket exhaust plume & expanding bomb shockwaves
+        // 1. Expanding bomb shockwaves (Shock Rocket exhaust & molten lava now use
+        //    3D depth-tested optical heat haze in Stage 3 `level heat haze` so foreground
+        //    silhouettes are never smeared by 2D screen-space circles).
         if let Some(world) = self.world.as_ref() {
-            if let Some(rocket) = world.shock_rocket_actor() {
-                let p = world.actors[rocket].position();
-                push_world(p, 1.8, 1.0, 42.0);
-            }
             for sw in &world.effects.shockwaves {
                 let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
                 if prog < 1.0 {
@@ -10891,25 +11080,7 @@ impl LevelScene {
             let p = Vec3::new(b.center_xy[0], b.center_xy[1], b.base_z + 0.4);
             push_world(p, b.radius * 1.15, 0.90, 28.0);
         }
-        // 3. Visible Factory molten lava surfaces
-        for &idx in &self.lava_draws {
-            let d = &self.draws[idx];
-            if d.vertices.is_empty() {
-                continue;
-            }
-            if let (Some(set), Some(sec)) = (vis, d.sector) {
-                if !set.contains(sec) {
-                    continue;
-                }
-            }
-            let nearest = eye.clamp(d.lo, d.hi);
-            push_world(nearest + Vec3::Z * 0.5, 4.4, 0.92, 38.0);
-            let mid = (d.lo + d.hi) * 0.5;
-            if mid.distance_squared(nearest) > 16.0 {
-                push_world(mid + Vec3::Z * 0.5, 5.2, 0.78, 46.0);
-            }
-        }
-        // 4. Nearby visible volumetric torch/brazier flames (skip cosmic portals/stardust)
+        // 3. Nearby visible volumetric torch/brazier flames (skip cosmic portals/stardust)
         for f in &self.data.flames {
             if f.palette >= 3 {
                 continue;
@@ -11240,9 +11411,9 @@ pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool)
     {
         return Blend::Water;
     }
-    // 3D soap bubbles, blast shockwaves, and Reflux's multi-color rune magic-wall
-    // shields author additive flags in CPA (`op=1`), so keep them ahead of the additive guard.
-    if modern && (m.bubble().is_some() || m.shockwave().is_some() || m.rune_shield().is_some()) {
+    // 3D soap bubbles, blast shockwaves, Reflux's multi-color rune magic-wall
+    // shields, and optical heat-haze meshes stay ahead of the additive guard.
+    if modern && (m.bubble().is_some() || m.shockwave().is_some() || m.rune_shield().is_some() || m.heat_haze().is_some()) {
         return Blend::Crystal;
     }
     let first = &textures[m.layers[0].texture];
@@ -13150,6 +13321,58 @@ mod tests {
             let w = mat.water().expect("extracted water_surface_tris must reference water material");
             assert!(!w.lava && !w.glacier, "lava and glacier surfaces must not be included in liquid water_surface_tris");
         }
+    }
+
+    #[test]
+    fn knaar_30_dry_stone_ledge_occludes_buried_acid_while_real_water_stays_open() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            source: None,
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+        };
+
+        // 1. `Knaar_30`: dry stone ledge at (-190.0, 131.0), (-191.5, 132.0), (-190.0, 130.0) has
+        //    acid sheet buried 0.01u underneath opaque stone floor (z=5.557 vs acid z=5.545) ->
+        //    must report covered; open acid pool at (-193.0, 127.0) and (-190.0, 129.0) has its
+        //    opaque basin below z=5.546 -> must stay open.
+        let knaar = Level::load(&dir, "Knaar_30").unwrap();
+        let knaar_geo = r3_data::level::geometry::StaticGeometry::read(&knaar).unwrap();
+        let knaar_data = LevelSceneData::build(&knaar, &knaar_geo, &modern, &mut |_| dummy());
+        for dry_xy in [Vec2::new(-190.0, 131.0), Vec2::new(-191.5, 132.0), Vec2::new(-190.0, 130.0)] {
+            assert!(
+                knaar_data.is_water_covered_by_solid(dry_xy, 5.545, 5.56),
+                "Knaar_30 dry stone walkway {dry_xy:?} over buried acid sheet must be occluded by solid floor",
+            );
+        }
+        for open_xy in [Vec2::new(-193.0, 127.0), Vec2::new(-190.0, 129.0)] {
+            assert!(
+                !knaar_data.is_water_covered_by_solid(open_xy, 5.546, 5.56),
+                "Knaar_30 open acid pool {open_xy:?} must remain uncovered so genuine acid drops still splash",
+            );
+        }
+
+        // 2. `Intro_10`: twilight pond floor is recessed below the water surface -> must stay open.
+        let intro = Level::load(&dir, "intro_10").unwrap();
+        let intro_geo = r3_data::level::geometry::StaticGeometry::read(&intro).unwrap();
+        let intro_data = LevelSceneData::build(&intro, &intro_geo, &modern, &mut |_| dummy());
+        let pond_draw = intro_data
+            .draws
+            .iter()
+            .find(|d| intro_data.materials[d.material].water().is_some_and(|w| !w.lava && !w.glacier))
+            .expect("intro_10 pond water draw");
+        let pond_xy = Vec2::new(pond_draw.center[0], pond_draw.center[1]);
+        let pond_z = pond_draw.center[2];
+        assert!(
+            !intro_data.is_water_covered_by_solid(pond_xy, pond_z, pond_z + 0.01),
+            "intro_10 open shallow pond must remain uncovered for wading splashes",
+        );
     }
 
     #[test]
@@ -15701,6 +15924,11 @@ mod tests {
             for f in 0..4 {
                 render_shot(&mut renderer, &mut scene, &cam1, 2.0 + f as f32 / 60.0, (f == 3).then_some("01_intro15_lantern_lensflare.png"));
             }
+            // Shot 1b: Off-axis view of the green lantern so we inspect the soft cinema bokeh ghosts too!
+            let cam1b = crate::render::FlyCamera::new(Vec3::new(75.5, 72.4, 25.0), 252.0f32.to_radians(), -28.0f32.to_radians());
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam1b, 2.1 + f as f32 / 60.0, (f == 2).then_some("01b_intro15_lantern_offaxis.png"));
+            }
             // Shot 2: User's exact cave peeking eyes camera (124.6, 80.4, 21.4) facing 343°, -3°
             let cam2 = crate::render::FlyCamera::new(Vec3::new(124.6, 80.4, 21.4), 343.0f32.to_radians(), -3.0f32.to_radians());
             for f in 0..3 {
@@ -15728,6 +15956,16 @@ mod tests {
             scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
             renderer.cancel_era_transition();
 
+            // User's exact Swamp_50 Grand Hall camera (-10.3, -42.1, -17.1) facing 83°, -7°
+            let cam_hall = crate::render::FlyCamera::new(Vec3::new(-10.3, -42.1, -17.1), 83.0f32.to_radians(), -7.0f32.to_radians());
+            for f in 0..4 {
+                render_shot(&mut renderer, &mut scene, &cam_hall, 2.4 + f as f32 / 60.0, (f == 3).then_some("04c_swamp50_hall_flares.png"));
+            }
+            // Close-up tilted slightly up at the chandelier to inspect candle flares up close!
+            let cam_chand = crate::render::FlyCamera::new(Vec3::new(-10.3, -42.1, -17.1), 65.0f32.to_radians(), 10.0f32.to_radians());
+            for f in 0..3 {
+                render_shot(&mut renderer, &mut scene, &cam_chand, 2.5 + f as f32 / 60.0, (f == 2).then_some("04d_swamp50_chandelier_closeup.png"));
+            }
             let cam4 = crate::render::FlyCamera::new(Vec3::new(-28.0, 28.7, 3.7), 277.0f32.to_radians(), 34.0f32.to_radians());
             for f in 0..3 {
                 render_shot(&mut renderer, &mut scene, &cam4, 2.5 + f as f32 / 60.0, (f == 2).then_some("04_swamp50_cobweb_top.png"));

@@ -22,7 +22,9 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.11.0)
+## Highlights (v1.12.0)
+
+- **Physical 3D Optical Heat Haze, Climbing & Audio Overhauls, Cinematic Lens Flares & Adaptive Theme** — Adds seamless, depth-tested convective heat haze over **factory molten lava pools & pour streams**, **directional flamethrower jets**, and **Shock Rocket exhaust (both held/docked and flying)**; overhauls **gamewide climbing physics**, the **audio engine**, and **full-res lens flares**; fixes **directional fire/steam angles**, **false dry-stone splashes**, and **Razoff wrecking-ball shadows**; and ships an **adaptive System / Light / Dark UI theme** plus **AppImageUpdate `.zsync`** delta updates.
 
 - **25 New Cycles-Baked 3D Models, Rigged Contraptions, Enemy Gear & Next-Gen VFX (`Updated Models` / `M`)** — Adds rigged **Leptys L15 Sniper Rifle**, **Hoodstyler 7-bone Jetpack/Cannon/Rotor**, **Heckler 4-bone Siege Carapace & Cannon**, **Pirate Gunship & Armaguiddon Shuttle**, **Horrible Machine**, **Master Kaag's 7-bone Gantry**, **Golden Lum & Blue Luisane Fairies**, **Francesco**, **3D-fanged Piranhas**, **Swamp Bramble**, **3D Ship Flag**, seamless **Riveted Hoodlum Cannonball**, **Doppler Shock-Wave Blunderbuss Shot**, **Refractive Globox Ice Block**, **Volumetric Knaaren Shadow Spirit**, and **Glittering SSS Snowball**, plus **async background startup (~0.48s interactive Main Menu)** and the Fairy Council cutscene airship fix (#2).
 
@@ -67,10 +69,10 @@ Remaster Havoc installs directly alongside your existing Rayman 3 files without 
 
 ### Linux (Steam / Proton, Lutris, Heroic, Bottles, Wine)
 
-**From a release archive (or portable AppImage `Remaster_Havoc-1.11.0-x86_64.AppImage`):**
+**From a release archive (or portable AppImage `Remaster_Havoc-1.12.0-x86_64.AppImage`):**
 ```sh
-tar -xzf remaster-havoc-1.11.0-linux-x86_64.tar.gz
-cd remaster-havoc-1.11.0-linux-x86_64
+tar -xzf remaster-havoc-1.12.0-linux-x86_64.tar.gz
+cd remaster-havoc-1.12.0-linux-x86_64
 ./install.sh
 ```
 
@@ -96,7 +98,7 @@ To uninstall cleanly at any time:
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup-1.11.0.exe`.
+2. Run `RemasterHavoc-Setup-1.12.0.exe`.
 3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
 4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
@@ -123,8 +125,8 @@ Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.11.0-macos-arm64.tar.gz   # or macos-x86_64
-cd remaster-havoc-1.11.0-macos-arm64
+tar -xzf remaster-havoc-1.12.0-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.12.0-macos-arm64
 ./install.sh
 ```
 

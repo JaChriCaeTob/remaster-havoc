@@ -26,7 +26,7 @@ jobs:
           sudo apt-get install -y \
             libasound2-dev libudev-dev pkg-config libxkbcommon-dev \
             libxkbcommon-x11-0 libxcursor1 libxi6 \
-            desktop-file-utils appstream
+            desktop-file-utils appstream zsync
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,7 +38,7 @@ jobs:
         run: ./packaging/package-release.sh --target "x86_64-unknown-linux-gnu"
 
       - name: Build Linux AppImage
-        run: ./packaging/package-appimage.sh --skip-build --target "x86_64-unknown-linux-gnu"
+        run: ./packaging/package-appimage.sh --skip-build --require-update-info --target "x86_64-unknown-linux-gnu"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -46,6 +46,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.AppImage
+            dist/*.AppImage.zsync
 
   build-macos:
     name: Build macos (arm64 + x86_64)
@@ -149,7 +150,9 @@ jobs:
 
           sums_lines = []
           rows = []
-          for idx, path in enumerate(files):
+          vt_targets = [p for p in files if p.suffix != ".zsync"]
+          vt_uploaded = 0
+          for path in files:
               h = hashlib.sha256()
               with path.open("rb") as f:
                   for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -159,7 +162,9 @@ jobs:
               vt_url = f"https://www.virustotal.com/gui/file/{sha}"
               status = "Lookup link (add `VIRUSTOTAL_API_KEY` repo secret to auto-upload)"
 
-              if vt_key:
+              if path.suffix == ".zsync":
+                  status = "Delta update metadata (AppImageUpdate)"
+              elif vt_key:
                   # Check if VirusTotal already has this SHA-256; otherwise upload via v3 large-file URL.
                   req = urllib.request.Request(
                       f"https://www.virustotal.com/api/v3/files/{sha}",
@@ -177,6 +182,7 @@ jobs:
                   except Exception as e:
                       status = f"[Lookup]({vt_url}) (check error)"
 
+                  vt_uploaded += 1
                   if not already:
                       try:
                           size = path.stat().st_size
@@ -203,13 +209,17 @@ jobs:
                       except Exception as e:
                           status = f"[Lookup]({vt_url}) (upload error)"
                       # Respect VirusTotal free-tier rate limit (4 requests/min).
-                      if idx + 1 < len(files):
+                      if vt_uploaded < len(vt_targets):
                           time.sleep(16)
               else:
                   status = f"[VirusTotal]({vt_url})"
 
-              size_mb = path.stat().st_size / (1024 * 1024)
-              rows.append(f"| `{path.name}` | {size_mb:.1f} MB | `{sha[:16]}…` | {status} |")
+              size_bytes = path.stat().st_size
+              if size_bytes < 1024 * 1024:
+                  size_str = f"{size_bytes / 1024:.1f} KB"
+              else:
+                  size_str = f"{size_bytes / (1024 * 1024):.1f} MB"
+              rows.append(f"| `{path.name}` | {size_str} | `{sha[:16]}…` | {status} |")
 
           (art_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n")
 

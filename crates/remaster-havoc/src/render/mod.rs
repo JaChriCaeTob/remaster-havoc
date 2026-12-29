@@ -44,6 +44,7 @@ pub mod foliage;
 pub mod fur;
 pub mod gems;
 pub mod godrays;
+pub mod heat_haze;
 pub mod gunships;
 pub mod hero_pbr;
 pub mod hero_rayman;
@@ -277,7 +278,7 @@ struct Targets {
     mat: wgpu::TextureView,
     mat_resolved_tex: wgpu::Texture,
     mat_resolved: wgpu::TextureView,
-    _resolved_tex: Option<wgpu::Texture>,
+    resolved_tex: Option<wgpu::Texture>,
     resolved: wgpu::TextureView,
     depth_tex: wgpu::Texture,
     depth: wgpu::TextureView,
@@ -876,7 +877,7 @@ impl Renderer {
                     mat,
                     mat_resolved_tex,
                     mat_resolved,
-                    _resolved_tex: None,
+                    resolved_tex: None,
                     resolved,
                     depth_tex,
                     depth,
@@ -886,7 +887,7 @@ impl Renderer {
                 let (opaque_resolved_tex, opaque_resolved) = make_tex(
                     self.hdr_format,
                     1,
-                    attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     "scene hdr opaque resolved",
                 );
                 let (mat_tex, mat) = make_tex(
@@ -904,7 +905,7 @@ impl Renderer {
                 let (resolved_tex, resolved) = make_tex(
                     self.hdr_format,
                     1,
-                    attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+                    attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                     "scene hdr resolved",
                 );
                 // the water and SSAO read it to see scene depth
@@ -926,7 +927,7 @@ impl Renderer {
                     mat,
                     mat_resolved_tex,
                     mat_resolved,
-                    _resolved_tex: Some(resolved_tex),
+                    resolved_tex: Some(resolved_tex),
                     resolved,
                     depth_tex,
                     depth,
@@ -1207,6 +1208,7 @@ impl Renderer {
         let split = self.order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(self.order.len());
         let mut has_non_glass_crystal = false;
         let mut has_glass = false;
+        let mut has_heat_haze = false;
         let mut has_solid_mirror = false;
         for &i in &self.order[split..] {
             let d = &scene.draws[i];
@@ -1214,7 +1216,9 @@ impl Renderer {
                 continue;
             }
             if d.blend == Blend::Crystal {
-                if scene.is_glass_draw(i) {
+                if scene.is_heat_haze_draw(i) {
+                    has_heat_haze = true;
+                } else if scene.is_glass_draw(i) {
                     has_glass = true;
                 } else {
                     has_non_glass_crystal = true;
@@ -1445,6 +1449,7 @@ impl Renderer {
                 &self.lens_flares_buf,
             )
         } else {
+            self.flame.clear_active();
             false
         };
         if has_crystal && has_flames {
@@ -1497,7 +1502,7 @@ impl Renderer {
                 let mut buffer = None;
                 for &i in &self.order[split..] {
                     let d = &scene.draws[i];
-                    if d.blend != Blend::Crystal || scene.is_glass_draw(i) {
+                    if d.blend != Blend::Crystal || scene.is_glass_draw(i) || scene.is_heat_haze_draw(i) {
                         continue;
                     }
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
@@ -1585,7 +1590,7 @@ impl Renderer {
                 let mut buffer = None;
                 for &i in &self.order[split..] {
                     let d = &scene.draws[i];
-                    if d.blend != Blend::Crystal || !scene.is_glass_draw(i) {
+                    if d.blend != Blend::Crystal || !scene.is_glass_draw(i) || scene.is_heat_haze_draw(i) {
                         continue;
                     }
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
@@ -1619,7 +1624,7 @@ impl Renderer {
                     resolve_target: (samples > 1).then_some(&targets.resolved),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
-                        store: if samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        store: if samples > 1 && !has_heat_haze { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
@@ -1663,10 +1668,72 @@ impl Renderer {
             if has_flames {
                 self.flame.composite_scene(&mut pass, has_crystal, samples);
             }
+            self.flame.draw_flares(&mut pass, &self.camera.group, samples);
             self.particles.draw(&mut pass, particle_preset, samples);
             self.rain.draw(&mut pass, samples);
             pass.set_bind_group(0, &self.camera.group, &[]);
             self.outline.draw(&mut pass, scene, samples);
+        }
+        // Stage 3: 3D depth-tested optical heat haze (factory molten lava, directional
+        // `ago_steamfire` jets, Shock Rocket exhaust plumes both docked and flying)
+        // refracting the complete blended HDR scene (including lava & fire) seamlessly.
+        if has_heat_haze {
+            let src_tex = if samples == 1 {
+                &targets.color_tex
+            } else {
+                targets.resolved_tex.as_ref().expect("MSAA resolved texture")
+            };
+            encoder.copy_texture_to_texture(
+                src_tex.as_image_copy(),
+                targets.opaque_resolved_tex.as_image_copy(),
+                render_extent,
+            );
+            self.crystal.prepare(device, queue, &cam, render_size, &targets.opaque_resolved, targets.gen);
+            if let Some(haze_group) = self.crystal.active_bind_group() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("level heat haze"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &targets.color,
+                        depth_slice: None,
+                        resolve_target: (samples > 1).then_some(&targets.resolved),
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: if samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &targets.depth,
+                        depth_ops: None,
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.camera.group, &[]);
+                pass.set_bind_group(2, haze_group, &[]);
+                let mut current_cull = None;
+                let mut current_mat = None;
+                let mut buffer = None;
+                for &i in &self.order[split..] {
+                    let d = &scene.draws[i];
+                    if d.blend != Blend::Crystal || !scene.is_heat_haze_draw(i) {
+                        continue;
+                    }
+                    if !set_buffer(&mut pass, scene, d, &mut buffer) {
+                        continue;
+                    }
+                    if current_cull != Some(d.cull) {
+                        pass.set_pipeline(self.crystal.heat_haze_pipeline(d.cull, samples));
+                        current_cull = Some(d.cull);
+                    }
+                    if current_mat != Some(d.material) {
+                        pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                        current_mat = Some(d.material);
+                    }
+                    pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
+                }
+            }
         }
         ts!(10);
 
@@ -1784,10 +1851,13 @@ fn draw_list(
     let mut buffer = None;
     for &i in order {
         let d = &scene.draws[i];
+        let mat_idx = if mirrored { d.reflection_material.unwrap_or(d.material) } else { d.material };
+        if scene.is_heat_haze_material(mat_idx) {
+            continue;
+        }
         if !set_buffer(pass, scene, d, &mut buffer) {
             continue;
         }
-        let mat_idx = if mirrored { d.reflection_material.unwrap_or(d.material) } else { d.material };
         let mat_blend = if mirrored && d.reflection_material.is_some() {
             scene.materials[mat_idx].blend
         } else {

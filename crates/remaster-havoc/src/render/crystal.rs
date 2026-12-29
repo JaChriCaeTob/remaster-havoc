@@ -29,6 +29,7 @@ struct CrystalUniform {
 pub struct Crystal {
     layout: wgpu::BindGroupLayout,
     pipelines: HashMap<(bool, bool, u32), wgpu::RenderPipeline>,
+    heat_haze_pipelines: HashMap<(bool, u32), wgpu::RenderPipeline>,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     cached_bg: Option<(u64, wgpu::BindGroup)>,
@@ -132,6 +133,52 @@ impl Crystal {
                 }
             }
         }
+        let mut heat_haze_pipelines = HashMap::new();
+        for samples in [1, SAMPLES] {
+            for cull in [false, true] {
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("crystal heat haze"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<GpuVertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: GpuVertex::ATTRIBUTES,
+                        })],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        front_face: super::level::FRONT_FACE,
+                        cull_mode: cull.then_some(wgpu::Face::Back),
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache,
+                });
+                heat_haze_pipelines.insert((cull, samples), pipeline);
+            }
+        }
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("crystal"),
@@ -148,11 +195,15 @@ impl Crystal {
             ..Default::default()
         });
 
-        Crystal { layout, pipelines, uniform, sampler, cached_bg: None }
+        Crystal { layout, pipelines, heat_haze_pipelines, uniform, sampler, cached_bg: None }
     }
 
     pub fn pipeline(&self, cull: bool, depth_write: bool, samples: u32) -> &wgpu::RenderPipeline {
         &self.pipelines[&(cull, depth_write, samples)]
+    }
+
+    pub fn heat_haze_pipeline(&self, cull: bool, samples: u32) -> &wgpu::RenderPipeline {
+        &self.heat_haze_pipelines[&(cull, samples)]
     }
 
     pub fn prepare(

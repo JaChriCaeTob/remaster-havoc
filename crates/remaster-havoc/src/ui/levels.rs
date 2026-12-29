@@ -69,9 +69,10 @@ impl LevelBrowser {
 
     /// Returns a level to show in 3D, when asked for.
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        let p = current();
         let mut view = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Levels").font(display(40.0)));
+            ui.label(RichText::new("Levels").font(display(40.0)).color(p.ink));
             ui.add_space(24.0);
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter levels").desired_width(200.0));
             if let Some(Loaded { name, result: Ok(_), .. }) = &self.loaded {
@@ -84,10 +85,10 @@ impl LevelBrowser {
         let note = match &self.loaded {
             Some(Loaded { name, result: Ok(_), took }) => (
                 format!("{name} loaded in {} ms — open in 3D to fly around freely, or press P inside to play in sandbox mode (campaign saves untouched).", took.as_millis()),
-                LILAC,
+                p.ink_muted,
             ),
-            Some(Loaded { name, result: Err(e), .. }) => (format!("{name} could not be loaded: {e}"), BERRY),
-            None => ("Select any stage to inspect its scene graph or open it in 3D sandbox mode.".to_owned(), LILAC),
+            Some(Loaded { name, result: Err(e), .. }) => (format!("{name} could not be loaded: {e}"), p.berry),
+            None => ("Select any stage to inspect its scene graph or open it in 3D sandbox mode.".to_owned(), p.ink_muted),
         };
         ui.label(RichText::new(note.0).color(note.1).font(body(14.0)));
         ui.add_space(8.0);
@@ -108,16 +109,17 @@ impl LevelBrowser {
     }
 
     fn level_list(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = current();
         let filter = self.filter.to_lowercase();
-        let current = self.loaded.as_ref().map(|l| l.name.clone());
+        let current_name = self.loaded.as_ref().map(|l| l.name.clone());
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("levels").show(ui, |ui| {
             ui.set_width(width - 12.0);
             compact(ui);
-            ui.label(RichText::new(format!("In the game's order · {}", self.levels.len())).font(semibold(15.0)).color(LILAC));
+            ui.label(RichText::new(format!("In the game's order · {}", self.levels.len())).font(semibold(15.0)).color(p.ink_muted));
             for name in self.levels.iter().filter(|n| filter.is_empty() || n.to_lowercase().contains(&filter)) {
-                let active = current.as_deref() == Some(name.as_str());
-                let text = RichText::new(name).color(if active { ACCENT } else { MIST });
+                let active = current_name.as_deref() == Some(name.as_str());
+                let text = RichText::new(name).color(if active { p.accent } else { p.ink });
                 if ui.add(egui::Button::new(text).frame(false)).clicked() && !active {
                     clicked = Some(name.clone());
                 }
@@ -129,10 +131,11 @@ impl LevelBrowser {
     }
 
     fn tree(&mut self, ui: &mut egui::Ui) {
+        let p = current();
         let Some(Loaded { result: Ok(level), .. }) = &self.loaded else { return };
         let scene = &level.scene;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Scene").font(semibold(22.0)));
+            ui.label(RichText::new("Scene").font(semibold(22.0)).color(p.ink));
             ui.add_space(12.0);
             ui.add(egui::TextEdit::singleline(&mut self.node_filter).hint_text("Find objects").desired_width(220.0));
         });
@@ -155,7 +158,7 @@ impl LevelBrowser {
                     }
                 }
                 if !any {
-                    ui.label(RichText::new("Nothing by that name.").color(LILAC));
+                    ui.label(RichText::new("Nothing by that name.").color(p.ink_muted));
                 }
                 return;
             }
@@ -243,14 +246,15 @@ fn node_tag(node: &Node) -> String {
 
 /// One selectable row; returns whether it was clicked.
 fn node_row(ui: &mut egui::Ui, level: &Level, id: NodeId, selected: bool, reveal: bool) -> bool {
+    let p = current();
     let node = &level.scene.nodes[id];
     let title = node_title(level, id);
     let color = if selected {
-        ACCENT
+        p.accent
     } else if node.is_hidden() {
-        LILAC
+        p.ink_muted
     } else {
-        MIST
+        p.ink
     };
     let mut clicked = false;
     ui.horizontal(|ui| {
@@ -261,7 +265,7 @@ fn node_row(ui: &mut egui::Ui, level: &Level, id: NodeId, selected: bool, reveal
         clicked = r.clicked();
         let tag = node_tag(node);
         if !tag.is_empty() {
-            ui.label(RichText::new(tag).color(LILAC).font(body(13.0)));
+            ui.label(RichText::new(tag).color(p.ink_muted).font(body(13.0)));
         }
     });
     clicked
@@ -295,10 +299,11 @@ fn subtree(
     }
     state
         .show_header(ui, |ui| {
+            let p = current();
             if node_row(ui, level, id, selected == Some(id), reveal) {
                 *select = Some(id);
             }
-            ui.label(RichText::new(node.children.len().to_string()).color(LILAC.gamma_multiply(0.8)).font(body(13.0)));
+            ui.label(RichText::new(node.children.len().to_string()).color(p.ink_muted.gamma_multiply(0.8)).font(body(13.0)));
         })
         .body(|ui| {
             for &child in &node.children {
@@ -321,18 +326,20 @@ fn ancestors(scene: &r3_data::level::scene::Scene, id: NodeId) -> Vec<NodeId> {
 }
 
 fn fact(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
+    let p = current();
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(label).color(LILAC));
-        ui.label(value.into());
+        ui.label(RichText::new(label).color(p.ink_muted));
+        ui.label(RichText::new(value.into()).color(p.ink));
     });
 }
 
 /// Details of one object; returns the parent when its link was clicked.
 fn node_detail(ui: &mut egui::Ui, level: &Level, id: NodeId) -> Option<NodeId> {
+    let p = current();
     let node = &level.scene.nodes[id];
     let mut go_parent = None;
-    ui.label(RichText::new(node_title(level, id)).font(display(30.0)));
-    ui.label(RichText::new(node.kind.label()).color(ACCENT).font(semibold(16.0)));
+    ui.label(RichText::new(node_title(level, id)).font(display(30.0)).color(p.ink));
+    ui.label(RichText::new(node.kind.label()).color(p.accent).font(semibold(16.0)));
     ui.add_space(10.0);
     if let Some(c) = &node.character {
         let name = |n: &Option<String>| n.clone().unwrap_or_else(|| "—".to_owned());
@@ -363,16 +370,16 @@ fn node_detail(ui: &mut egui::Ui, level: &Level, id: NodeId) -> Option<NodeId> {
     }
     fact(ui, "Children", node.children.len().to_string());
     ui.add_space(10.0);
-    if let Some(p) = node.parent {
+    if let Some(parent_id) = node.parent {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("In").color(LILAC));
-            if ui.link(node_title(level, p)).clicked() {
-                go_parent = Some(p);
+            ui.label(RichText::new("In").color(p.ink_muted));
+            if ui.link(node_title(level, parent_id)).clicked() {
+                go_parent = Some(parent_id);
             }
         });
     }
     ui.add_space(14.0);
-    ui.label(RichText::new("For engine work").font(semibold(15.0)).color(LILAC));
+    ui.label(RichText::new("For engine work").font(semibold(15.0)).color(p.ink_muted));
     fact(ui, "Node", node.at.to_string());
     if let Some(d) = node.data {
         fact(ui, "Data", d.to_string());
@@ -382,9 +389,10 @@ fn node_detail(ui: &mut egui::Ui, level: &Level, id: NodeId) -> Option<NodeId> {
 }
 
 fn level_summary(ui: &mut egui::Ui, level: &Level) {
+    let p = current();
     let scene = &level.scene;
-    ui.label(RichText::new(&level.name).font(display(34.0)));
-    ui.label(RichText::new(format!("Built {}", level.header.timestamp)).color(LILAC).font(body(14.0)));
+    ui.label(RichText::new(&level.name).font(display(34.0)).color(p.ink));
+    ui.label(RichText::new(format!("Built {}", level.header.timestamp)).color(p.ink_muted).font(body(14.0)));
     ui.add_space(12.0);
     let geometry = scene.count(NodeKind::Ipo) + scene.count(NodeKind::Ipo2);
     let sectors = scene.roots.father_sector.map_or(0, |f| scene.nodes[f].children.len());
@@ -396,13 +404,13 @@ fn level_summary(ui: &mut egui::Ui, level: &Level) {
     let transit = if level.memory.has(FileId::Transit) { "yes" } else { "no (a level of its own)" };
     fact(ui, "Carries over from the previous level", transit);
     ui.add_space(16.0);
-    ui.label(RichText::new("Families").font(semibold(18.0)));
-    ui.label(RichText::new("The kinds of character in this level, with their number of states.").color(LILAC).font(body(14.0)));
+    ui.label(RichText::new("Families").font(semibold(18.0)).color(p.ink));
+    ui.label(RichText::new("The kinds of character in this level, with their number of states.").color(p.ink_muted).font(body(14.0)));
     ui.add_space(4.0);
     for f in &level.families {
         ui.horizontal(|ui| {
-            ui.label(f.name.clone().unwrap_or_else(|| format!("#{}", f.index)));
-            ui.label(RichText::new(format!("{} states", f.states)).color(LILAC).font(body(13.0)));
+            ui.label(RichText::new(f.name.clone().unwrap_or_else(|| format!("#{}", f.index))).color(p.ink));
+            ui.label(RichText::new(format!("{} states", f.states)).color(p.ink_muted).font(body(13.0)));
         });
     }
 }

@@ -750,4 +750,162 @@ mod tests {
         assert!(rust_px > 40_000, "expected burnt-orange iron rust detail, got {rust_px}");
         assert!(tilted_n > 120_000, "expected rich rivets, seams & hammer-peen normal relief, got {tilted_n}");
     }
+
+    #[test]
+    #[ignore]
+    fn swamp51_razoff_ball_shadow_diag() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "Swamp_51").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> crate::render::level::TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return crate::render::level::TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            crate::render::level::TextureLookup { source: None, images: None }
+        };
+        let mut data = crate::render::level::LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let world = r3_sim::World::new(&level, ai, &chars);
+        data.environment = crate::render::environment::Environment::new(&sectors);
+        data.lights = crate::render::lights::LevelLights::new_with_flames_and_lamps(&sectors, &data.flames, &data.hanging_lamps);
+        data.characters = crate::render::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+        data.world = Some(world);
+
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default())).expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: egui_wgpu::wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("device");
+        let fmt = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        let mat_names: Vec<String> = data
+            .materials
+            .iter()
+            .map(|m| {
+                m.layers
+                    .first()
+                    .and_then(|l| data.textures.get(l.texture))
+                    .map(|t| t.path.clone())
+                    .unwrap_or_else(|| "?".into())
+            })
+            .collect();
+        let mut scene = crate::render::LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+        scene.set_lights(&queue, true, crate::render::lights::MAX_SLOTS);
+        scene.set_character_ai(true);
+
+        // Render live Vulkan shots at BOTH mid-arena (`f=305`, matching user's screenshot!) and
+        // near-archway (`f=380`, exact apples-to-apples comparison with before-fix capture).
+        let save_dir = std::env::var_os("RH_VERIFY_RAZOFF_DIR").map(std::path::PathBuf::from);
+        if let Some(ref d) = save_dir {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let (w, h) = (1280u32, 720u32);
+        let color_tex = device.create_texture(&egui_wgpu::wgpu::TextureDescriptor {
+            label: Some("razoff shadow diag"),
+            size: egui_wgpu::wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: egui_wgpu::wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: egui_wgpu::wgpu::TextureUsages::RENDER_ATTACHMENT | egui_wgpu::wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        renderer.cancel_era_transition();
+        let empty_wi = crate::render::water::WaterInput::default();
+        let cam_user_angle = crate::render::FlyCamera::looking_at(Vec3::new(-9.5, -14.5, 4.2), Vec3::new(3.5, 8.0, 3.2));
+        let render_one = |renderer: &mut crate::render::Renderer, scene: &crate::render::LevelScene, cam_c: &crate::render::FlyCamera, t: f32, fname: Option<&str>| {
+            let mut u = crate::render::CameraUniform {
+                view_proj: cam_c.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                eye: [cam_c.position.x, cam_c.position.y, cam_c.position.z, 1.0],
+                time: [t, 0.0, 0.0, 0.0],
+                fog_color: [0.0; 4],
+                fog: [0.0; 4],
+                background: [0.0, 0.0, 0.0, 1.0],
+                clip: [0.0, 0.0, 0.0, -1.0],
+                wind: crate::render::wind::WindUniform::CALM,
+                water_boxes: [[0.0; 4]; 4],
+                water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
+            };
+            u.set_fog(scene.fog_at(cam_c.position));
+            let mut enc = device.create_command_encoder(&egui_wgpu::wgpu::CommandEncoderDescriptor { label: Some("diag") });
+            let pre = renderer.draw(&device, &queue, &mut enc, &color_view, (w, h), scene, &u, &empty_wi, crate::render::post::PostOverrides::default());
+            queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+            let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+            if let (Some(ref d), Some(name)) = (&save_dir, fname) {
+                let _ = crate::capture::save_png(&device, &queue, &color_tex, &d.join(name));
+            }
+        };
+
+        // Walk Rayman through the stone entrance archway (`y ≈ 36 -> 16 -> 0`) so Swamp_51's
+        // boss arena trigger fires cleanly and Razoff lands on the ball & swings around the arena!
+        for f in 0..388 {
+            if f == 2 {
+                if let Some(w) = scene.world_mut() {
+                    if let Some(mi) = w.main_actor {
+                        w.actors[mi].set_position(Vec3::new(0.0, 26.0, 1.0));
+                    }
+                }
+            } else if f == 30 {
+                if let Some(w) = scene.world_mut() {
+                    if let Some(mi) = w.main_actor {
+                        w.actors[mi].set_position(Vec3::new(0.0, 8.0, 1.0));
+                    }
+                }
+            } else if f == 60 {
+                if let Some(w) = scene.world_mut() {
+                    if let Some(mi) = w.main_actor {
+                        w.actors[mi].set_position(Vec3::new(-1.0, -6.0, 0.5));
+                    }
+                }
+            }
+            scene.update_characters(&device, &queue, 1.0 / 60.0, &cam_user_angle, false);
+            // Warm up point-light shadow cubemaps at frame 20 (while spo[6] is HIDDEN!) just like live gameplay!
+            if matches!(f, 20 | 21 | 22 | 305 | 306 | 307 | 308) {
+                let cam_side = crate::render::FlyCamera::looking_at(Vec3::new(-11.0, -10.0, 2.2), Vec3::new(6.0, 5.5, 2.8));
+                render_one(&mut renderer, &scene, &cam_side, f as f32 / 60.0, (f == 308).then_some("swamp51_boss_mid_after.png"));
+            }
+            if matches!(f, 381..=387) {
+                render_one(&mut renderer, &scene, &cam_user_angle, f as f32 / 60.0, (f == 387).then_some("swamp51_boss_ground_after.png"));
+            }
+        }
+        let sd = scene.static_draw_count();
+        let (ball_idx, ball_draw) = scene.draws[..sd]
+            .iter()
+            .enumerate()
+            .find(|(_, d)| mat_names.get(d.material).is_some_and(|t| t.contains("razoff_ball")))
+            .expect("static Razoff ball draw must exist");
+        eprintln!(
+            "verified static_draw[{ball_idx}] is_mover_shadow_draw={} verts={} lo=({:.2},{:.2},{:.2}) hi=({:.2},{:.2},{:.2})",
+            scene.is_mover_shadow_draw(ball_idx),
+            ball_draw.vertices.len(),
+            ball_draw.lo.x, ball_draw.lo.y, ball_draw.lo.z,
+            ball_draw.hi.x, ball_draw.hi.y, ball_draw.hi.z
+        );
+        assert!(scene.is_mover_shadow_draw(ball_idx), "Swamp_51 SPO[6] wrecking ball must be a live mover shadow caster!");
+        assert!(ball_draw.hi.z - ball_draw.lo.z > 24.0, "Swamp_51 SPO[6] AABB must cover both ball and 23m chain!");
+    }
 }

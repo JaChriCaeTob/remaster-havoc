@@ -86,6 +86,10 @@ pub fn squares_with_water(
         }
         let (mut a, mut b) = match s.look {
             TrailLook::Facing => (right * s.size, up * s.size),
+            TrailLook::FacingRotated => {
+                let (c, sn) = (s.axes[0].x, s.axes[0].y);
+                ((right * c - up * sn) * s.size, (right * sn + up * c) * s.size)
+            }
             TrailLook::Across => (s.axes[0] * s.size, s.axes[1] * s.size),
             TrailLook::Beam => {
                 let along = s.axes[0];

@@ -278,12 +278,13 @@ impl TextureViewer {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        let p = current();
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
 
         let visible = self.visible_items();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Textures").font(display(40.0)));
+            ui.label(egui::RichText::new("Textures").font(display(40.0)).color(p.ink));
             ui.add_space(24.0);
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("Filter by name").desired_width(260.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -301,11 +302,11 @@ impl TextureViewer {
         });
         let problems: Vec<&String> = self.assets.texts.errors.iter().chain(&self.assets.fonts.errors).collect();
         let (text, color) = match (&self.status, problems.first()) {
-            (Some(s), _) => (s.text.clone(), if s.error { BERRY } else { ACCENT }),
-            (None, Some(problem)) => (problem.to_string(), BERRY),
+            (Some(s), _) => (s.text.clone(), if s.error { p.berry } else { p.accent }),
+            (None, Some(problem)) => (problem.to_string(), p.berry),
             (None, None) => (
                 format!("Reworked textures replace the originals. Rework folder: {}", pretty_path(self.assets.rework.root())),
-                LILAC,
+                p.ink_muted,
             ),
         };
         ui.label(egui::RichText::new(text).color(color).font(body(14.0)));
@@ -342,6 +343,7 @@ impl TextureViewer {
     }
 
     fn collection_list(&mut self, ui: &mut egui::Ui, width: f32) {
+        let p = current();
         let mut clicked = None;
         egui::ScrollArea::vertical().id_salt("collections").show(ui, |ui| {
             ui.set_width(width - 12.0);
@@ -351,11 +353,11 @@ impl TextureViewer {
                     if group.is_some() {
                         ui.add_space(10.0);
                     }
-                    ui.label(egui::RichText::new(&c.group).font(semibold(15.0)).color(LILAC));
+                    ui.label(egui::RichText::new(&c.group).font(semibold(15.0)).color(p.ink_muted));
                     group = Some(&c.group);
                 }
                 let text = egui::RichText::new(format!("{}  {}", c.name, c.items.len()))
-                    .color(if ci == self.current { ACCENT } else { MIST });
+                    .color(if ci == self.current { p.accent } else { p.ink });
                 if ui.add(egui::Button::new(text).frame(false)).clicked() {
                     clicked = Some(ci);
                 }
@@ -384,12 +386,13 @@ impl TextureViewer {
     }
 
     fn tile(&mut self, ui: &mut egui::Ui, item: Item, cell: f32) {
+        let p = current();
         let key = Key { item, full: false, original: false };
         self.request(key);
         let selected = self.selected == Some(item);
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell, cell + 22.0), egui::Sense::click());
         let img_rect = egui::Rect::from_min_size(rect.min, Vec2::splat(cell));
-        let bg = if selected { ACCENT } else if resp.hovered() { DUSK_HI } else { DUSK };
+        let bg = if selected { p.accent } else if resp.hovered() { p.surface_hi } else { p.surface };
         let painter = ui.painter();
         painter.rect_filled(img_rect, 10.0, bg);
         if let Some((tex, info)) = self.images.get(&key) {
@@ -397,21 +400,21 @@ impl TextureViewer {
             checker(painter, r);
             painter.image(tex.id(), r, full_uv(), Color32::WHITE);
         } else if self.errors.contains_key(&key) {
-            painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "!", display(30.0), BERRY);
+            painter.text(img_rect.center(), egui::Align2::CENTER_CENTER, "!", display(30.0), p.berry);
         }
         let path = &self.entry(&item).path;
         let badge = match self.source(item) {
-            TextureSource::Reworked => Some(("reworked", ACCENT)),
-            TextureSource::Text => Some(("from text", MIST)),
-            TextureSource::Original => font_sheet(path).map(|_| ("font sheet", LILAC)),
+            TextureSource::Reworked => Some(("reworked", p.accent, p.on_accent)),
+            TextureSource::Text => Some(("from text", p.ink, p.bg)),
+            TextureSource::Original => font_sheet(path).map(|_| ("font sheet", p.ink_muted, p.bg)),
         };
-        if let Some((label, color)) = badge {
-            let galley = painter.layout_no_wrap(label.to_owned(), semibold(12.0), NIGHT);
+        if let Some((label, color, fg)) = badge {
+            let galley = painter.layout_no_wrap(label.to_owned(), semibold(12.0), fg);
             let size = galley.size() + Vec2::new(16.0, 6.0);
             // bottom left: titles keep their text at the top of the texture
             let r = egui::Rect::from_min_size(egui::pos2(img_rect.min.x + 8.0, img_rect.max.y - 8.0 - size.y), size);
             painter.rect_filled(r, 10.0, color);
-            painter.galley(r.min + Vec2::new(8.0, 3.0), galley, NIGHT);
+            painter.galley(r.min + Vec2::new(8.0, 3.0), galley, fg);
         }
         let name = self.entry(&item).name();
         painter.text(
@@ -419,7 +422,7 @@ impl TextureViewer {
             egui::Align2::LEFT_TOP,
             truncate(name.strip_suffix(".gf").unwrap_or(name), 17),
             body(13.0),
-            if selected { ACCENT } else { LILAC },
+            if selected { p.accent } else { p.ink_muted },
         );
         if resp.clicked() {
             self.selected = if selected { None } else { Some(item) };
@@ -427,11 +430,12 @@ impl TextureViewer {
     }
 
     fn detail(&mut self, ui: &mut egui::Ui, item: Item) {
+        let p = current();
         let entry = self.entry(&item).clone();
         let source = self.source(item);
         let rework_path = self.rework_path(item);
-        ui.label(egui::RichText::new(entry.name()).font(display(28.0)));
-        ui.label(egui::RichText::new(&entry.path).color(LILAC).font(body(14.0)));
+        ui.label(egui::RichText::new(entry.name()).font(display(28.0)).color(p.ink));
+        ui.label(egui::RichText::new(&entry.path).color(p.ink_muted).font(body(14.0)));
         ui.add_space(6.0);
         let replaced = match source {
             TextureSource::Reworked => Some("Reworked"),
@@ -481,21 +485,21 @@ impl TextureViewer {
                 }
             }
             (None, Some(e)) => {
-                ui.colored_label(BERRY, e);
+                ui.colored_label(p.berry, e);
             }
             _ => {
-                ui.label(egui::RichText::new("Decoding…").color(LILAC));
+                ui.label(egui::RichText::new("Decoding…").color(p.ink_muted));
             }
         }
         if let (TextureSource::Text, Some(def)) = (source, self.assets.texts.get(&entry.path)) {
             let font = self.assets.fonts.get(def.font);
             ui.label(
                 egui::RichText::new(format!("“{}” in the {} font", def.text.replace('\n', " "), def.font.label().to_lowercase()))
-                    .color(LILAC),
+                    .color(p.ink_muted),
             );
             if let crate::fonts::Source::File(path) = &font.source {
                 let shown = path.strip_prefix(self.assets.rework.root()).unwrap_or(path);
-                ui.label(egui::RichText::new(format!("Font file: {}", shown.display())).color(LILAC).font(body(13.0)));
+                ui.label(egui::RichText::new(format!("Font file: {}", shown.display())).color(p.ink_muted).font(body(13.0)));
             }
         }
         if let (TextureSource::Original, Some(role)) = (source, font_sheet(&entry.path)) {
@@ -504,7 +508,7 @@ impl TextureViewer {
                     "A bitmap font. The engine draws this text with the {} font instead; change it on the Fonts page.",
                     role.label().to_lowercase()
                 ))
-                .color(LILAC),
+                .color(p.ink_muted),
             );
         }
         ui.add_space(8.0);
@@ -522,7 +526,7 @@ impl TextureViewer {
         });
         if source != TextureSource::Text {
             let shown = rework_path.strip_prefix(self.assets.rework.root()).unwrap_or(&rework_path);
-            ui.label(egui::RichText::new(format!("Rework file: {}", shown.display())).color(LILAC).font(body(13.0)));
+            ui.label(egui::RichText::new(format!("Rework file: {}", shown.display())).color(p.ink_muted).font(body(13.0)));
         }
     }
 }
@@ -644,16 +648,18 @@ fn full_uv() -> egui::Rect {
 
 /// Checkerboard behind transparent images.
 fn checker(painter: &egui::Painter, rect: egui::Rect) {
+    let dark = is_dark();
+    let (a, b) = if dark { (Color32::from_gray(70), Color32::from_gray(95)) } else { (Color32::from_gray(208), Color32::from_gray(232)) };
     let n = 8.0;
     let step = (rect.width().max(rect.height()) / n).max(6.0);
-    painter.rect_filled(rect, 0.0, Color32::from_gray(70));
+    painter.rect_filled(rect, 0.0, a);
     let mut y = rect.min.y;
     let mut row = 0;
     while y < rect.max.y {
         let mut x = rect.min.x + if row % 2 == 0 { 0.0 } else { step };
         while x < rect.max.x {
             let r = egui::Rect::from_min_max(egui::pos2(x, y), egui::pos2((x + step).min(rect.max.x), (y + step).min(rect.max.y)));
-            painter.rect_filled(r, 0.0, Color32::from_gray(95));
+            painter.rect_filled(r, 0.0, b);
             x += step * 2.0;
         }
         y += step;

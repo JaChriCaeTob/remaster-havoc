@@ -192,7 +192,20 @@ impl World {
                 // CPA raycasts are front-face only so LOS rays from cliff-perched
                 // actors (e.g. `NIK_mChameleon` Matuvus in `moor_00`/`moor_30`)
                 // don't hit backfaces of overhanging rock shells.
-                let hit = self.collision.ray(from, from + along, true);
+                // While Rayman is actively climbing (`rule[48]`/`rule[69]`), his
+                // orientation fallback calls `GetCollisionVector` straight into the
+                // wall: prefer `CLIMBABLE_WALL` surfaces first so adjacent stone
+                // bevels/pillars never twist him off the climbable surface.
+                let hit = if name == "GetCollisionVector" && self.is_rayman_climbing(me) {
+                    self.collision
+                        .ray_where(from, from + along, true, |f| {
+                            f & surface::CLIMBABLE_WALL != 0 && f & surface::NO_COLLISION == 0
+                        })
+                        .filter(|h| h.normal.z.abs() < 0.92)
+                        .or_else(|| self.collision.ray(from, from + along, true))
+                } else {
+                    self.collision.ray(from, from + along, true)
+                };
                 Value::Vector(match (hit, name) {
                     (Some(h), "GetCollisionPoint") => h.point,
                     (Some(h), _) => h.normal,
@@ -221,17 +234,97 @@ impl World {
         let flag = |i: usize| args.get(i).is_some_and(|v| v.truthy());
         let mode = args.get(5).map_or(0, |v| v.int());
         let Some(main) = self.main_actor else { return };
+        if mode == 0 {
+            if self.is_rayman_climbing(main) {
+                self.pad.global = Vec3::ZERO;
+                self.pad.horizontal = 0.0;
+                self.pad.vertical = 0.0;
+                self.pad.force = 0.0;
+                self.pad.true_force = 0.0;
+            }
+            return;
+        }
         if mode == 2 {
-            // climbing wall mode (rule[48], rule[69]): stick up/down maps along
-            // the climbable surface's vertical axis (or slanted tangent on genuinely
-            // angled ropes/rigging like `Sea_10`'s ~19° ship shrouds where `n.z >= 0.12`),
-            // and stick left/right maps along the climb plane's horizontal right axis.
-            let [mut sx, sy] = self.input.stick;
+            // Climbing wall / ladder mode (`rule[48]`, `rule[69]`):
+            // Stick up/down ALWAYS moves along the climbing surface's true 3D
+            // tangent up vector (`Z - n*(Z·n)`), and stick left/right ALWAYS moves
+            // strictly along the climbing surface's horizontal tangent (`(-n) × up`),
+            // NEVER camera-relative perpendicular off the wall.
+            let [mut sx, mut sy] = self.input.stick;
             let narrow_ladder = self.actors[main]
                 .mind
                 .as_ref()
                 .and_then(|m| m.vars.get(111))
                 .is_some_and(|v| v.truthy());
+            let top_vault_allowed = self.actors[main]
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(112))
+                .is_some_and(|v| v.truthy());
+            let climb_normal = self.actors[main]
+                .motion
+                .report
+                .wall
+                .filter(|w| w.flags & surface::CLIMBABLE_WALL != 0 && w.normal.z.abs() < 0.92)
+                .map(|w| w.normal.normalize_or_zero())
+                .filter(|&n| n.length_squared() > 0.5)
+                .or_else(|| {
+                    // If `report.wall` transiently drops while crossing a convex
+                    // crease between angled climbable triangles, probe along the
+                    // tracked climb normal (or current facing) into the surface.
+                    let pos = self.actors[main].position();
+                    let up = self.actors[main].transform.z_axis.truncate().normalize_or(Vec3::Z);
+                    let into = self.climb_wall_normal.map_or_else(|| self.actors[main].sighting(), |n| -n);
+                    self.collision
+                        .ray_where(pos + up, pos + up + into * 2.5, true, |f| {
+                            f & surface::CLIMBABLE_WALL != 0 && f & surface::NO_COLLISION == 0
+                        })
+                        .filter(|h| h.normal.z.abs() < 0.92 && h.normal.dot(into) < -0.25)
+                        .map(|h| h.normal.normalize_or_zero())
+                        .filter(|&n| n.length_squared() > 0.5)
+                });
+            if let Some(n) = climb_normal {
+                self.climb_wall_normal = Some(n);
+            }
+            let eff_normal = climb_normal
+                .or(self.climb_wall_normal)
+                .or_else(|| {
+                    let f = self.actors[main].sighting().normalize_or_zero();
+                    (f.length_squared() > 0.5).then_some(-f)
+                });
+            let (up, right, n_for_probes) = if let Some(n) = eff_normal {
+                // Full 3D wall tangent basis: both `up` and `right` are strictly
+                // orthogonal to `n` so climbing up, down, left, right, or diagonally
+                // on vertical, slanted (`Sea_10`/`Mount_50`/`wood_19`), or overhanging
+                // (`Tower_10`/`Knaar_30`) surfaces never peels Rayman off the wall.
+                let up = (Vec3::Z - n * Vec3::Z.dot(n)).normalize_or(Vec3::Z);
+                let right = (-n).cross(up).normalize_or(Vec3::X);
+                (up, right, Some(n))
+            } else {
+                let up = self.actors[main].transform.z_axis.truncate().normalize_or(Vec3::Z);
+                let facing = self.actors[main].sighting();
+                let right = facing.cross(up).normalize_or(Vec3::new(facing.y, -facing.x, 0.0).normalize_or(Vec3::X));
+                (up, right, None)
+            };
+            // On any solid wall (including edge-on corridor cameras like `Knaar_30`),
+            // the camera sits on the playable front side (`(cam - ray)·n > 0`), so
+            // `right = (-n) × up` mathematically moves screen-right in perspective.
+            // Only flip horizontal direction when the camera is physically behind a
+            // thin transparent/double-sided climbable fence/net looking at Rayman's
+            // face (`view_dir · (-n_horiz) < -0.35`).
+            if let (Some(n), Some((cam_pos, cam_fwd))) = (n_for_probes, self.active_view_camera()) {
+                let ray_pos = self.actors[main].position();
+                let to_ray = Vec3::new(ray_pos.x - cam_pos.x, ray_pos.y - cam_pos.y, 0.0);
+                let view_dir = if to_ray.length_squared() > 0.25 {
+                    to_ray.normalize()
+                } else {
+                    Vec3::new(cam_fwd.x, cam_fwd.y, 0.0).normalize_or(Vec3::Y)
+                };
+                let into_horiz = Vec3::new(-n.x, -n.y, 0.0).normalize_or_zero();
+                if into_horiz != Vec3::ZERO && view_dir.dot(into_horiz) < -0.35 {
+                    sx = -sx;
+                }
+            }
             if narrow_ladder && sy.abs() > 0.25 {
                 // On narrow vertical ladders (`Boolean_111 == 1`), `rule[69]`
                 // zeroes `Vector_22.x` AFTER normalizing `PadGlobalVector`,
@@ -239,46 +332,31 @@ impl World {
                 // thumbstick) to drop `|Vector_22.z|` below the `3.0` deadzone
                 // and stall Rayman dead. Project onto vertical here instead.
                 sx = 0.0;
-            }
-            let climb_normal = self.actors[main]
-                .motion
-                .report
-                .wall
-                .filter(|w| w.flags & r3_data::level::collision::flags::CLIMBABLE_WALL != 0)
-                .map(|w| w.normal.normalize_or_zero())
-                .filter(|&n| n.length_squared() > 0.5)
-                .or_else(|| {
-                    // If `report.wall` transiently drops while crossing a convex
-                    // crease between angled climbable triangles, probe along
-                    // Rayman's current climb facing into the surface.
+            } else if !narrow_ladder && sx.abs() > 0.20 && sy.abs() > 0.20 && self.collision.triangle_count() > 0 {
+                // Same boundary diagonal-stall fix for wide climbing walls (`rule[48]`):
+                // `macro@fix:0x111604` zeroes the blocked component AFTER normalizing
+                // `Vector_22` to `4.2`, dropping 45° inputs to `4.2/sqrt(2) = 2.97 < 3.0`
+                // and freezing Rayman dead at edges instead of sliding smoothly along them.
+                if let Some(n) = n_for_probes {
                     let pos = self.actors[main].position();
-                    let up = self.actors[main].transform.z_axis.truncate().normalize_or(Vec3::Z);
-                    let into = self.actors[main].sighting();
-                    self.collision
-                        .ray_where(pos + up, pos + up + into * 3.0, true, |f| {
-                            f & r3_data::level::collision::flags::CLIMBABLE_WALL != 0
-                        })
-                        .map(|h| h.normal.normalize_or_zero())
-                        .filter(|&n| n.length_squared() > 0.5)
-                });
-            let (up, right) = if let Some(n) = climb_normal {
-                // Only tilt `up` along the surface normal on genuinely angled rigging
-                // (`n.z >= 0.12`, e.g. `Sea_10` shrouds); on vertical or slightly
-                // overhanging walls (`n.z < 0.12`, e.g. `Fact_22`), keep `up = Vec3::Z`
-                // so climbing up never fights the `-1.0` wall-stick push in `rule[48]`.
-                let up = if n.z >= 0.12 {
-                    (Vec3::Z - n * Vec3::Z.dot(n)).normalize_or(Vec3::Z)
-                } else {
-                    Vec3::Z
-                };
-                let right = (-n).cross(up).normalize_or(Vec3::X);
-                (up, right)
-            } else {
-                let up = self.actors[main].transform.z_axis.truncate().normalize_or(Vec3::Z);
-                let facing = self.actors[main].sighting();
-                let right = facing.cross(up).normalize_or(Vec3::new(facing.y, -facing.x, 0.0).normalize_or(Vec3::X));
-                (up, right)
-            };
+                    let has_climb = |off: Vec3| {
+                        let from = pos + off + n * 2.0;
+                        let to = from - n * 5.0;
+                        self.collision
+                            .ray_where(from, to, true, |f| f & surface::CLIMBABLE_WALL != 0 && f & surface::NO_COLLISION == 0)
+                            .is_some()
+                    };
+                    if sx > 0.0 && !has_climb(right * 1.0 + up * 1.0) {
+                        sx = 0.0;
+                    } else if sx < 0.0 && !has_climb(-right * 1.0 + up * 1.0) {
+                        sx = 0.0;
+                    } else if sy > 0.0 && !top_vault_allowed && !has_climb(up * 2.5) {
+                        sy = 0.0;
+                    } else if sy < 0.0 && !has_climb(-up * 0.5) {
+                        sy = 0.0;
+                    }
+                }
+            }
             let mag = (sx * sx + sy * sy).sqrt().min(1.0);
             if mag > 0.20 {
                 // Both `rule[48]` and `rule[69]` discard `GetVectorNorm(Vector_22) < 3.0`
@@ -289,6 +367,8 @@ impl World {
                 self.pad.force = eff_force;
                 self.pad.true_force = eff_force;
             }
+            self.pad.horizontal = sx * 100.0;
+            self.pad.vertical = sy * 100.0;
             self.pad.global = (right * sx + up * sy) * 100.0;
             return;
         }

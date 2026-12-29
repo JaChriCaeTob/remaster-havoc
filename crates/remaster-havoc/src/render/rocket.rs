@@ -1274,7 +1274,12 @@ pub(super) fn try_build_shock_rocket_rework(
     }
     let skin_f0 = find_rocket_flight_skin_f0(mesh_ptr, bones, characters)?;
     let material = register_rocket_material(scene);
-    Some(build_shock_rocket_geometry(material, &skin_f0))
+    let haze_material = super::heat_haze::register_heat_haze_material(
+        scene,
+        super::heat_haze::ROCKET_IDLE_HEAT_HAZE_LOOK,
+        true,
+    );
+    Some(build_shock_rocket_geometry(material, Some(haze_material), &skin_f0))
 }
 
 // =============================================================================
@@ -1642,23 +1647,68 @@ pub(super) fn try_build_cutscene_rocket_rework(
         }
     }
 
+    let mut parts = vec![ReworkedCharPart {
+        material,
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        unlit_additive: false,
+        corners,
+        is_liquid_glass: false,
+    }];
+
+    // Attach a compact 3D optical heat-haze exhaust shimmer directly behind the rear
+    // exhaust bell & plug cone (`s134_upper`, slot 134) so both the first-pickup
+    // transformation cutscene and Dev Playground showcase shimmer behind the hot bell.
+    if kind == CutscenePartKind::Upper {
+        let haze_mat = super::heat_haze::register_heat_haze_material(
+            scene,
+            super::heat_haze::ROCKET_IDLE_HEAT_HAZE_LOOK,
+            true,
+        );
+        let mut haze_corners = Vec::with_capacity(420);
+        super::heat_haze::append_rocket_exhaust_plume(
+            &mut vertices,
+            &mut normals,
+            None,
+            &mut haze_corners,
+            0,
+            [0.0, 0.0],
+            0.370,
+            1.24,
+            0.26,
+            14,
+            8,
+            to_local,
+            nrm_mat,
+        );
+        parts.push(ReworkedCharPart {
+            material: haze_mat,
+            diffuse: [1.0, 1.0, 1.0, 0.90],
+            ambient: [0.0; 4],
+            unlit_additive: true,
+            corners: haze_corners,
+            is_liquid_glass: false,
+        });
+    }
+
     Some(ReworkedCharacterMesh {
         vertices,
         normals,
         weights: Vec::new(),
-        parts: vec![ReworkedCharPart {
-            material,
-            diffuse: [1.0, 1.0, 1.0, 1.0],
-            ambient: [0.0; 4],
-            unlit_additive: false,
-            corners,
-            is_liquid_glass: false,
-        }],
+        parts,
     })
 }
 
-/// Core Shock Rocket geometry & exact rigid 4-bone skinning builder.
-fn build_shock_rocket_geometry(material: usize, skin_f0: &[Mat4; 4]) -> ReworkedCharacterMesh {
+/// Core Shock Rocket geometry & exact rigid 4-bone skinning builder, with an optional
+/// second refractive Stage-2 `HeatHaze` part rigged behind the main rear exhaust bell
+/// (`bone 0`) and all 3 booster pod micro-nozzles (`bones 1..=3`) so optical heat shimmer
+/// stays locked to the exhaust in EVERY state (docked on Rayman's hand, aiming, flying,
+/// and Dev Playground).
+fn build_shock_rocket_geometry(
+    material: usize,
+    haze_material: Option<usize>,
+    skin_f0: &[Mat4; 4],
+) -> ReworkedCharacterMesh {
     let parsed = parse_rocket_obj();
 
     let inv_pos: [Mat4; 4] = std::array::from_fn(|b| skin_f0[b].inverse());
@@ -1699,18 +1749,73 @@ fn build_shock_rocket_geometry(material: usize, skin_f0: &[Mat4; 4]) -> Reworked
         }
     }
 
+    let mut parts = vec![ReworkedCharPart {
+        material,
+        diffuse: [1.0, 1.0, 1.0, 1.0],
+        ambient: [0.0; 4],
+        unlit_additive: false,
+        corners,
+        is_liquid_glass: false,
+    }];
+
+    if let Some(haze_mat) = haze_material {
+        let mut haze_corners = Vec::with_capacity(1800);
+        // 1. Primary rear exhaust bell optical heat-haze plume (rigidly rigged to `bone 0`,
+        //    starting snugly inside the concave nozzle lip at `y = +0.375` -> `+1.44`).
+        super::heat_haze::append_rocket_exhaust_plume(
+            &mut vertices,
+            &mut normals,
+            Some(&mut weights),
+            &mut haze_corners,
+            0,
+            [0.0, HULL_CZ],
+            0.375,
+            1.44,
+            0.31,
+            16,
+            10,
+            inv_pos[0],
+            inv_nrm[0],
+        );
+        // 2. Three subtle booster-pod micro-nozzle exhaust plumes (rigidly rigged to `bones 1, 2, 3`).
+        for bone in 1u8..=3 {
+            let pod_to_asm = Mat4::from_translation(Vec3::new(0.0, 0.0, HULL_CZ))
+                * Mat4::from_rotation_y(PartKind::pod_angle_deg(bone).to_radians())
+                * Mat4::from_translation(Vec3::new(0.0, 0.0, POD_RADIUS))
+                * Mat4::from_rotation_x(POD_TILT_DEG.to_radians());
+            let pod_xf = inv_pos[bone as usize] * pod_to_asm;
+            let pod_nrm = Mat3::from_mat4(pod_xf).inverse().transpose();
+            super::heat_haze::append_rocket_exhaust_plume(
+                &mut vertices,
+                &mut normals,
+                Some(&mut weights),
+                &mut haze_corners,
+                bone,
+                [0.0, 0.0],
+                0.305,
+                0.80,
+                0.105,
+                10,
+                6,
+                pod_xf,
+                pod_nrm,
+            );
+        }
+        parts.push(ReworkedCharPart {
+            material: haze_mat,
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.0; 4],
+            unlit_additive: true,
+            corners: haze_corners,
+            is_liquid_glass: false,
+        });
+    }
+
     ReworkedCharacterMesh {
         vertices,
         normals,
         weights,
-        parts: vec![ReworkedCharPart {
-            material,
-            diffuse: [1.0, 1.0, 1.0, 1.0],
-            ambient: [0.0; 4],
-            unlit_additive: false,
-            corners,
-            is_liquid_glass: false,
-        }],
+        parts,
     }
 }
 
@@ -1720,11 +1825,13 @@ mod tests {
 
     #[test]
     fn sculta_rocket_parses_lean_and_maps_all_four_bones_in_one_draw() {
-        let rw = build_shock_rocket_geometry(0, &[Mat4::IDENTITY; 4]);
+        let rw = build_shock_rocket_geometry(0, Some(1), &[Mat4::IDENTITY; 4]);
 
-        assert_eq!(rw.parts.len(), 1, "Shock Rocket must batch into ONE single opaque draw call");
+        assert_eq!(rw.parts.len(), 2, "Shock Rocket must batch into 1 opaque PBR body draw + 1 optical heat-haze exhaust draw");
         let tri_count = rw.parts[0].corners.len() / 3;
         assert!((2000..=3000).contains(&tri_count), "expected lean ~2,500-tri rocket, got {tri_count}");
+        let haze_tris = rw.parts[1].corners.len() / 3;
+        assert!((300..=800).contains(&haze_tris), "expected lean optical heat-haze exhaust plumes, got {haze_tris}");
         assert_eq!(rw.vertices.len(), rw.normals.len());
         assert_eq!(rw.vertices.len(), rw.weights.len());
 
@@ -1744,9 +1851,9 @@ mod tests {
         for (b, &cnt) in bone_counts.iter().enumerate() {
             assert!(cnt > 100, "bone {b} must be populated, got {cnt} verts");
         }
-        // Bounding box matches assembled Rayman 3 Shock Rocket flight proportions.
+        // Bounding box matches assembled Rayman 3 Shock Rocket flight proportions + rear exhaust haze plume.
         assert!(lo.x < -0.45 && hi.x > 0.45, "x bounds: {}..{}", lo.x, hi.x);
-        assert!(lo.y < -0.54 && hi.y > 0.36, "y bounds: {}..{}", lo.y, hi.y);
+        assert!(lo.y < -0.54 && hi.y > 1.35, "y bounds: {}..{}", lo.y, hi.y);
         assert!(lo.z < -0.30 && hi.z > 0.58, "z bounds: {}..{}", lo.z, hi.z);
     }
 
@@ -1855,13 +1962,18 @@ mod tests {
         let (v_modern, d_modern) = cs.pose(&rt, Vec3::new(0.0, 3.0, 0.5), Vec3::Z, true, 0.0);
         let (v_classic, d_classic) = cs.pose(&rt, Vec3::new(0.0, 3.0, 0.5), Vec3::Z, false, 0.0);
 
-        assert_eq!(d_modern.len(), 1, "Modern Shock Rocket must draw in 1 single opaque draw call");
-        assert_eq!(v_modern.len() / 3, 2500, "Modern Shock Rocket must emit all 2,500 triangulated Sculta faces");
+        assert_eq!(d_modern.len(), 2, "Modern Shock Rocket must draw in 1 opaque PBR body draw + 1 optical heat-haze exhaust draw");
+        assert_eq!(d_modern[0].vertices.len() / 3, 2500, "Modern Shock Rocket body must emit all 2,500 triangulated Sculta faces");
         let mat = &scene.materials[d_modern[0].material];
         assert_eq!(mat.layers.len(), 2);
         assert!(mat.pbr_character().is_some());
         assert_eq!(scene.textures[mat.layers[0].texture].data.alpha, AlphaUse::None);
         assert_eq!(super::super::level::blend_of(mat, &scene.textures, true), super::super::Blend::Opaque);
+        let haze_mat = &scene.materials[d_modern[1].material];
+        assert!(
+            matches!(haze_mat.modern, Some(ModernLook::HeatHaze(h)) if h.mode == 1),
+            "Shock Rocket exhaust shimmer draw must use HeatHaze mode 1"
+        );
         assert_eq!(v_classic.len() / 3, 360, "Classic 2003 Shock Rocket must stay on original 360-tri mesh");
         assert_eq!(d_classic.len(), 1);
 
@@ -1882,18 +1994,23 @@ mod tests {
                 None,
             );
             let (vf, df) = cs.pose(&rt, Vec3::new(0.0, 3.0, 0.5), Vec3::Z, true, 0.0);
-            assert_eq!(df.len(), 1);
+            assert_eq!(df.len(), 2);
             assert_eq!(vf.len(), v_modern.len());
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for v in &vf {
+            let mut body_lo = Vec3::splat(f32::INFINITY);
+            let mut body_hi = Vec3::splat(f32::NEG_INFINITY);
+            for v in &vf[df[0].vertices.start as usize..df[0].vertices.end as usize] {
                 let p = Vec3::from(v.position);
-                lo = lo.min(p);
-                hi = hi.max(p);
+                body_lo = body_lo.min(p);
+                body_hi = body_hi.max(p);
             }
-            assert!(lo.x > -0.75 && hi.x < 0.75, "frame {f} detached X: {}..{}", lo.x, hi.x);
-            assert!(lo.y > -0.75 && hi.y < 0.65, "frame {f} detached Y: {}..{}", lo.y, hi.y);
-            assert!(lo.z > -0.55 && hi.z < 0.85, "frame {f} detached Z: {}..{}", lo.z, hi.z);
+            assert!(body_lo.x > -0.75 && body_hi.x < 0.75, "frame {f} detached X: {}..{}", body_lo.x, body_hi.x);
+            assert!(body_lo.y > -0.75 && body_hi.y < 0.65, "frame {f} detached Y: {}..{}", body_lo.y, body_hi.y);
+            assert!(body_lo.z > -0.55 && body_hi.z < 0.85, "frame {f} detached Z: {}..{}", body_lo.z, body_hi.z);
+            let mut haze_hi_y = f32::NEG_INFINITY;
+            for v in &vf[df[1].vertices.start as usize..df[1].vertices.end as usize] {
+                haze_hi_y = haze_hi_y.max(v.position[1]);
+            }
+            assert!(haze_hi_y > 1.10 && haze_hi_y < 1.85, "frame {f} exhaust heat-haze must trail aft behind nozzle (hi_y={haze_hi_y})");
         }
     }
 

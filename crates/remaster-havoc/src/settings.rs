@@ -497,6 +497,10 @@ pub struct Display {
     pub vsync: bool,
     /// Size of menus and text relative to the default.
     pub ui_scale: f32,
+    /// UI color theme (`system`, `light`, or `dark`). `system` follows OS dark mode
+    /// and defaults to Light when the OS does not specify a dark preference.
+    #[serde(default)]
+    pub theme: ThemeMode,
     /// Classic 2003 graphics preset: switches off all modern shaders,
     /// dynamic point lights, character shadow maps, tessellation, and post-FX
     /// at once (toggled anytime in-game with `F1`) without forgetting the
@@ -549,6 +553,38 @@ pub struct Display {
     /// on polished stone, marble, wet surfaces, ice, metal, and puddles at any angle.
     #[serde(default)]
     pub rt_reflections: bool,
+}
+
+/// User interface color theme mode for menus and dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// Follow the OS/desktop preference; defaults to Light when unspecified.
+    #[default]
+    System,
+    /// Light theme.
+    Light,
+    /// Dark theme.
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn from_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" | "auto" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
 }
 
 /// Active per-feature experimental Ray Tracing toggles (all off in Classic 2003 mode).
@@ -878,6 +914,7 @@ impl Default for Display {
             fullscreen: false,
             vsync: true,
             ui_scale: 1.0,
+            theme: ThemeMode::default(),
             classic_graphics: false,
             hud_style: HudStyle::Auto,
             modern_materials: true,
@@ -1172,5 +1209,35 @@ dlss = "dlaa"
         assert_eq!(decoded.display.render_scale, 0.50);
         assert_eq!(decoded.mouse.sensitivity, 3.0);
         assert_eq!(decoded.controller.rumble_strength, 0.0);
+    }
+
+    #[test]
+    fn theme_mode_defaults_to_system_and_round_trips_toml() {
+        let def = Settings::default();
+        assert_eq!(def.display.theme, ThemeMode::System);
+
+        // Existing settings.toml without `theme` must load cleanly as `System`.
+        let legacy = "[display]\nfullscreen = false\nvsync = true\n";
+        let parsed: Settings = toml::from_str(legacy).expect("legacy settings.toml without theme must load");
+        assert_eq!(parsed.display.theme, ThemeMode::System);
+
+        for (mode, expected_toml) in [
+            (ThemeMode::System, "theme = \"system\""),
+            (ThemeMode::Light, "theme = \"light\""),
+            (ThemeMode::Dark, "theme = \"dark\""),
+        ] {
+            let mut s = Settings::default();
+            s.display.theme = mode;
+            let encoded = toml::to_string_pretty(&s).unwrap();
+            assert!(encoded.contains(expected_toml), "expected {expected_toml} in:\n{encoded}");
+            let decoded: Settings = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.display.theme, mode);
+        }
+
+        assert_eq!(ThemeMode::from_cli("system"), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::from_cli("auto"), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::from_cli("light"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::from_cli("dark"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::from_cli("invalid"), None);
     }
 }

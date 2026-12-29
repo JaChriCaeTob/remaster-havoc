@@ -1238,9 +1238,36 @@ impl World {
                 let from_climb = prev
                     .and_then(|r| self.ai.behavior_ref(r))
                     .is_some_and(|b| !b.reflex && matches!(b.index, 48 | 69));
+                let to_climb = next
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && matches!(b.index, 48 | 69));
                 let to_mantle = next
                     .and_then(|r| self.ai.behavior_ref(r))
                     .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 3 | 17 | 18));
+                if to_climb {
+                    self.climb_jump_cooldown = 0.0;
+                    self.climb_jump_wall_normal = None;
+                    self.climb_wall_normal = self.actors[a]
+                        .motion
+                        .report
+                        .wall
+                        .filter(|w| w.flags & r3_data::level::collision::flags::CLIMBABLE_WALL != 0 && w.normal.z.abs() < 0.92)
+                        .map(|w| w.normal.normalize_or_zero())
+                        .filter(|&n| n.length_squared() > 0.5)
+                        .or_else(|| {
+                            let f = self.actors[a].sighting().normalize_or_zero();
+                            (f.length_squared() > 0.5).then_some(-f)
+                        });
+                } else if from_climb {
+                    if to_mantle {
+                        self.climb_jump_wall_normal = self.climb_wall_normal.or_else(|| {
+                            let f = self.actors[a].sighting().normalize_or_zero();
+                            (f.length_squared() > 0.5).then_some(-f)
+                        });
+                        self.climb_jump_cooldown = 0.30;
+                    }
+                    self.climb_wall_normal = None;
+                }
                 if from_climb && to_mantle {
                     let f = self.actors[a].sighting();
                     let dir = Vec3::new(f.x, f.y, 0.0).normalize_or_zero();

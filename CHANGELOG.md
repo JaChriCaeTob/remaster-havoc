@@ -2,6 +2,28 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.12.0] — 2026-12-29 — Optical Heat Haze, Climbing & Audio Overhauls, Directional Fire/Steam Fix, Lens Flares, Adaptive Theme & AppImageUpdate
+
+### Added
+- **Physical 3D Optical Heat Haze (`heat_haze.rs`, `crystal.wgsl` Mode 8, Stage 3 `level heat haze`)** — Seamless, depth-tested convective Schlieren air-index refraction with zero quad seams or milky wash across three thermal sources:
+  - **Factory Molten Lava Pools & Pour Streams (`Fact_22`, `Fact_34`, `Fact_40`, `Fact_50`, `Fact_55` + all lava levels):** Triangle-fitted rising vertical cross-curtains, overhead convective canopies, curved ribbons hugging parabolic lava pour spouts, and SPO-attached rising lava haze (`Fact_22`).
+  - **Fixed Directional Fire Jets (`LaunchAGO(10010)` `ago_steamfire`):** Soft rising radial shimmer puffs crowning directional flamethrowers (`ODA_mKnaarFire`, `SET_mTwinBF`, `NIN_m_NewStic`, `Mic_mRayKart`) while keeping white steam (`ago_steam2`) and dark smoke (`ago_blacksmoke`) crisp and haze-free.
+  - **Shock Rocket Exhaust Plumes (Flying & Non-Flying):** Smooth closed 3D aerodynamic exhaust shimmer sheaths rigged directly onto the Shock Rocket's rear nozzle bell & booster pods (visible both while docked/held on Rayman's hand, aiming, in cutscenes, and in Dev Playground) plus a boosted trailing afterburner wake during flight (`YAM_Poing.rule[4]`).
+- **Adaptive System / Light / Dark UI Theme (`ui/theme.rs`, `settings.rs`)** — Automatically follows OS dark/light preference and defaults cleanly to Light mode when the OS does not specify dark mode (with instant manual `System` / `Light` / `Dark` switcher in Display Settings and `recomplauncher.json`).
+- **AppImageUpdate Delta Updates (`packaging/package-appimage.sh`, `.github/workflows/release.yml`)** — Embeds GitHub Releases `.upd_info` via `appimagetool -u` and publishes matching `.AppImage.zsync` delta sidecars alongside every Linux AppImage release.
+
+### Improved
+- **Full-Resolution Cinematic Lens Flares (`flame.wgsl`, `flame.rs`)** — Replaced chunky low-res flare artifacts with crisp full-resolution optical star bursts, subtle anamorphic streaks, and chromatic aperture ghosts scaled smoothly by light-source color and distance.
+- **Gamewide Climbing Physics Overhaul (`r3-sim/src/dynamics.rs`, `physics.rs`, `world.rs`)** — Reworked climbable wall attachment, convex corner wrapping, and surface-tangent left/right steering across every climbable wall in the campaign so Rayman never sticks in mid-air, glides off walls, or peels off when steering along curved/angled climbing surfaces.
+- **Complete Audio Engine Overhaul (`audio.rs`, `r3-data/src/sound.rs`, `r3-sim/src/sound.rs`)** — Fixed missing gameplay SFX (gem collection, powerup suit expiration jingles), eliminated runaway voice/banter spamming (Teensie cage *"Hilfe!"* calls and Knaaren creature barks), honored `RandRes` empty-weight silence and semaphores, and hardened voice priority/eviction so 2D HUD SFX and looping cues play reliably at every volume level.
+
+### Fixed
+- **Directional `LaunchAGO(10010)` Fire, Steam & Smoke Jets (`r3-sim/src/effects.rs`, `render/effects.rs`)** — Matched `Rayman3.exe` (`0x4a8680` / `0x4a8850` / `0x4a8930`) emitter axes and spawn directions so wall-mouth flamethrowers (`Knaar_30`), factory steam pipes (`Fact_34`), and vehicle/boss jets fire straight out of their nozzles at the exact authored angle.
+- **False Water/Acid Splashes on Dry Stone Gamewide (`water_activity.rs`, `render/level.rs`)** — Occludes buried water/acid sheets running beneath opaque upward-facing static floors (such as `Knaar_30`'s stone walkway beside the acid pool) and gates splashes/ripples on dry static terrain & dynamic platforms while keeping open pools, shallow twilight ponds (`Intro_10`), and deadly swamp/acid hazards splashing accurately.
+- **Count Razoff Wrecking Ball & Moving-SPO Shadows (`light_pass.rs`, `shadow_map.rs`, `razoff_ball.rs`)** — Fixed missing real-time shadows on Count Razoff's wrecking ball and script-moved SPOs in the dungeon arena.
+
+---
+
 ## [1.11.0] — 2026-12-29 — 25 Remastered Enemy Gear, Gunships, Boss Machines, Critters & VFX Shaders, Async Startup & Cutscene Airship Fix
 
 ### Added

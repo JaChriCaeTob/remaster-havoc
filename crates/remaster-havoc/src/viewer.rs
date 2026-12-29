@@ -35,7 +35,7 @@ use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
 use crate::settings::{
     AudioSettings, BindAction, BindKey, Display, DlssMode, FpsCap, GraphicsQuality, KeyBindings, Language, LightShadows, MouseSettings,
-    Settings,
+    Settings, ThemeMode,
 };
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
@@ -1187,10 +1187,14 @@ impl LevelView {
                     })
                 });
             if let (Some(audio), Some(world)) = (&mut self.audio, scene.world_mut()) {
-                audio.set_user_settings(audio_settings);
+                let mut eff_audio = audio_settings;
+                if self.active_video.is_some() {
+                    eff_audio.muted = true;
+                }
+                audio.set_user_settings(eff_audio);
                 audio.set_environment(env_audio);
                 audio.set_player_water_state(player_in_water, player_water_deep);
-                audio.update(world, self.camera.position, self.camera.right(), self.skipping_cutscene);
+                audio.update(world, self.camera.position, self.camera.right(), fast_forward);
             }
             let mut start_videos: Option<(Vec<VideoRequest>, Option<ViewAction>, usize)> = None;
             if std::mem::take(&mut self.pending_dev_stat_popups) {
@@ -1339,8 +1343,16 @@ impl LevelView {
                     }
                 }
                 if let Some(player) = opened {
-                    // Stop level audio so Bink FMV audio plays cleanly with zero overlap.
-                    self.audio = None;
+                    // For level-transition FMVs, drop level audio cleanly; for inline
+                    // mid-level FMVs (`after_action.is_none()`), keep `AudioEngine` alive
+                    // and mute it during playback so level audio resumes automatically.
+                    if after_action.is_some() {
+                        self.audio = None;
+                    } else if let Some(audio) = &mut self.audio {
+                        let mut muted = audio_settings;
+                        muted.muted = true;
+                        audio.set_user_settings(muted);
+                    }
                     let now = Instant::now();
                     self.active_video = Some(ActiveVideo {
                         player,
@@ -3127,9 +3139,10 @@ impl LevelView {
         pad: GamepadFrame,
         _controller_name: Option<&str>,
     ) -> (Option<ViewAction>, bool) {
+        let p = current();
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
-        painter.rect_filled(screen, 0.0, NIGHT_DEEP.gamma_multiply(0.66));
+        painter.rect_filled(screen, 0.0, p.scrim_color());
 
         let (fails, full_score) = self
             .scene()
@@ -3167,19 +3180,19 @@ impl LevelView {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
-                    .fill(NIGHT.gamma_multiply(0.96))
-                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.75)))
+                    .fill(p.modal_fill())
+                    .stroke(egui::Stroke::new(1.5, p.accent.gamma_multiply(0.75)))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(28, 24))
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("Skip Teensie Highway?").font(display(34.0)).color(MIST));
+                            ui.label(egui::RichText::new("Skip Teensie Highway?").font(display(34.0)).color(p.ink));
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(format!("You've wiped out {fails} times on this highway."))
                                     .font(semibold(16.0))
-                                    .color(ACCENT),
+                                    .color(p.accent),
                             );
                             ui.add_space(6.0);
                             ui.label(
@@ -3188,18 +3201,18 @@ impl LevelView {
                                     group_digits(full_score.max(0) as usize)
                                 ))
                                 .font(body(14.0))
-                                .color(LILAC),
+                                .color(p.ink_muted),
                             );
                             ui.add_space(18.0);
 
                             let btn_size = egui::vec2(card_inner_w, 42.0);
                             let options = [
-                                (false, "Ask again later".to_owned(), MIST, DUSK),
+                                (false, "Ask again later".to_owned(), p.ink, p.surface),
                                 (
                                     true,
                                     format!("Yes — Skip Highway (+{} Full Score)", group_digits(full_score.max(0) as usize)),
-                                    NIGHT,
-                                    ACCENT,
+                                    p.on_accent,
+                                    p.accent,
                                 ),
                             ];
                             for (idx, (is_skip, label, text_col, fill)) in options.into_iter().enumerate() {
@@ -3208,7 +3221,9 @@ impl LevelView {
                                     .fill(fill)
                                     .corner_radius(8.0);
                                 if focused {
-                                    btn = btn.stroke(egui::Stroke::new(2.0, MIST));
+                                    btn = btn.stroke(egui::Stroke::new(2.0, p.ink));
+                                } else if is_skip {
+                                    btn = btn.stroke(egui::Stroke::NONE);
                                 }
                                 let resp = ui.add_sized(btn_size, btn);
                                 if resp.hovered() {
@@ -3262,9 +3277,10 @@ impl LevelView {
         pad: GamepadFrame,
         controller_name: Option<&str>,
     ) -> (Option<ViewAction>, bool) {
+        let p = current();
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
-        painter.rect_filled(screen, 0.0, NIGHT.gamma_multiply(0.62));
+        painter.rect_filled(screen, 0.0, p.scrim_color());
 
         if self.pause_settings_open {
             let changed = self.pause_settings_frame(ui, screen, settings, dlss_available, pad, controller_name);
@@ -3382,8 +3398,7 @@ impl LevelView {
                     let stats_outer_w = max_left_space.min(248.0);
                     let stats_inner_w = (stats_outer_w - 36.0).max(160.0);
                     let offset_x = -(card_outer_w * 0.5 + gap + stats_outer_w * 0.5);
-                    let [ar, ag, ab] = world_info.accent_rgb;
-                    let world_accent = egui::Color32::from_rgb(ar, ag, ab);
+                    let world_accent = p.adapt_accent(world_info.accent_rgb);
                     let found_sum = stage_counts.found_sum();
                     let total_sum = stage_counts.total_sum();
                     let all_done = stage_counts.is_complete();
@@ -3393,8 +3408,8 @@ impl LevelView {
                         .order(egui::Order::Foreground)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::NONE
-                                .fill(NIGHT.gamma_multiply(0.95))
-                                .stroke(egui::Stroke::new(1.5, DUSK))
+                                .fill(p.modal_fill())
+                                .stroke(egui::Stroke::new(1.5, p.border))
                                 .corner_radius(14.0)
                                 .inner_margin(egui::Margin::symmetric(18, 18))
                                 .show(ui, |ui| {
@@ -3406,14 +3421,14 @@ impl LevelView {
                                             ui.label(
                                                 egui::RichText::new("STAGE STATS")
                                                     .font(semibold(11.5))
-                                                    .color(LILAC),
+                                                    .color(p.ink_muted),
                                             );
                                         });
                                         ui.add_space(4.0);
                                         ui.label(
                                             egui::RichText::new(stage_info.title)
                                                 .font(semibold(16.0))
-                                                .color(MIST),
+                                                .color(p.ink),
                                         );
                                         ui.label(
                                             egui::RichText::new(world_info.name)
@@ -3429,11 +3444,11 @@ impl LevelView {
                                             1.0
                                         };
                                         let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(stats_inner_w, 6.0), egui::Sense::hover());
-                                        ui.painter().rect_filled(bar_rect, 3.0, NIGHT_DEEP);
+                                        ui.painter().rect_filled(bar_rect, 3.0, p.recessed);
                                         if pct > 0.0 {
                                             let fill_w = (bar_rect.width() * pct).max(4.0).min(bar_rect.width());
                                             let fill_rect = egui::Rect::from_min_size(bar_rect.min, egui::vec2(fill_w, bar_rect.height()));
-                                            ui.painter().rect_filled(fill_rect, 3.0, if all_done { EMERALD } else { world_accent });
+                                            ui.painter().rect_filled(fill_rect, 3.0, if all_done { p.emerald } else { world_accent });
                                         }
                                         ui.add_space(4.0);
                                         let summary_text = if total_sum == 0 {
@@ -3447,40 +3462,42 @@ impl LevelView {
                                         ui.label(
                                             egui::RichText::new(summary_text)
                                                 .font(body(11.5))
-                                                .color(if all_done { EMERALD } else { LILAC }),
+                                                .color(if all_done { p.emerald } else { p.ink_muted }),
                                         );
                                         ui.add_space(10.0);
 
                                         // Vertical stack of stage collection stat rows
                                         let stat_rows = [
-                                            ("Teensie Cages", stage_counts.cages_found, stage_counts.cages_total, egui::Color32::from_rgb(0xff, 0xc8, 0x45)),
-                                            ("Matuvus", stage_counts.matuvus_found, stage_counts.matuvus_total, egui::Color32::from_rgb(0x4c, 0xe0, 0xb3)),
-                                            ("Tribelles", stage_counts.tribelles_found, stage_counts.tribelles_total, egui::Color32::from_rgb(0xd8, 0x84, 0xff)),
-                                            ("Secrets", stage_counts.secrets_found, stage_counts.secrets_total, egui::Color32::from_rgb(0xff, 0x9b, 0x54)),
+                                            ("Teensie Cages", stage_counts.cages_found, stage_counts.cages_total, p.amber),
+                                            ("Matuvus", stage_counts.matuvus_found, stage_counts.matuvus_total, p.mint),
+                                            ("Tribelles", stage_counts.tribelles_found, stage_counts.tribelles_total, p.violet),
+                                            ("Secrets", stage_counts.secrets_found, stage_counts.secrets_total, p.amber),
                                         ];
                                         for (row_idx, (label, found, total, col)) in stat_rows.into_iter().enumerate() {
                                             let has_any = total > 0;
                                             let row_done = has_any && found >= total;
                                             let accent = if !has_any {
-                                                LILAC.gamma_multiply(0.35)
+                                                p.ink_muted.gamma_multiply(0.45)
                                             } else if row_done {
-                                                EMERALD
+                                                p.emerald
                                             } else {
                                                 col
                                             };
                                             let fill = if row_done {
-                                                NIGHT_DEEP.gamma_multiply(0.95)
+                                                if p.dark { p.recessed.gamma_multiply(0.95) } else { p.surface }
                                             } else if has_any {
-                                                NIGHT_DEEP.gamma_multiply(0.85)
+                                                if p.dark { p.recessed.gamma_multiply(0.85) } else { p.surface.gamma_multiply(0.7) }
+                                            } else if p.dark {
+                                                p.recessed.gamma_multiply(0.45)
                                             } else {
-                                                NIGHT_DEEP.gamma_multiply(0.45)
+                                                p.locked_card
                                             };
                                             let stroke = if row_done {
-                                                egui::Stroke::new(1.0, EMERALD.gamma_multiply(0.55))
+                                                egui::Stroke::new(1.0, p.emerald.gamma_multiply(0.55))
                                             } else if has_any {
-                                                egui::Stroke::new(1.0, DUSK_HI.gamma_multiply(0.70))
+                                                egui::Stroke::new(1.0, p.border.gamma_multiply(0.85))
                                             } else {
-                                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.45))
+                                                egui::Stroke::new(1.0, p.divider)
                                             };
                                             let resp = egui::Frame::NONE
                                                 .fill(fill)
@@ -3494,7 +3511,7 @@ impl LevelView {
                                                             ui.label(
                                                                 egui::RichText::new(label)
                                                                     .font(semibold(13.0))
-                                                                    .color(if has_any { MIST } else { LILAC.gamma_multiply(0.55) }),
+                                                                    .color(if has_any { p.ink } else { p.ink_muted.gamma_multiply(0.62) }),
                                                             );
                                                             let sub = if !has_any {
                                                                 "None in stage".to_owned()
@@ -3506,7 +3523,7 @@ impl LevelView {
                                                             ui.label(
                                                                 egui::RichText::new(sub)
                                                                     .font(body(11.0))
-                                                                    .color(if row_done { EMERALD } else { LILAC.gamma_multiply(0.75) }),
+                                                                    .color(if row_done { p.emerald } else { p.ink_muted.gamma_multiply(0.82) }),
                                                             );
                                                         });
                                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3538,13 +3555,13 @@ impl LevelView {
                                         if world_counts.total_sum() > 0 {
                                             ui.add_space(10.0);
                                             let sep = ui.allocate_exact_size(egui::vec2(stats_inner_w, 1.0), egui::Sense::hover()).0;
-                                            ui.painter().rect_filled(sep, 0.0, DUSK_HI.gamma_multiply(0.65));
+                                            ui.painter().rect_filled(sep, 0.0, p.divider);
                                             ui.add_space(7.0);
                                             ui.horizontal(|ui| {
                                                 ui.label(
                                                     egui::RichText::new("World Total")
                                                         .font(body(11.5))
-                                                        .color(LILAC),
+                                                        .color(p.ink_muted),
                                                 );
                                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                     let w_done = world_counts.is_complete();
@@ -3555,7 +3572,7 @@ impl LevelView {
                                                             world_counts.total_sum()
                                                         ))
                                                         .font(semibold(12.5))
-                                                        .color(if w_done { EMERALD } else { ACCENT }),
+                                                        .color(if w_done { p.emerald } else { p.accent }),
                                                     );
                                                 });
                                             });
@@ -3583,8 +3600,8 @@ impl LevelView {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
-                    .fill(NIGHT.gamma_multiply(0.95))
-                    .stroke(egui::Stroke::new(1.5, DUSK))
+                    .fill(p.modal_fill())
+                    .stroke(egui::Stroke::new(1.5, p.border))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(26, 20))
                     .show(ui, |ui| {
@@ -3598,12 +3615,12 @@ impl LevelView {
                                 let lh = lw / aspect;
                                 ui.add(egui::Image::new((logo.id(), egui::vec2(lw, lh))));
                                 ui.add_space(4.0);
-                                ui.label(egui::RichText::new("PAUSED").font(semibold(13.5)).color(LILAC));
+                                ui.label(egui::RichText::new("PAUSED").font(semibold(13.5)).color(p.ink_muted));
                             } else {
-                                ui.label(egui::RichText::new("Paused").font(display(40.0)).color(MIST));
+                                ui.label(egui::RichText::new("Paused").font(display(40.0)).color(p.ink));
                             }
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(&stage_label).font(semibold(16.0)).color(ACCENT));
+                            ui.label(egui::RichText::new(&stage_label).font(semibold(16.0)).color(p.accent));
                             let meta = match self.session {
                                 PlaySession::Campaign { slot, revisit_env } => {
                                     let tag = if revisit_env != 0 { " · Replay" } else { "" };
@@ -3617,11 +3634,11 @@ impl LevelView {
                                 }
                                 PlaySession::Sandbox => "Free Play · Campaign saves unaffected".to_owned(),
                             };
-                            ui.label(egui::RichText::new(meta).font(body(13.0)).color(LILAC));
+                            ui.label(egui::RichText::new(meta).font(body(13.0)).color(p.ink_muted));
                             ui.add_space(10.0);
 
                             if let Some(note) = &active_note {
-                                ui.label(egui::RichText::new(note).font(semibold(14.0)).color(ACCENT));
+                                ui.label(egui::RichText::new(note).font(semibold(14.0)).color(p.accent));
                                 ui.add_space(8.0);
                             } else {
                                 ui.add_space(4.0);
@@ -3631,71 +3648,73 @@ impl LevelView {
                             for (idx, &item) in items.iter().enumerate() {
                                 let focused = self.using_gamepad && idx == self.pause_focus;
                                 let (label, text_col, fill, font_sz) = match item {
-                                    PauseItem::Resume => ("Resume".to_owned(), NIGHT, ACCENT, 16.0),
-                                    PauseItem::SkipCutscene => ("Skip Cutscene".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::Resume => ("Resume".to_owned(), p.on_accent, p.accent, 16.0),
+                                    PauseItem::SkipCutscene => ("Skip Cutscene".to_owned(), p.ink, p.surface, 15.0),
                                     PauseItem::SkipStage(r3_sim::SkippableStage::IntroFlight) => {
-                                        ("Skip Intro Flight".to_owned(), ACCENT, DUSK, 15.0)
+                                        ("Skip Intro Flight".to_owned(), p.accent, p.surface, 15.0)
                                     }
                                     PauseItem::SkipStage(r3_sim::SkippableStage::TeensieHighway { full_score }) => (
                                         format!("Skip Teensie Highway (+{} Full Score)", group_digits(full_score.max(0) as usize)),
-                                        ACCENT,
-                                        DUSK,
+                                        p.accent,
+                                        p.surface,
                                         15.0,
                                     ),
                                     PauseItem::SkipStage(r3_sim::SkippableStage::BoatLevel { full_score }) => (
                                         format!("Skip Boat Level (+{} Full Score)", group_digits(full_score.max(0) as usize)),
-                                        ACCENT,
-                                        DUSK,
+                                        p.accent,
+                                        p.surface,
                                         15.0,
                                     ),
                                     PauseItem::Quicksave => {
                                         if quicksave_block.is_some() {
-                                            ("Quicksave (F5 · Unavailable)".to_owned(), LILAC.gamma_multiply(0.6), NIGHT_DEEP, 14.5)
+                                            ("Quicksave (F5 · Unavailable)".to_owned(), p.ink_muted.gamma_multiply(0.68), p.recessed, 14.5)
                                         } else {
-                                            ("Quicksave (F5)".to_owned(), EMERALD, DUSK, 15.0)
+                                            ("Quicksave (F5)".to_owned(), p.emerald, p.surface, 15.0)
                                         }
                                     }
                                     PauseItem::Quickload => (
                                         "Load Last Quicksave (F9)".to_owned(),
-                                        egui::Color32::from_rgb(132, 228, 255),
-                                        DUSK,
+                                        p.cyan,
+                                        p.surface,
                                         15.0,
                                     ),
                                     PauseItem::Save => {
                                         let slot = self.session.campaign_slot().unwrap_or(0);
-                                        (format!("Save Progress (Slot {})", slot + 1), MIST, DUSK, 15.0)
+                                        (format!("Save Progress (Slot {})", slot + 1), p.ink, p.surface, 15.0)
                                     }
-                                    PauseItem::Settings => ("Settings".to_owned(), MIST, DUSK, 15.0),
+                                    PauseItem::Settings => ("Settings".to_owned(), p.ink, p.surface, 15.0),
                                     PauseItem::Cheats => {
                                         if !self.are_cheats_unlocked() {
-                                            ("Cheats (Beat Game to Unlock)".to_owned(), LILAC.gamma_multiply(0.6), NIGHT_DEEP, 14.5)
+                                            ("Cheats (Beat Game to Unlock)".to_owned(), p.ink_muted.gamma_multiply(0.68), p.recessed, 14.5)
                                         } else {
                                             let active = self.cheats.active_count();
                                             if active > 0 {
-                                                (format!("Cheats ({active} active)"), ACCENT, DUSK, 15.0)
+                                                (format!("Cheats ({active} active)"), p.accent, p.surface, 15.0)
                                             } else {
-                                                ("Cheats".to_owned(), MIST, DUSK, 15.0)
+                                                ("Cheats".to_owned(), p.ink, p.surface, 15.0)
                                             }
                                         }
                                     }
-                                    PauseItem::PhotoMode => ("Photo Mode (F6)".to_owned(), MIST, DUSK, 15.0),
-                                    PauseItem::SkipCredits => ("Finish Credits".to_owned(), MIST, DUSK, 15.0),
-                                    PauseItem::Restart => ("Restart Stage".to_owned(), MIST, DUSK, 15.0),
-                                    PauseItem::FreeCam => ("Free Camera (P)".to_owned(), LILAC, NIGHT_DEEP, 15.0),
+                                    PauseItem::PhotoMode => ("Photo Mode (F6)".to_owned(), p.ink, p.surface, 15.0),
+                                    PauseItem::SkipCredits => ("Finish Credits".to_owned(), p.ink, p.surface, 15.0),
+                                    PauseItem::Restart => ("Restart Stage".to_owned(), p.ink, p.surface, 15.0),
+                                    PauseItem::FreeCam => ("Free Camera (P)".to_owned(), p.ink_muted, p.recessed, 15.0),
                                     PauseItem::QuitMenu => {
                                         let q = if self.session.campaign_slot().is_some() {
                                             "Save & Return to Menu"
                                         } else {
                                             "Return to Menu"
                                         };
-                                        (q.to_owned(), BERRY, NIGHT_DEEP, 15.0)
+                                        (q.to_owned(), p.berry, p.recessed, 15.0)
                                     }
                                 };
                                 let mut btn = egui::Button::new(egui::RichText::new(label).font(semibold(font_sz)).color(text_col))
                                     .fill(fill)
                                     .corner_radius(8.0);
                                 if focused {
-                                    btn = btn.stroke(egui::Stroke::new(2.0, MIST));
+                                    btn = btn.stroke(egui::Stroke::new(2.0, p.ink));
+                                } else if item == PauseItem::Resume {
+                                    btn = btn.stroke(egui::Stroke::NONE);
                                 }
                                 let resp = ui.add_sized(btn_size, btn);
                                 if resp.hovered() {
@@ -3910,6 +3929,7 @@ impl LevelView {
             self.rebinding_action.is_none() && (kb_right || pad.nav_right),
             self.rebinding_action.is_none() && (kb_enter || pad.south_pressed),
         );
+        let p = current();
         let card_inner_w = (720.0f32.min(screen.width() - 84.0)).max(380.0);
         let body_max_h = (screen.height() - 220.0).clamp(260.0, 480.0);
         let before = settings.clone();
@@ -3920,14 +3940,14 @@ impl LevelView {
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
-                    .fill(NIGHT.gamma_multiply(0.96))
-                    .stroke(egui::Stroke::new(1.5, DUSK))
+                    .fill(p.modal_fill())
+                    .stroke(egui::Stroke::new(1.5, p.border))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(26, 22))
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Settings").font(display(34.0)).color(MIST));
+                            ui.label(egui::RichText::new("Settings").font(display(34.0)).color(p.ink));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let back_lbl = if self.using_gamepad {
                                     match pad.kind {
@@ -3940,8 +3960,8 @@ impl LevelView {
                                 };
                                 if ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new(back_lbl).font(semibold(14.0)).color(MIST))
-                                            .fill(DUSK)
+                                        egui::Button::new(egui::RichText::new(back_lbl).font(semibold(14.0)).color(p.ink))
+                                            .fill(p.surface)
                                             .corner_radius(8.0)
                                             .min_size(egui::vec2(96.0, 32.0)),
                                     )
@@ -3966,7 +3986,7 @@ impl LevelView {
                                 let sel = self.pause_settings_tab == i;
                                 let text = egui::RichText::new(*label)
                                     .font(semibold(17.0))
-                                    .color(if sel { MIST } else { LILAC });
+                                    .color(if sel { p.ink } else { p.ink_muted });
                                 let resp = ui.add(egui::Button::new(text).frame(false));
                                 if sel {
                                     let r = resp.rect;
@@ -3976,7 +3996,7 @@ impl LevelView {
                                             egui::pos2(r.max.x - 2.0, r.max.y + 4.0),
                                         ),
                                         2.0,
-                                        ACCENT,
+                                        p.accent,
                                     );
                                 }
                                 if resp.clicked() {
@@ -4025,6 +4045,31 @@ impl LevelView {
                                             segmented(ui, &mut settings.language, &langs);
                                         });
 
+                                        let themes = [
+                                            (ThemeMode::System.label(), ThemeMode::System),
+                                            (ThemeMode::Light.label(), ThemeMode::Light),
+                                            (ThemeMode::Dark.label(), ThemeMode::Dark),
+                                        ];
+                                        let f = nav.slot();
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = themes.map(|(_, v)| v);
+                                            cycle_option(&mut settings.display.theme, &vals, d);
+                                        }
+                                        let theme_note = match settings.display.theme {
+                                            ThemeMode::System => {
+                                                if is_dark() {
+                                                    "Follows system theme (currently Dark)."
+                                                } else {
+                                                    "Follows system theme (currently Light)."
+                                                }
+                                            }
+                                            ThemeMode::Light => "Light theme for menus and dialogs.",
+                                            ThemeMode::Dark => "Dark theme for menus and dialogs.",
+                                        };
+                                        pause_setting_row(ui, row_w, "UI theme", theme_note, f, |ui| {
+                                            segmented(ui, &mut settings.display.theme, &themes);
+                                        });
+
                                         let f = nav.slot();
                                         if f.toggled() {
                                             settings.display.fullscreen = !settings.display.fullscreen;
@@ -4070,7 +4115,7 @@ impl LevelView {
                                             ui.label(
                                                 egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
                                                     .font(semibold(13.0))
-                                                    .color(if f.highlight { ACCENT } else { LILAC }),
+                                                    .color(if f.highlight { p.accent } else { p.ink_muted }),
                                             );
                                         });
 
@@ -4266,12 +4311,12 @@ impl LevelView {
                                                 ui.label(
                                                     egui::RichText::new("RAY TRACING")
                                                         .font(semibold(11.0))
-                                                        .color(MIST),
+                                                        .color(p.ink),
                                                 );
                                                 ui.label(
                                                     egui::RichText::new("EXPERIMENTAL")
                                                         .font(semibold(10.0))
-                                                        .color(ACCENT),
+                                                        .color(p.accent),
                                                 );
                                             });
                                             let f = if modern_en { nav.slot() } else { SlotFocus::disabled() };
@@ -4364,9 +4409,9 @@ impl LevelView {
                                                 ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
                                                 ControllerKind::Generic => "Controller connected",
                                             };
-                                            status_pill(ui, layout, EMERALD);
+                                            status_pill(ui, layout, p.emerald);
                                         } else {
-                                            status_pill(ui, "No controller detected — plug in via USB or Bluetooth", LILAC);
+                                            status_pill(ui, "No controller detected — plug in via USB or Bluetooth", p.ink_muted);
                                         }
                                         ui.add_space(8.0);
                                         let f = nav.slot();
@@ -4452,7 +4497,7 @@ impl LevelView {
                                         }
                                         ui.add_space(10.0);
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(15.5)).color(MIST));
+                                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(15.5)).color(p.ink));
                                             ui.add_space(8.0);
                                             let f_w = nav.slot();
                                             nav.horizontal_step(f_w, false, true);
@@ -4482,7 +4527,7 @@ impl LevelView {
                                             f.paint_row_bg(ui, row);
                                             ui.painter().line_segment(
                                                 [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
-                                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
+                                                egui::Stroke::new(1.0, p.divider.gamma_multiply(0.85)),
                                             );
                                             let split = row.min.x + row.width() * 0.52;
                                             ui.scope_builder(
@@ -4490,7 +4535,7 @@ impl LevelView {
                                                     .max_rect(egui::Rect::from_min_max(row.min + egui::vec2(8.0, 0.0), egui::pos2(split - 8.0, row.max.y)))
                                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                                 |ui| {
-                                                    ui.label(egui::RichText::new(act.label()).font(body(13.5)).color(if f.highlight { ACCENT } else { MIST }));
+                                                    ui.label(egui::RichText::new(act.label()).font(body(13.5)).color(if f.highlight { p.accent } else { p.ink }));
                                                 },
                                             );
                                             ui.scope_builder(
@@ -4501,10 +4546,10 @@ impl LevelView {
                                                     let btn = egui::Button::new(
                                                         egui::RichText::new(key_text)
                                                             .font(semibold(12.5))
-                                                            .color(if listening { NIGHT } else { ACCENT }),
+                                                            .color(if listening { p.on_accent } else { p.accent }),
                                                     )
-                                                    .fill(if listening { ACCENT } else { NIGHT_DEEP })
-                                                    .stroke(egui::Stroke::new(if f.highlight { 2.0 } else { 1.0 }, if listening || f.highlight { ACCENT } else { DUSK }))
+                                                    .fill(if listening { p.accent } else if p.dark { p.recessed } else { p.surface })
+                                                    .stroke(egui::Stroke::new(if f.highlight { 2.0 } else { 1.0 }, if listening || f.highlight { p.accent } else { p.border }))
                                                     .corner_radius(6.0)
                                                     .min_size(egui::vec2(140.0, 26.0));
                                                     if ui.add(btn).clicked() || f.activate {
@@ -4555,7 +4600,7 @@ impl LevelView {
                         } else {
                             "↑↓ Select · ←→ Adjust · Enter Toggle · Esc Back"
                         };
-                        ui.label(egui::RichText::new(hint).font(body(12.0)).color(LILAC.gamma_multiply(0.8)));
+                        ui.label(egui::RichText::new(hint).font(body(12.0)).color(p.ink_muted.gamma_multiply(0.85)));
                     });
             });
 
@@ -4640,35 +4685,36 @@ impl LevelView {
             .filter(|(_, at)| at.elapsed().as_secs_f32() < 3.0)
             .map(|(note, _)| note.clone());
 
+        let p = current();
         egui::Area::new(egui::Id::unique("pause_cheats_card"))
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
-                    .fill(NIGHT.gamma_multiply(0.96))
-                    .stroke(egui::Stroke::new(1.5, DUSK))
+                    .fill(p.modal_fill())
+                    .stroke(egui::Stroke::new(1.5, p.border))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(26, 22))
                     .show(ui, |ui| {
                         ui.set_width(card_inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Cheats").font(display(34.0)).color(MIST));
+                            ui.label(egui::RichText::new("Cheats").font(display(34.0)).color(p.ink));
                             let active = cheats.active_count();
                             if active > 0 {
                                 ui.add_space(10.0);
                                 egui::Frame::NONE
-                                    .fill(DUSK)
+                                    .fill(p.surface)
                                     .corner_radius(8.0)
                                     .inner_margin(egui::Margin::symmetric(10, 4))
                                     .show(ui, |ui| {
-                                        ui.label(egui::RichText::new(format!("{active} Active")).font(semibold(13.0)).color(ACCENT));
+                                        ui.label(egui::RichText::new(format!("{active} Active")).font(semibold(13.0)).color(p.accent));
                                     });
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
                                     .add(
-                                        egui::Button::new(egui::RichText::new("Back (Esc)").font(semibold(14.0)).color(MIST))
-                                            .fill(DUSK)
+                                        egui::Button::new(egui::RichText::new("Back (Esc)").font(semibold(14.0)).color(p.ink))
+                                            .fill(p.surface)
                                             .corner_radius(8.0)
                                             .min_size(egui::vec2(96.0, 32.0)),
                                     )
@@ -4680,9 +4726,9 @@ impl LevelView {
                                     ui.add_space(8.0);
                                     if ui
                                         .add(
-                                            egui::Button::new(egui::RichText::new("Disable All").font(semibold(13.5)).color(BERRY))
-                                                .fill(NIGHT_DEEP)
-                                                .stroke(egui::Stroke::new(1.0, DUSK))
+                                            egui::Button::new(egui::RichText::new("Disable All").font(semibold(13.5)).color(p.berry))
+                                                .fill(p.recessed)
+                                                .stroke(egui::Stroke::new(1.0, p.border))
                                                 .corner_radius(8.0)
                                                 .min_size(egui::vec2(96.0, 32.0)),
                                         )
@@ -4701,12 +4747,12 @@ impl LevelView {
                                     "Toggles persist across stages; suits still reset on collecting a new one, death, or new level.",
                                 )
                                 .font(body(12.5))
-                                .color(LILAC),
+                                .color(p.ink_muted),
                             );
                         });
                         if let Some(note) = &active_note {
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(note).font(semibold(13.5)).color(ACCENT));
+                            ui.label(egui::RichText::new(note).font(semibold(13.5)).color(p.accent));
                         }
                         ui.add_space(8.0);
                         ui.separator();
@@ -4780,13 +4826,13 @@ impl LevelView {
                                     ui.label(
                                         egui::RichText::new("Equip Laser-Washing Powder Suit")
                                             .font(semibold(15.0))
-                                            .color(if suit_focused { ACCENT } else { MIST }),
+                                            .color(if suit_focused { p.accent } else { p.ink }),
                                     );
                                     ui.add_space(8.0);
                                     ui.label(
                                         egui::RichText::new("Instantly equips a suit on Rayman")
                                             .font(body(12.5))
-                                            .color(LILAC),
+                                            .color(p.ink_muted),
                                     );
                                 });
                                 ui.add_space(6.0);
@@ -4801,14 +4847,16 @@ impl LevelView {
                                 ui.horizontal_wrapped(|ui| {
                                     for (s_label, s_kind) in suits {
                                         let is_cur = active_suit == s_kind && s_kind.is_some();
-                                        let fill = if is_cur { ACCENT } else { DUSK };
-                                        let fg = if is_cur { NIGHT } else { MIST };
+                                        let fill = if is_cur { p.accent } else { p.surface };
+                                        let fg = if is_cur { p.on_accent } else { p.ink };
                                         let mut btn = egui::Button::new(egui::RichText::new(s_label).font(semibold(13.0)).color(fg))
                                             .fill(fill)
                                             .corner_radius(7.0)
                                             .min_size(egui::vec2(88.0, 32.0));
                                         if suit_focused && is_cur {
-                                            btn = btn.stroke(egui::Stroke::new(2.0, MIST));
+                                            btn = btn.stroke(egui::Stroke::new(2.0, p.ink));
+                                        } else if is_cur {
+                                            btn = btn.stroke(egui::Stroke::NONE);
                                         }
                                         let r = ui.add(btn);
                                         if r.hovered() {
@@ -4823,7 +4871,7 @@ impl LevelView {
                                 ui.add_space(12.0);
                                 ui.separator();
                                 ui.add_space(10.0);
-                                ui.label(egui::RichText::new("Instant Actions").font(semibold(15.0)).color(MIST));
+                                ui.label(egui::RichText::new("Instant Actions").font(semibold(15.0)).color(p.ink));
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     let actions: [(usize, String, bool); 3] = [
@@ -4844,15 +4892,15 @@ impl LevelView {
                                         let mut btn = egui::Button::new(
                                             egui::RichText::new(lbl)
                                                 .font(semibold(13.5))
-                                                .color(if done { ACCENT } else { MIST }),
+                                                .color(if done { p.accent } else { p.ink }),
                                         )
-                                        .fill(if done { NIGHT_DEEP } else { DUSK })
+                                        .fill(if done { p.recessed } else { p.surface })
                                         .corner_radius(8.0)
                                         .min_size(egui::vec2(160.0, 34.0));
                                         if focused {
-                                            btn = btn.stroke(egui::Stroke::new(2.0, MIST));
+                                            btn = btn.stroke(egui::Stroke::new(2.0, p.ink));
                                         } else if done {
-                                            btn = btn.stroke(egui::Stroke::new(1.0, ACCENT));
+                                            btn = btn.stroke(egui::Stroke::new(1.0, p.accent));
                                         }
                                         let r = ui.add(btn);
                                         if r.hovered() {
@@ -5019,11 +5067,13 @@ impl LevelView {
             return (None, display_changed);
         }
 
+        let p = current();
         let ctx = ui.ctx().clone();
         let mut capture_now = false;
         let mut exit_now = false;
         let frame = egui::Frame::window(ui.style())
-            .fill(NIGHT.gamma_multiply(0.84))
+            .fill(p.modal_fill())
+            .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(10.0)
             .inner_margin(12.0);
         egui::Window::new("Photo Mode")
@@ -5073,7 +5123,7 @@ impl LevelView {
                 });
                 if let Some((msg, at)) = &self.photo.saved_toast {
                     if at.elapsed().as_secs_f32() < 4.0 {
-                        ui.label(egui::RichText::new(msg).color(LILAC).size(12.0));
+                        ui.label(egui::RichText::new(msg).color(p.ink_muted).size(12.0));
                     }
                 }
             });
@@ -5293,14 +5343,15 @@ fn pause_cheat_toggle_row(
     value: &mut bool,
     focused: bool,
 ) -> bool {
+    let p = current();
     let row_h = 43.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
     if focused {
-        ui.painter().rect_filled(row.shrink2(egui::vec2(0.0, 2.0)), 6.0, DUSK.gamma_multiply(0.35));
+        ui.painter().rect_filled(row.shrink2(egui::vec2(0.0, 2.0)), 6.0, p.surface_hi.gamma_multiply(0.55));
     }
     ui.painter().line_segment(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
-        egui::Stroke::new(1.0, DUSK),
+        egui::Stroke::new(1.0, p.divider),
     );
     let split = row.max.x - 110.0;
     let text = egui::Rect::from_min_max(row.min + egui::vec2(6.0, 0.0), egui::pos2(split - 10.0, row.max.y));
@@ -5309,9 +5360,9 @@ fn pause_cheat_toggle_row(
         ui.label(
             egui::RichText::new(label)
                 .font(semibold(14.5))
-                .color(if *value || focused { ACCENT } else { MIST }),
+                .color(if *value || focused { p.accent } else { p.ink }),
         );
-        ui.label(egui::RichText::new(note).font(body(11.5)).color(LILAC));
+        ui.label(egui::RichText::new(note).font(body(11.5)).color(p.ink_muted));
     });
     let ctrl = egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max - egui::vec2(4.0, 0.0));
     let mut hovered = false;
@@ -5319,10 +5370,10 @@ fn pause_cheat_toggle_row(
         let on_btn = egui::Button::new(
             egui::RichText::new(if *value { "ON" } else { "OFF" })
                 .font(semibold(13.0))
-                .color(if *value { NIGHT } else { LILAC }),
+                .color(if *value { p.on_accent } else { p.ink_muted }),
         )
-        .fill(if *value { ACCENT } else { NIGHT_DEEP })
-        .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { MIST } else { DUSK }))
+        .fill(if *value { p.accent } else { p.recessed })
+        .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { p.ink } else { p.border }))
         .corner_radius(7.0)
         .min_size(egui::vec2(74.0, 28.0));
         let resp = ui.add(on_btn);
@@ -5344,19 +5395,20 @@ fn pause_setting_row(
     focus: crate::ui::SlotFocus,
     control: impl FnOnce(&mut egui::Ui),
 ) {
+    let p = current();
     let row_h = 54.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
     focus.paint_row_bg(ui, row);
     let split = row.min.x + row.width() * 0.46;
     ui.painter().line_segment(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
-        egui::Stroke::new(1.0, DUSK),
+        egui::Stroke::new(1.0, p.divider),
     );
     let text = egui::Rect::from_min_max(row.min + egui::vec2(10.0, 0.0), egui::pos2(split - 14.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(label).font(semibold(15.0)).color(if focus.highlight { ACCENT } else { MIST }));
-        ui.label(egui::RichText::new(note).font(body(12.5)).color(LILAC));
+        ui.label(egui::RichText::new(label).font(semibold(15.0)).color(if focus.highlight { p.accent } else { p.ink }));
+        ui.label(egui::RichText::new(note).font(body(12.5)).color(p.ink_muted));
     });
     let ctrl = egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::left_to_right(egui::Align::Center)), control);
@@ -5377,6 +5429,7 @@ fn pause_range_slider_row(
     range: std::ops::RangeInclusive<f32>,
     focus: crate::ui::SlotFocus,
 ) {
+    let p = current();
     pause_setting_row(ui, row_w, label, note, focus, |ui| {
         ui.add(egui::Slider::new(value, range).show_value(false));
         ui.add_space(8.0);
@@ -5384,47 +5437,49 @@ fn pause_range_slider_row(
         ui.label(
             egui::RichText::new(format!("{pct:>3}%"))
                 .font(semibold(13.0))
-                .color(if focus.highlight { ACCENT } else { LILAC }),
+                .color(if focus.highlight { p.accent } else { p.ink_muted }),
         );
     });
 }
 
 fn pause_control_row(ui: &mut egui::Ui, row_w: f32, label: &str, pad_binding: &str, kb_binding: &str) {
+    let p = current();
     let row_h = 34.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
     ui.painter().line_segment(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
-        egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
+        egui::Stroke::new(1.0, p.divider.gamma_multiply(0.85)),
     );
     let col1 = row.min.x + row.width() * 0.42;
     let col2 = row.min.x + row.width() * 0.72;
     let left = egui::Rect::from_min_max(row.min, egui::pos2(col1 - 8.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.label(egui::RichText::new(label).font(body(13.5)).color(MIST));
+        ui.label(egui::RichText::new(label).font(body(13.5)).color(p.ink));
     });
     let mid = egui::Rect::from_min_max(egui::pos2(col1, row.min.y), egui::pos2(col2 - 8.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
         if pad_binding == "—" {
-            ui.label(egui::RichText::new("—").font(body(13.0)).color(LILAC.gamma_multiply(0.5)));
+            ui.label(egui::RichText::new("—").font(body(13.0)).color(p.ink_muted.gamma_multiply(0.55)));
         } else {
             egui::Frame::NONE
-                .fill(DUSK)
+                .fill(p.surface)
+                .stroke(if p.dark { egui::Stroke::NONE } else { egui::Stroke::new(1.0, p.border) })
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(pad_binding).font(semibold(12.5)).color(ACCENT));
+                    ui.label(egui::RichText::new(pad_binding).font(semibold(12.5)).color(p.accent));
                 });
         }
     });
     let right = egui::Rect::from_min_max(egui::pos2(col2, row.min.y), row.max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         egui::Frame::NONE
-            .fill(NIGHT_DEEP)
-            .stroke(egui::Stroke::new(1.0, DUSK))
+            .fill(if p.dark { p.recessed } else { p.card })
+            .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(6.0)
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui, |ui| {
-                ui.label(egui::RichText::new(kb_binding).font(semibold(12.5)).color(LILAC));
+                ui.label(egui::RichText::new(kb_binding).font(semibold(12.5)).color(p.ink_muted));
             });
     });
     ui.advance_cursor_after_rect(row);

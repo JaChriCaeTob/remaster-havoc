@@ -31,7 +31,7 @@ use r3_sim::{ActorId, SoundCategory, SoundCommand, World};
 use crate::settings::AudioSettings;
 use crate::water_activity::WaterSoundEvent;
 
-const MAX_VOICES: usize = 48;
+const MAX_VOICES: usize = 96;
 
 #[derive(Clone)]
 struct PlaylistSegment {
@@ -51,7 +51,15 @@ struct Voice {
     rolloff: (f32, f32),
     playlist: Vec<PlaylistSegment>,
     segment_idx: usize,
+    /// First segment to jump back to when wrapping a looping multi-segment
+    /// playlist (skips leading `*_In` intro segments after the first pass).
+    loop_start_idx: usize,
     loop_playlist: bool,
+    /// Built-in DARE global semaphore ID (`CEventResData.params[1]`).
+    semaphore: Option<u32>,
+    /// Playback speed / pitch multiplier (`1.0` nominal; `1.0 ± params[0]` on
+    /// pitch-jittered SFX like footsteps and impacts).
+    pitch_ratio: f64,
     cursor: f64,
     fade_gain: f32,
     fade_target: f32,
@@ -81,6 +89,9 @@ struct AudioSnapshot {
     music_playing: bool,
     /// Non-fading active `(event_id, handle, category)` entries.
     active: Vec<(u32, i32, SoundCategory)>,
+    /// Audible active `(semaphore_id, category)` pairs (excludes out-of-range
+    /// silent looping emitters so distant loops never block nearby sounds).
+    active_semaphores: Vec<(u32, SoundCategory)>,
 }
 
 /// Lock-free real-time music beat/bass telemetry shared between the audio
@@ -191,6 +202,8 @@ struct InFlightEntry {
     wav_uuids: Vec<Uuid>,
     category: SoundCategory,
     actor: Option<ActorId>,
+    semaphore: Option<u32>,
+    looping: bool,
     voice_gen: u64,
 }
 
@@ -462,6 +475,9 @@ struct MixerState {
     /// Shared in-flight decode map; handles are removed only once the voice is
     /// accepted into `self.voices` and published, preventing a 1-frame drop.
     in_flight: Arc<Mutex<HashMap<i32, InFlightEntry>>>,
+    /// Handles waiting to be removed from `in_flight` whenever `try_lock()`
+    /// momentarily contends on the realtime audio callback.
+    pending_in_flight_removals: Vec<i32>,
 }
 
 impl MixerState {
@@ -490,6 +506,23 @@ impl MixerState {
             beat_shared,
             snapshot,
             in_flight,
+            pending_in_flight_removals: Vec::new(),
+        }
+    }
+
+    fn clear_in_flight(&mut self, handle: i32) {
+        self.pending_in_flight_removals.push(handle);
+        self.flush_in_flight_removals();
+    }
+
+    fn flush_in_flight_removals(&mut self) {
+        if self.pending_in_flight_removals.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.in_flight.try_lock() {
+            for handle in self.pending_in_flight_removals.drain(..) {
+                map.remove(&handle);
+            }
         }
     }
 
@@ -624,9 +657,7 @@ impl MixerState {
         // otherwise smoothly crossfade out previous tracks on the same bus.
         if matches!(voice.category, SoundCategory::Music | SoundCategory::Ambiance) {
             if self.voices.iter().any(|v| v.category == voice.category && v.event_id == voice.event_id && !v.is_fading_out()) {
-                if let Ok(mut map) = self.in_flight.try_lock() {
-                    map.remove(&handle);
-                }
+                self.clear_in_flight(handle);
                 return;
             }
             let fade = self.prev_music_fade_out.clamp(0.15, 3.0);
@@ -641,9 +672,7 @@ impl MixerState {
         // line (prevents stutter loops), otherwise replace any previous line cleanly.
         if voice.category == SoundCategory::Voice {
             if self.voices.iter().any(|v| v.category == SoundCategory::Voice && v.event_id == voice.event_id && !v.is_fading_out() && !v.paused) {
-                if let Ok(mut map) = self.in_flight.try_lock() {
-                    map.remove(&handle);
-                }
+                self.clear_in_flight(handle);
                 return;
             }
             for existing in &mut self.voices {
@@ -663,9 +692,7 @@ impl MixerState {
                     && v.actor == voice.actor
                     && (v.event_id == voice.event_id || v.target_uuid == voice.target_uuid)
             }) {
-                if let Ok(mut map) = self.in_flight.try_lock() {
-                    map.remove(&handle);
-                }
+                self.clear_in_flight(handle);
                 return;
             }
         }
@@ -704,9 +731,7 @@ impl MixerState {
                 }
             }
             if too_soon {
-                if let Ok(mut map) = self.in_flight.try_lock() {
-                    map.remove(&handle);
-                }
+                self.clear_in_flight(handle);
                 return;
             }
             if same_count >= 2 {
@@ -717,23 +742,61 @@ impl MixerState {
         }
 
         if self.voices.len() >= MAX_VOICES {
-            // Drop the oldest non-music SFX voice.
-            if let Some(idx) = self
+            // Prefer evicting fading-out SFX, then the farthest 3D one-shot SFX,
+            // then the farthest silent out-of-range looping 3D SFX, then the
+            // farthest 3D SFX, so 2D HUD SFX (gem chimes, suit alerts), nearby
+            // looping rivers/fires, jingles, voices, and music survive cleanly.
+            let listener_dist = |pos: Vec3| -> f32 {
+                let cd = pos.distance(self.listener_pos);
+                match self.player_pos {
+                    Some(pp) => cd.min(pos.distance(pp)),
+                    None => cd,
+                }
+            };
+            let evict_idx = self
                 .voices
                 .iter()
                 .position(|v| matches!(v.category, SoundCategory::Sound) && v.is_fading_out())
+                .or_else(|| {
+                    self.voices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| matches!(v.category, SoundCategory::Sound) && !v.loop_playlist && v.position.is_some())
+                        .max_by(|(_, a), (_, b)| {
+                            listener_dist(a.position.unwrap()).total_cmp(&listener_dist(b.position.unwrap()))
+                        })
+                        .map(|(i, _)| i)
+                })
+                .or_else(|| {
+                    self.voices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| {
+                            matches!(v.category, SoundCategory::Sound)
+                                && v.position.is_some_and(|p| listener_dist(p) >= v.rolloff.1)
+                        })
+                        .max_by(|(_, a), (_, b)| {
+                            listener_dist(a.position.unwrap()).total_cmp(&listener_dist(b.position.unwrap()))
+                        })
+                        .map(|(i, _)| i)
+                })
+                .or_else(|| {
+                    self.voices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| matches!(v.category, SoundCategory::Sound) && v.position.is_some())
+                        .max_by(|(_, a), (_, b)| {
+                            listener_dist(a.position.unwrap()).total_cmp(&listener_dist(b.position.unwrap()))
+                        })
+                        .map(|(i, _)| i)
+                })
                 .or_else(|| self.voices.iter().position(|v| matches!(v.category, SoundCategory::Sound)))
-            {
-                self.voices.remove(idx);
-            } else {
-                self.voices.remove(0);
-            }
+                .unwrap_or(0);
+            self.voices.remove(evict_idx);
         }
         self.voices.push(voice);
         self.publish_snapshot();
-        if let Ok(mut map) = self.in_flight.try_lock() {
-            map.remove(&handle);
-        }
+        self.clear_in_flight(handle);
     }
 
     fn publish_snapshot(&self) {
@@ -741,9 +804,20 @@ impl MixerState {
             snap.voice_playing = self.voices.iter().any(|v| v.category == SoundCategory::Voice && !v.is_fading_out() && !v.paused);
             snap.music_playing = self.voices.iter().any(|v| v.category == SoundCategory::Music && !v.is_fading_out() && !v.paused);
             snap.active.clear();
+            snap.active_semaphores.clear();
             for v in &self.voices {
                 if !v.is_fading_out() && !v.paused {
                     snap.active.push((v.event_id, v.handle, v.category));
+                    if let Some(sem) = v.semaphore {
+                        let audible = v.position.is_none_or(|p| {
+                            let cd = p.distance(self.listener_pos);
+                            let d = self.player_pos.map_or(cd, |pp| cd.min(p.distance(pp)));
+                            d < v.rolloff.1
+                        });
+                        if audible {
+                            snap.active_semaphores.push((sem, v.category));
+                        }
+                    }
                 }
             }
         }
@@ -758,7 +832,7 @@ impl MixerState {
         let jingle_active = self.voices.iter().any(|v| v.category == SoundCategory::Jingle && !v.is_fading_out() && !v.paused);
 
         let mut had_music_any = false;
-        let music_audible = !self.user.muted && !self.fast_forward_muted && self.user.music > 0.005;
+        let music_audible = !self.user.muted && !self.fast_forward_muted && self.user.master > 0.001 && self.user.music > 0.005;
 
         for f in 0..frames {
             for idx in 0..5 {
@@ -861,7 +935,7 @@ impl MixerState {
                         v.segment_idx += 1;
                         v.cursor = 0.0;
                     } else if v.loop_playlist {
-                        v.segment_idx = 0;
+                        v.segment_idx = v.loop_start_idx.min(v.playlist.len().saturating_sub(1));
                         v.cursor = 0.0;
                     } else {
                         self.voices.swap_remove(i);
@@ -879,15 +953,17 @@ impl MixerState {
                 } else {
                     idx0
                 };
-                let scale = bus_gain * duck * v.fade_gain * seg.gain_linear * (1.0 / 32768.0);
+                let linear_gain = bus_gain * duck * v.fade_gain * seg.gain_linear;
+                let scale = linear_gain * (1.0 / 32768.0);
                 let is_music = v.category == SoundCategory::Music;
                 // Keep beat analysis volume-normalized against the user's Music slider
                 // so lowering music volume still pulses smoothly unless muted.
-                let music_norm_scale = if is_music && music_audible {
-                    v.fade_gain * seg.gain_linear * (1.0 / 32768.0)
+                let music_norm_gain = if is_music && music_audible {
+                    v.fade_gain * seg.gain_linear
                 } else {
                     0.0
                 };
+                let music_norm_scale = music_norm_gain * (1.0 / 32768.0);
                 // 3D world SFX send full signal to biome reverb; dialogue gets a subtle room glue;
                 // stereo music, jingles, and crisp menu clicks stay dry.
                 let rev_send = match v.category {
@@ -897,16 +973,21 @@ impl MixerState {
                     SoundCategory::Voice => 0.48,
                     SoundCategory::Music | SoundCategory::Ambiance | SoundCategory::Jingle | SoundCategory::Menu => 0.0,
                 };
-                if (scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0)) || music_norm_scale > 1e-6 {
+                // Gate on pre-PCM-normalization linear gain (-120 dB floor), never on
+                // `scale` (which already divides by 32768 and would hard-mute quiet SFX,
+                // gem chimes, and powerup jingles whenever Master volume is set low!).
+                let mix_audible = linear_gain > 1e-6 && (gain_l > 0.0 || gain_r > 0.0);
+                let beat_audible = music_norm_gain > 1e-6;
+                if mix_audible || beat_audible {
                     if src_ch == 1 {
                         let s0 = seg.audio.samples[idx0] as f32;
                         let s1 = seg.audio.samples[idx1] as f32;
                         let raw = s0 + (s1 - s0) * frac;
-                        if music_norm_scale > 1e-6 {
+                        if beat_audible {
                             music_mono += raw * music_norm_scale;
                             has_music_frame = true;
                         }
-                        if scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0) {
+                        if mix_audible {
                             let s = raw * scale;
                             let vl = s * gain_l;
                             let vr = s * gain_r;
@@ -922,11 +1003,11 @@ impl MixerState {
                         let r1 = seg.audio.samples[idx1 * 2 + 1] as f32;
                         let raw_l = l0 + (l1 - l0) * frac;
                         let raw_r = r0 + (r1 - r0) * frac;
-                        if music_norm_scale > 1e-6 {
+                        if beat_audible {
                             music_mono += 0.5 * (raw_l + raw_r) * music_norm_scale;
                             has_music_frame = true;
                         }
-                        if scale > 1e-6 && (gain_l > 0.0 || gain_r > 0.0) {
+                        if mix_audible {
                             let sl = raw_l * scale;
                             let sr = raw_r * scale;
                             let (vl, vr) = if v.position.is_some() {
@@ -946,7 +1027,7 @@ impl MixerState {
                     }
                 }
 
-                v.cursor += seg.audio.sample_rate as f64 / self.sample_rate as f64;
+                v.cursor += (seg.audio.sample_rate as f64 * v.pitch_ratio) / self.sample_rate as f64;
                 if (v.cursor as usize) >= src_frames {
                     if seg.looping && v.playlist.len() == 1 && v.loop_playlist {
                         v.cursor -= src_frames as f64;
@@ -954,7 +1035,7 @@ impl MixerState {
                         v.segment_idx += 1;
                         v.cursor = 0.0;
                     } else if v.loop_playlist {
-                        v.segment_idx = 0;
+                        v.segment_idx = v.loop_start_idx.min(v.playlist.len().saturating_sub(1));
                         v.cursor = 0.0;
                     } else {
                         self.voices.swap_remove(i);
@@ -994,6 +1075,7 @@ impl MixerState {
             had_music_any,
         );
         self.publish_snapshot();
+        self.flush_in_flight_removals();
     }
 }
 
@@ -1013,9 +1095,28 @@ struct DecodeRequest {
     actor: Option<ActorId>,
     position: Option<Vec3>,
     rolloff: (f32, f32),
+    semaphore: Option<u32>,
+    pitch_ratio: f64,
     /// Generation counter for `SoundCategory::Voice` so superseded lines are
     /// dropped before reaching the mixer.
     voice_gen: u64,
+}
+
+/// Shared rate-limit & spatialization rule for repetitive ambient creatures,
+/// enemy idle vocalizations, and patrol banter so multiple actors across
+/// nearby rooms/floors never chorus-stack or spam every animation cycle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AmbientThrottle {
+    /// Shared cooldown group bucket (events in the same group share one timer).
+    group: u32,
+    /// Minimum quiet gap across all actors in the level (milliseconds).
+    global_cooldown_ms: u64,
+    /// Minimum quiet gap for the same actor (milliseconds).
+    per_actor_cooldown_ms: u64,
+    /// Optional room-scaled 3D rolloff `(near, far)` to stop cross-wall bleed.
+    rolloff: Option<(f32, f32)>,
+    /// Suppress while story/cutscene `Voice` dialogue is active.
+    suppress_during_voice: bool,
 }
 
 /// Ambient Knaaren patrol/taunt voicelines (`Play_VD_KN30_Kna2_07_01..10`)
@@ -1041,6 +1142,142 @@ fn is_globox_ambient_laugh(event_id: u32) -> bool {
     )
 }
 
+/// Ambient trapped-Teensie cage help cries (`Play_VOr_P*Help01`) emitted by
+/// looping cage idle animations (`SET_mTeensy` `state[0]` loops every 1.07s
+/// with `repeat_interval == 0` across multi-cage rooms like `Knaar_30`).
+fn is_cage_help_cry(event_id: u32) -> bool {
+    matches!(
+        event_id,
+        0x0043_0005 // Play_VOr_PWoHelp01 (Wood Teensie cage)
+            | 0x0043_0009 // Play_VOr_PMrHelp01 (Marsh/Swamp Teensie cage)
+            | 0x0043_0010 // Play_VOr_PHaHelp01 (Hoodlum HQ Teensie cage)
+            | 0x0043_0012 // Play_VOr_PtzHelp01 (Desert/Knaaren/Generic Teensie cage)
+            | 0x0043_001a // Play_VOr_PMoHelp01 (Mountain Teensie cage)
+    )
+}
+
+/// Returns the ambient rate-limiting / room-rolloff policy for repetitive
+/// enemy, companion, cage, and background creature sounds. Combat hit/attack
+/// cues and story dialogue (`Play_VD_*` outside patrol banter) return `None`.
+fn ambient_throttle_rule(event_id: u32) -> Option<AmbientThrottle> {
+    if is_knaaren_banter_voice(event_id) {
+        return Some(AmbientThrottle {
+            group: 1,
+            global_cooldown_ms: 18_000,
+            per_actor_cooldown_ms: 24_000,
+            rolloff: Some((5.0, 30.0)),
+            suppress_during_voice: true,
+        });
+    }
+    if is_globox_ambient_laugh(event_id) {
+        return Some(AmbientThrottle {
+            group: 4,
+            global_cooldown_ms: 10_000,
+            per_actor_cooldown_ms: 10_000,
+            rolloff: None,
+            suppress_during_voice: true,
+        });
+    }
+    if is_cage_help_cry(event_id) {
+        return Some(AmbientThrottle {
+            group: 5,
+            global_cooldown_ms: 12_000,
+            per_actor_cooldown_ms: 14_000,
+            rolloff: Some((5.0, 30.0)),
+            suppress_during_voice: true,
+        });
+    }
+    match event_id {
+        // Knaaren ambient patrol threats, growls, sniggers, panting, and calls
+        // (`Knaaren.st11`/`st27` fire `Play_VOr_KnThreat01` 3x per 2.5-3.7s cycle
+        // across 9-16 Knaaren actors in `Knaar_30`/`Knaar_45`!).
+        0x0027_0001 // Play_VOr_KnCall01
+            | 0x0027_0002 // Play_VOr_KnGrown01
+            | 0x0027_0007 // Play_VOr_KnSnigger01
+            | 0x0027_0008 // Play_VOr_KnPant01
+            | 0x0027_0014 // Play_VOr_KnThreat01
+        => Some(AmbientThrottle {
+            group: 2,
+            global_cooldown_ms: 3_800,
+            per_actor_cooldown_ms: 5_500,
+            rolloff: Some((4.0, 28.0)),
+            suppress_during_voice: true,
+        }),
+        // Knaaren bone/body creaks, squeaks, and jaw snaps (fired 3x per
+        // `st11`/`st27` cycle alongside threats -> 52-92x in 10s!).
+        0x001d_0001 // Play_PKr_BodySqueak01
+            | 0x001d_0002 // Play_PKr_OpenMouth01
+            | 0x001d_0003 // Play_PKr_CloseMouth01
+            | 0x001d_0007 // Play_PKr_BodyCreak01
+            | 0x001d_0008 // Play_PKr_BodyCreak02
+            | 0x001d_0009 // Play_PKr_BodyCreak03
+        => Some(AmbientThrottle {
+            group: 3,
+            global_cooldown_ms: 2_400,
+            per_actor_cooldown_ms: 3_800,
+            rolloff: Some((3.5, 22.0)),
+            suppress_during_voice: false,
+        }),
+        // Hoodlum idle breathing, thinking, sniggering, and groaning loops.
+        0x0014_0015 // Play_VOr_CSniBreathe01
+            | 0x0014_0043 // Play_VOr_CSniThink01
+            | 0x0015_000a // Play_VOr_CBfSnigger01
+            | 0x004d_000c // Play_VOr_CBoGroan01
+            | 0x002d_0009 // Play_VOr_XoPant01
+        => Some(AmbientThrottle {
+            group: 6,
+            global_cooldown_ms: 4_500,
+            per_actor_cooldown_ms: 6_500,
+            rolloff: Some((4.0, 28.0)),
+            suppress_during_voice: true,
+        }),
+        // Rayman idle breathing / panting loops.
+        0x000d_0004 // Play_VOr_RmPant01
+            | 0x000d_0009 // Play_VOr_RmBreathe01
+        => Some(AmbientThrottle {
+            group: 7,
+            global_cooldown_ms: 4_500,
+            per_actor_cooldown_ms: 4_500,
+            rolloff: None,
+            suppress_during_voice: true,
+        }),
+        // Ambient cave bats & dungeon rats/mice.
+        0x004e_0003 // Play_PVr_Bat01
+        => Some(AmbientThrottle {
+            group: 8,
+            global_cooldown_ms: 3_500,
+            per_actor_cooldown_ms: 5_000,
+            rolloff: Some((4.0, 28.0)),
+            suppress_during_voice: false,
+        }),
+        0x004e_0002 // Play_PVr_Mouse01
+        => Some(AmbientThrottle {
+            group: 9,
+            global_cooldown_ms: 3_500,
+            per_actor_cooldown_ms: 5_000,
+            rolloff: Some((3.5, 24.0)),
+            suppress_during_voice: false,
+        }),
+        // Ambient wildlife / swamp / forest critters (each species gets its own bucket).
+        0x004e_0004 // Play_PVr_Turtle01
+            | 0x004e_0005 // Play_PVr_Tribelle01
+            | 0x004e_000a // Play_PVr_Luisiane01
+            | 0x004e_000f // Play_PVr_Chameleon01
+            | 0x004e_0021 // Play_PVr_Fish01
+            | 0x004e_002a // Play_PVr_ZozioSing01
+            | 0x004e_002f // Play_PVr_UglyCry01
+            | 0x004e_0037 // Play_PVr_ManoWait01
+        => Some(AmbientThrottle {
+            group: event_id,
+            global_cooldown_ms: 3_500,
+            per_actor_cooldown_ms: 5_000,
+            rolloff: Some((4.0, 28.0)),
+            suppress_during_voice: false,
+        }),
+        _ => None,
+    }
+}
+
 /// Returns true for one-shot music jingles, powerup pickup fanfares, and short
 /// non-looping stingers/outros that must play once rather than loop infinitely.
 fn is_one_shot_music(category: SoundCategory, event_name: &str, playlist: &[PlaylistSegment]) -> bool {
@@ -1049,9 +1286,13 @@ fn is_one_shot_music(category: SoundCategory, event_name: &str, playlist: &[Play
     }
     let lower = event_name.to_ascii_lowercase();
     if lower.starts_with("play_mj_")
+        || lower.starts_with("play_mjt_")
+        || lower.starts_with("play_mgr_")
         || lower.starts_with("play_mvt_rm_")
         || lower.ends_with("_ou")
+        || lower.ends_with("_ou2")
         || lower.ends_with("_outro")
+        || lower.ends_with("_01out")
     {
         return true;
     }
@@ -1453,13 +1694,11 @@ pub struct AudioEngine {
     rng: u64,
     data_dir: std::path::PathBuf,
     lang: LangTag,
-    /// Shared cooldown timestamp for ambient Knaaren patrol/taunt voicelines
-    /// (`Play_VD_KN30_Kna2_07_01..10`) so multiple Knaaren never chain taunts
-    /// back-to-back across rooms with zero silence.
-    last_knaaren_banter: Option<std::time::Instant>,
-    /// Cooldown timestamp for repetitive ambient Globox laughs/giggles so
-    /// `Mic_mGlobox` idle/drunk loops don't laugh incessantly every second.
-    last_globox_laugh: Option<std::time::Instant>,
+    /// Shared per-group cooldown timestamps for ambient enemy/creature/banter
+    /// throttle rules (`ambient_throttle_rule`).
+    ambient_group_last: HashMap<u32, std::time::Instant>,
+    /// Per-(group, actor) cooldown timestamps for ambient throttle rules.
+    ambient_actor_last: HashMap<(u32, ActorId), std::time::Instant>,
     /// Last pushed acoustic environment (only sends `MixerOp` on change).
     last_env: AudioEnvironment,
     /// Live player-in-water surface state so Rayman's animation footstep events
@@ -1571,8 +1810,8 @@ impl AudioEngine {
             rng: 0x517c_c1b7_2722_0a95,
             data_dir: data_dir.to_path_buf(),
             lang,
-            last_knaaren_banter: None,
-            last_globox_laugh: None,
+            ambient_group_last: HashMap::new(),
+            ambient_actor_last: HashMap::new(),
             last_env: AudioEnvironment::DRY,
             player_in_water: false,
             player_water_deep: false,
@@ -1701,6 +1940,8 @@ impl AudioEngine {
             actor: None,
             position: Some(pos),
             rolloff,
+            semaphore: None,
+            pitch_ratio: 1.0,
             voice_gen: 0,
         };
         if let Some(mut voice) = build_voice(&self.archives, &self.cache, req) {
@@ -1733,7 +1974,10 @@ impl AudioEngine {
                 looping: false,
             }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 0.0,
             fade_target: 1.0,
@@ -1808,13 +2052,12 @@ impl AudioEngine {
             actor_positions,
         });
 
-        // Coalesce same-frame Play + Stop pairs targeting the exact same
-        // `(target_uuid, actor)` (e.g. `Knaar_45` `NIN_m_SPODalle`'s 3-SPO loop
-        // emitting `Play_BCb_StoneMoving01` on iteration 0 and `Stop_BCb_StoneMoving01`
-        // on iteration 1 of the same tick), preventing 60Hz stutter-pop spam.
+        // Coalesce same-frame Play + Stop pairs (target `Stop_*`, `StopCategory`,
+        // or `StopAll` occurring later in the same tick), preventing 60Hz
+        // stutter-pop spam and avoiding wasted background decodes.
         let mut cancelled_plays = vec![false; commands.len()];
         for i in 0..commands.len() {
-            let SoundCommand::Play { event_id: play_ev, actor: play_actor, .. } = commands[i] else {
+            let SoundCommand::Play { category: play_cat, event_id: play_ev, actor: play_actor, .. } = commands[i] else {
                 continue;
             };
             let Some(pev) = self.bank.event(play_ev) else { continue };
@@ -1823,16 +2066,27 @@ impl AudioEngine {
             }
             let target = pev.target;
             for later in &commands[i + 1..] {
-                if let SoundCommand::Play { event_id: stop_ev, actor: stop_actor, .. } = *later {
-                    if let Some(sev) = self.bank.event(stop_ev) {
-                        if sev.action == EventAction::Stop
-                            && sev.target == target
-                            && (stop_actor.is_none() || stop_actor == play_actor)
-                        {
-                            cancelled_plays[i] = true;
-                            break;
+                match *later {
+                    SoundCommand::StopAll => {
+                        cancelled_plays[i] = true;
+                        break;
+                    }
+                    SoundCommand::StopCategory(stop_cat) if stop_cat == play_cat => {
+                        cancelled_plays[i] = true;
+                        break;
+                    }
+                    SoundCommand::Play { event_id: stop_ev, actor: stop_actor, .. } => {
+                        if let Some(sev) = self.bank.event(stop_ev) {
+                            if sev.action == EventAction::Stop
+                                && sev.target == target
+                                && (stop_actor.is_none() || stop_actor == play_actor)
+                            {
+                                cancelled_plays[i] = true;
+                                break;
+                            }
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -1901,6 +2155,21 @@ impl AudioEngine {
         }
     }
 
+    fn is_voice_bus_active(&self) -> bool {
+        if let Ok(s) = self.snapshot.lock() {
+            if s.voice_playing {
+                return true;
+            }
+        }
+        if let Ok(map) = self.in_flight.lock() {
+            let cur_gen = self.voice_gen.load(Ordering::Acquire);
+            if map.values().any(|e| e.category == SoundCategory::Voice && e.voice_gen == cur_gen) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_event_active_on_bus(&self, category: SoundCategory, event_id: u32) -> bool {
         if let Ok(s) = self.snapshot.lock() {
             if s.active.iter().any(|&(ev, _, cat)| cat == category && ev == event_id) {
@@ -1918,11 +2187,31 @@ impl AudioEngine {
         false
     }
 
+    fn is_semaphore_busy(&self, sem: u32) -> bool {
+        if sem == 7 && self.is_voice_bus_active() {
+            return true;
+        }
+        if let Ok(s) = self.snapshot.lock() {
+            if s.active_semaphores.iter().any(|&(active_sem, _)| active_sem == sem) {
+                return true;
+            }
+        }
+        if let Ok(map) = self.in_flight.lock() {
+            let cur_gen = self.voice_gen.load(Ordering::Acquire);
+            if map.values().any(|e| {
+                e.semaphore == Some(sem) && (e.category != SoundCategory::Voice || e.voice_gen == cur_gen)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn handle_command(&mut self, cmd: SoundCommand, listener_pos: Vec3, player_pos: Option<Vec3>) {
         match cmd {
             SoundCommand::Play { handle, category, event_id, actor, position, rolloff } => {
                 // Check if this event is a Stop_* event in the DARE bank.
-                if let Some(ev) = self.bank.event(event_id) {
+                let (semaphore, pitch_jitter) = if let Some(ev) = self.bank.event(event_id) {
                     if ev.action == EventAction::Stop {
                         let target = ev.target;
                         // Also cancel any still-decoding in-flight request matching this target.
@@ -1936,7 +2225,10 @@ impl AudioEngine {
                         self.send_op(MixerOp::StopTarget { target, actor });
                         return;
                     }
-                }
+                    (ev.semaphore_id(), ev.pitch_jitter())
+                } else {
+                    (None, 0.0)
+                };
 
                 // Avoid restarting music, ambiance, or an identical voice line
                 // that is already actively playing or decoding.
@@ -1948,13 +2240,14 @@ impl AudioEngine {
 
                 // Player pickup chimes & HUD alerts are emitted either from a
                 // parked cheap-character manager (`NIK_mPickup` 100-300u away from
-                // the collected gem!) or from Rayman/GenGratificator. Play them as
-                // crisp 2D non-attenuated HUD SFX (`position = None`, `actor = None`)
-                // so distance never silences them and rapid gem trails arpeggiate
-                // cleanly without hitting the per-actor bounce retrigger guard.
+                // the collected gem/crown!) or from Rayman/GenGratificator. Play
+                // them as crisp 2D non-attenuated HUD SFX (`position = None`,
+                // `actor = None`) so distance never silences them and rapid gem
+                // trails arpeggiate cleanly without hitting the per-actor guard.
                 let is_hud_2d_sfx = matches!(
                     event_id,
                     0x000b_0046 // Play_RSb_TimerOffAlert01 (suit expiry alert)
+                    | 0x002a_008e // Play_BDb_TimerOffAlert01 (timer expiry alert)
                     | 0x002a_00ce // Play_BDr_LogoOff01 (Wood_50 Master Kaag arena switch cue)
                     | 0x002a_00cf // Play_BDr_LogoOn01 (Wood_50 Master Kaag blue light cue)
                     | 0x002a_00d0 // Play_BDr_SwitchActive01 (Wood_50 blue switch active)
@@ -1965,50 +2258,74 @@ impl AudioEngine {
                     | 0x0055_0015 // Play_OI_Diamond01 (yellow/red/green gem)
                     | 0x0055_0016 // Play_OI_Diamond02 (gem)
                     | 0x0055_0017 // Play_OI_Diamond03 (gem)
+                    | 0x0055_0018 // Play_OIr_Crown01 (crown jewel pickup via NIK_mPickup)
                     | 0x0055_0019 // Play_OIr_LocketGem01 (cage medallion chime)
                     | 0x0052_0025 // LAU_mLums red lum heal chime
                 );
 
-                // Ambient Knaaren patrol/taunt voicelines (`Play_VD_KN30_Kna2_07_01..10`)
-                // are triggered independently every 8s by every `EbK_Knaaren_Simple`
-                // and `ODA_BotKnaaren` in `Knaar_10`/`Knaar_20`/`Knaar_30`. Spatialize
-                // and distance-cull them in 3D and enforce a shared banter cooldown
-                // while keeping story/cutscene/companion dialogue crisp 2D.
+                // Never distance-cull looping 3D world SFX (`NIK_mGenSound` rivers,
+                // waterfalls, fires, cauldrons, acid, lava, engines) on launch:
+                // they are emitted once on tick 1 while Rayman is 100-450u away and
+                // must fade in smoothly as he approaches!
+                let is_looping_sfx = category == SoundCategory::Sound
+                    && (self.bank.is_looping_event(event_id) || event_id == 0x000b_0046);
+
+                // Unified ambient rate-limiting & room-scaled spatialization for
+                // repetitive Knaaren banter/threats/creaks, Globox laughs, Teensie
+                // cage cries, Hoodlum idle breathing, and background wildlife.
                 let is_knaaren_banter = category == SoundCategory::Voice && is_knaaren_banter_voice(event_id);
-                if is_knaaren_banter {
-                    if let Some(prev) = self.last_knaaren_banter {
-                        if prev.elapsed() < std::time::Duration::from_secs(16) {
-                            return;
-                        }
-                    }
-                }
-
-                // Rate-limit repetitive ambient Globox laughs/giggles (drunk idle/float
-                // loops & looping anim events) so he doesn't laugh back-to-back every
-                // second, while leaving all scripted story dialogue untouched.
-                let is_globox_laugh = matches!(category, SoundCategory::Sound | SoundCategory::Voice)
-                    && is_globox_ambient_laugh(event_id);
-                if is_globox_laugh {
-                    if let Some(prev) = self.last_globox_laugh {
-                        if prev.elapsed() < std::time::Duration::from_secs(10) {
-                            return;
-                        }
-                    }
-                }
-
-                // Skip faraway 3D one-shot SFX (and distant Knaaren banter) before decoding.
-                let rolloff = if is_knaaren_banter {
-                    (7.0, 36.0)
+                let throttle = if matches!(category, SoundCategory::Sound | SoundCategory::Voice) {
+                    ambient_throttle_rule(event_id)
                 } else {
-                    rolloff.unwrap_or(DEFAULT_ROLLOFF)
+                    None
                 };
-                if (category == SoundCategory::Sound && !is_hud_2d_sfx) || is_knaaren_banter {
-                    if let Some(pos) = position {
-                        let dist = player_pos.map_or_else(
-                            || pos.distance(listener_pos),
-                            |pp| pos.distance(listener_pos).min(pos.distance(pp)),
-                        );
-                        if dist > rolloff.1 * 1.15 {
+                if let Some(rule) = throttle {
+                    if rule.suppress_during_voice && self.is_voice_bus_active() {
+                        return;
+                    }
+                    if let Some(prev) = self.ambient_group_last.get(&rule.group) {
+                        if prev.elapsed() < std::time::Duration::from_millis(rule.global_cooldown_ms) {
+                            return;
+                        }
+                    }
+                    if let Some(a) = actor {
+                        if let Some(prev) = self.ambient_actor_last.get(&(rule.group, a)) {
+                            if prev.elapsed() < std::time::Duration::from_millis(rule.per_actor_cooldown_ms) {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                let rolloff = throttle
+                    .and_then(|r| r.rolloff)
+                    .unwrap_or_else(|| rolloff.unwrap_or(DEFAULT_ROLLOFF));
+                let dist = position.map(|pos| {
+                    player_pos.map_or_else(
+                        || pos.distance(listener_pos),
+                        |pp| pos.distance(listener_pos).min(pos.distance(pp)),
+                    )
+                });
+
+                // Skip faraway 3D *one-shot* SFX (and distant Knaaren banter) before
+                // decoding; keep looping 3D world emitters alive so they fade in on approach.
+                if (category == SoundCategory::Sound && !is_hud_2d_sfx && !is_looping_sfx) || is_knaaren_banter {
+                    if let Some(d) = dist {
+                        if d > rolloff.1 * 1.15 {
+                            return;
+                        }
+                    }
+                }
+
+                // Honor DARE's built-in event semaphore (`CEventResData.params[1]`,
+                // `Rayman3.exe` `0x40bb6f`) on `SoundCategory::Sound`: prevents
+                // vocalizations/grunts (sem 7) from talking over active dialogue or
+                // overlapping each other, and keeps timers/helico/wings (sem 2/3/4/5/8/11/12)
+                // mutually exclusive without ever blocking scripted `Voice`/`Music`/`Jingle` lines.
+                if category == SoundCategory::Sound {
+                    let in_hearing_range = dist.is_none_or(|d| d < rolloff.1);
+                    if let Some(sem) = semaphore {
+                        if (!is_looping_sfx || in_hearing_range) && self.is_semaphore_busy(sem) {
                             return;
                         }
                     }
@@ -2060,11 +2377,12 @@ impl AudioEngine {
                         seg.gain_linear *= water_step_gain_boost;
                     }
                 }
-                if is_knaaren_banter {
-                    self.last_knaaren_banter = Some(std::time::Instant::now());
-                }
-                if is_globox_laugh {
-                    self.last_globox_laugh = Some(std::time::Instant::now());
+                if let Some(rule) = throttle {
+                    let now = std::time::Instant::now();
+                    self.ambient_group_last.insert(rule.group, now);
+                    if let Some(a) = actor {
+                        self.ambient_actor_last.insert((rule.group, a), now);
+                    }
                 }
 
                 let voice_gen = if category == SoundCategory::Voice {
@@ -2073,15 +2391,26 @@ impl AudioEngine {
                     0
                 };
 
+                let pitch_ratio = if category == SoundCategory::Sound && !is_looping_sfx && pitch_jitter > 0.0 {
+                    let u = (((self.rng >> 24) & 0xffff) as f64) / 65535.0;
+                    (1.0 + (u * 2.0 - 1.0) * (pitch_jitter as f64)).clamp(0.70, 1.35)
+                } else {
+                    1.0
+                };
+
+                let resolved_looping = is_looping_sfx || resolved.segments.iter().any(|s| s.looping);
+                let voice_position = ((matches!(category, SoundCategory::Sound) && !is_hud_2d_sfx) || is_knaaren_banter)
+                    .then_some(position)
+                    .flatten();
                 let req = DecodeRequest {
                     handle,
                     category,
                     resolved,
                     actor: if is_hud_2d_sfx { None } else { actor },
-                    position: ((matches!(category, SoundCategory::Sound) && !is_hud_2d_sfx) || is_knaaren_banter)
-                        .then_some(position)
-                        .flatten(),
+                    position: voice_position,
                     rolloff,
+                    semaphore,
+                    pitch_ratio,
                     voice_gen,
                 };
 
@@ -2094,7 +2423,8 @@ impl AudioEngine {
                 if is_small_pcm {
                     if let Some(voice) = build_voice(&self.archives, &self.cache, req) {
                         // Also record immediately in the snapshot so the current
-                        // frame sees it active even before the next callback.
+                        // frame sees it active (including semaphore occupancy)
+                        // even before the next audio callback.
                         if let Ok(mut snap) = self.snapshot.lock() {
                             if voice.category == SoundCategory::Voice {
                                 snap.voice_playing = true;
@@ -2102,6 +2432,11 @@ impl AudioEngine {
                                 snap.music_playing = true;
                             }
                             snap.active.push((voice.event_id, voice.handle, voice.category));
+                            if let Some(sem) = voice.semaphore {
+                                if dist.is_none_or(|d| d < rolloff.1) {
+                                    snap.active_semaphores.push((sem, voice.category));
+                                }
+                            }
                         }
                         self.send_op(MixerOp::AddVoice(voice));
                     }
@@ -2117,6 +2452,8 @@ impl AudioEngine {
                                 wav_uuids,
                                 category,
                                 actor,
+                                semaphore: dist.is_none_or(|d| d < rolloff.1).then_some(semaphore).flatten(),
+                                looping: resolved_looping,
                                 voice_gen,
                             },
                         );
@@ -2137,6 +2474,7 @@ impl AudioEngine {
                 }
                 if let Ok(mut snap) = self.snapshot.lock() {
                     snap.active.retain(|&(_, _, c)| c != cat);
+                    snap.active_semaphores.retain(|&(_, c)| c != cat);
                     if cat == SoundCategory::Voice {
                         snap.voice_playing = false;
                     } else if cat == SoundCategory::Music {
@@ -2146,8 +2484,11 @@ impl AudioEngine {
                 self.send_op(MixerOp::StopCategory(cat));
             }
             SoundCommand::StopActor(actor) => {
+                // Only cancel *looping* in-flight decodes on actor death/deactivation
+                // (matching `MixerOp::StopActor`), so one-shot ADPCM death SFX emitted
+                // right before `KillPerso(Me)` still finish playing cleanly.
                 if let Ok(mut map) = self.in_flight.lock() {
-                    map.retain(|_, e| e.actor != Some(actor));
+                    map.retain(|_, e| !(e.actor == Some(actor) && e.looping));
                 }
                 self.send_op(MixerOp::StopActor(actor));
             }
@@ -2160,6 +2501,7 @@ impl AudioEngine {
                     snap.voice_playing = false;
                     snap.music_playing = false;
                     snap.active.clear();
+                    snap.active_semaphores.clear();
                 }
                 self.send_op(MixerOp::StopAll);
             }
@@ -2197,9 +2539,13 @@ fn build_voice(
                 Ok(decoded) => {
                     let arc = Arc::new(decoded);
                     if let Ok(mut c) = cache.lock() {
-                        // Keep decoded cache bounded (~256 unique waves).
-                        if c.len() > 256 {
-                            c.clear();
+                        // Keep decoded cache bounded (~384 unique waves), evicting
+                        // unreferenced waves first so active/common SFX don't spike.
+                        if c.len() > 384 {
+                            c.retain(|_, v| Arc::strong_count(v) > 1);
+                            if c.len() > 384 {
+                                c.clear();
+                            }
                         }
                         c.insert(seg.wave.key, arc.clone());
                     }
@@ -2228,11 +2574,12 @@ fn build_voice(
         return None;
     }
 
-    let is_jingle = is_one_shot_music(req.category, &req.resolved.event_name, &playlist);
-    let loop_playlist = !is_jingle
+    let is_one_shot = req.resolved.one_shot || is_one_shot_music(req.category, &req.resolved.event_name, &playlist);
+    let loop_playlist = !is_one_shot
         && req.category != SoundCategory::Voice
         && (matches!(req.category, SoundCategory::Music | SoundCategory::Ambiance)
             || playlist.iter().any(|s| s.looping));
+    let loop_start_idx = req.resolved.loop_start_idx.min(playlist.len().saturating_sub(1));
     let fade_in = matches!(req.category, SoundCategory::Music | SoundCategory::Ambiance);
 
     Some(Voice {
@@ -2245,7 +2592,10 @@ fn build_voice(
         rolloff: req.rolloff,
         playlist,
         segment_idx: 0,
+        loop_start_idx,
         loop_playlist,
+        semaphore: req.semaphore,
+        pitch_ratio: req.pitch_ratio,
         cursor: 0.0,
         // Gentle 3ms anti-click ramp on SFX/voice starts; 250ms fade-in on music/ambiance.
         fade_gain: 0.0,
@@ -2515,7 +2865,10 @@ mod tests {
             rolloff: (6.0, 50.0),
             playlist: vec![PlaylistSegment { wav_uuid: (3, 1), audio: test_tone(48000, 256, 16384), gain_linear: 1.0, looping: false }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2556,7 +2909,10 @@ mod tests {
             rolloff: DEFAULT_ROLLOFF,
             playlist: vec![PlaylistSegment { wav_uuid: (3, id), audio: test_tone(48000, 48000, 12000), gain_linear: 1.0, looping: true }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: true,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2596,7 +2952,10 @@ mod tests {
             rolloff: DEFAULT_ROLLOFF,
             playlist: vec![PlaylistSegment { wav_uuid: (3, ev), audio: test_tone(48000, 48000, 12000), gain_linear: 1.0, looping: false }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2625,7 +2984,10 @@ mod tests {
             rolloff: DEFAULT_ROLLOFF,
             playlist: vec![PlaylistSegment { wav_uuid: (3, 0x460000), audio: test_tone(48000, 4800, 8000), gain_linear: 1.0, looping: true }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: true,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2648,7 +3010,10 @@ mod tests {
             rolloff: DEFAULT_ROLLOFF,
             playlist: vec![PlaylistSegment { wav_uuid: (3, 0x370008), audio: test_tone(48000, 24000, 10000), gain_linear: 1.0, looping: false }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2680,7 +3045,10 @@ mod tests {
             rolloff: DEFAULT_ROLLOFF,
             playlist: vec![PlaylistSegment { wav_uuid: (3, 0x550014), audio: test_tone(48000, 256, 16000), gain_linear: 1.0, looping: false }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2795,7 +3163,10 @@ mod tests {
             rolloff: DEFAULT_ROLLOFF,
             playlist: vec![PlaylistSegment { wav_uuid: (3, 0x0012_0001), audio: test_tone(48_000, 1024, 20_000), gain_linear: 1.0, looping: false }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2862,7 +3233,10 @@ mod tests {
             rolloff: DEFAULT_ROLLOFF,
             playlist: vec![PlaylistSegment { wav_uuid: (3, 1), audio: decoded, gain_linear: 1.0, looping: false }],
             segment_idx: 0,
+            loop_start_idx: 0,
             loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
             cursor: 0.0,
             fade_gain: 1.0,
             fade_target: 1.0,
@@ -2921,5 +3295,393 @@ mod tests {
         assert!(is_globox_ambient_laugh(0x0039_0013));
         assert!(is_globox_ambient_laugh(0x0040_00d7));
         assert!(!is_globox_ambient_laugh(0x0040_0001));
+
+        // All 5 Teensie cage help cries across worlds are classified for shared cooldown & 3D culling.
+        for id in [0x0043_0005, 0x0043_0009, 0x0043_0010, 0x0043_0012, 0x0043_001a] {
+            assert!(is_cage_help_cry(id), "expected cage help cry {id:#x} to be classified");
+        }
+        assert!(!is_cage_help_cry(0x0055_0015));
+        assert!(!is_cage_help_cry(0x0047_0051));
+    }
+
+    #[test]
+    fn low_master_volume_preserves_quiet_sfx_gems_and_powerdown_jingles() {
+        let user = AudioSettings { master: 0.05, music: 0.8, sfx: 1.0, voice: 1.0, muted: false };
+        let cases = [
+            ("yellow_gem_Diamond01", SoundCategory::Sound, 0.546f32),
+            ("green_gem_Diamond03", SoundCategory::Sound, 0.626),
+            ("suit_PowerDown", SoundCategory::Jingle, 0.546),
+            ("footstep_SRs_RmRight", SoundCategory::Sound, 0.310),
+            ("ambiance_KnaarenDry", SoundCategory::Ambiance, 0.389),
+            ("ducked_music", SoundCategory::Music, 0.450),
+        ];
+        for (label, cat, gain_linear) in cases {
+            let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+            let in_flight = Arc::new(Mutex::new(HashMap::new()));
+            let beat = Arc::new(MusicBeatShared::default());
+            let mut mixer = MixerState::new(48_000.0, user, snap, in_flight, beat);
+            mixer.add_voice(Voice {
+                handle: 1,
+                event_id: 0x0055_0015,
+                target_uuid: (3, 1),
+                category: cat,
+                actor: None,
+                position: None,
+                rolloff: DEFAULT_ROLLOFF,
+                playlist: vec![PlaylistSegment {
+                    wav_uuid: (3, 1),
+                    audio: test_tone(48_000, 512, 16_384),
+                    gain_linear,
+                    looping: false,
+                }],
+                segment_idx: 0,
+                loop_start_idx: 0,
+                loop_playlist: false,
+                semaphore: None,
+                pitch_ratio: 1.0,
+                cursor: 0.0,
+                fade_gain: 1.0,
+                fade_target: 1.0,
+                fade_rate: 300.0,
+                paused: false,
+            });
+            let mut buf = vec![0.0f32; 128 * 2];
+            mixer.mix_into(&mut buf, 2);
+            let peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            assert!(
+                peak > 0.004,
+                "{label} (cat={cat:?}, gain={gain_linear}) must stay audible at master=0.05 (peak={peak})"
+            );
+        }
+
+        // Even at master=0.01 (1%), quiet 0.31-gain SFX must still mix cleanly instead of hard-gating to 0.
+        let tiny_user = AudioSettings { master: 0.01, music: 0.5, sfx: 0.5, voice: 0.5, muted: false };
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48_000.0, tiny_user, snap, in_flight, beat);
+        mixer.add_voice(Voice {
+            handle: 2,
+            event_id: 0x000c_0002,
+            target_uuid: (3, 2),
+            category: SoundCategory::Sound,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment {
+                wav_uuid: (3, 2),
+                audio: test_tone(48_000, 512, 16_384),
+                gain_linear: 0.31,
+                looping: false,
+            }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        let mut buf = vec![0.0f32; 64 * 2];
+        mixer.mix_into(&mut buf, 2);
+        let peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.0005, "1% master + 50% sfx quiet footstep must still mix cleanly (peak={peak})");
+    }
+
+    #[test]
+    fn voice_eviction_preserves_2d_hud_sfx_and_clears_contended_in_flight() {
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap, in_flight.clone(), beat);
+
+        // 1. Add a 2D HUD gem chime first, then fill all remaining slots with 3D world SFX.
+        mixer.add_voice(Voice {
+            handle: 1,
+            event_id: 0x0055_0015,
+            target_uuid: (3, 1),
+            category: SoundCategory::Sound,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 1), audio: test_tone(48_000, 48_000, 12_000), gain_linear: 0.55, looping: false }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        for i in 1..MAX_VOICES {
+            mixer.add_voice(Voice {
+                handle: (i + 1) as i32,
+                event_id: 0x0027_0014,
+                target_uuid: (3, 100 + i as u32),
+                category: SoundCategory::Sound,
+                actor: Some(i),
+                position: Some(Vec3::new((i as f32) * 0.5, 0.0, 0.0)),
+                rolloff: DEFAULT_ROLLOFF,
+                playlist: vec![PlaylistSegment { wav_uuid: (3, 100 + i as u32), audio: test_tone(48_000, 48_000, 8_000), gain_linear: 0.5, looping: false }],
+                segment_idx: 0,
+                loop_start_idx: 0,
+                loop_playlist: false,
+                semaphore: None,
+                pitch_ratio: 1.0,
+                cursor: 0.0,
+                fade_gain: 1.0,
+                fade_target: 1.0,
+                fade_rate: 300.0,
+                paused: false,
+            });
+        }
+        // Adding one more voice must evict the farthest 3D SFX (handle == MAX_VOICES), NOT the 2D gem chime!
+        mixer.add_voice(Voice {
+            handle: 999,
+            event_id: 0x0055_0016,
+            target_uuid: (3, 999),
+            category: SoundCategory::Sound,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 999), audio: test_tone(48_000, 48_000, 12_000), gain_linear: 0.55, looping: false }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        assert!(mixer.voices.iter().any(|v| v.handle == 1), "2D HUD gem chime must survive 3D voice eviction");
+        assert!(!mixer.voices.iter().any(|v| v.handle == MAX_VOICES as i32), "farthest 3D SFX should be evicted first");
+
+        // 2. If `in_flight` is temporarily locked during `add_voice`, the next `mix_into` must still drain it.
+        {
+            let mut guard = in_flight.lock().unwrap();
+            guard.insert(
+                777,
+                InFlightEntry {
+                    event_id: 0x0047_0051,
+                    target_uuid: (3, 777),
+                    wav_uuids: vec![(3, 777)],
+                    category: SoundCategory::Voice,
+                    actor: None,
+                    semaphore: Some(7),
+                    looping: false,
+                    voice_gen: 1,
+                },
+            );
+            mixer.add_voice(Voice {
+                handle: 777,
+                event_id: 0x0047_0051,
+                target_uuid: (3, 777),
+                category: SoundCategory::Voice,
+                actor: None,
+                position: None,
+                rolloff: DEFAULT_ROLLOFF,
+                playlist: vec![PlaylistSegment { wav_uuid: (3, 777), audio: test_tone(48_000, 4096, 10_000), gain_linear: 1.0, looping: false }],
+                segment_idx: 0,
+                loop_start_idx: 0,
+                loop_playlist: false,
+                semaphore: Some(7),
+                pitch_ratio: 1.0,
+                cursor: 0.0,
+                fade_gain: 1.0,
+                fade_target: 1.0,
+                fade_rate: 300.0,
+                paused: false,
+            });
+            assert!(guard.contains_key(&777), "locked map defers removal without blocking realtime thread");
+        }
+        let mut buf = vec![0.0f32; 64 * 2];
+        mixer.mix_into(&mut buf, 2);
+        assert!(!in_flight.lock().unwrap().contains_key(&777), "deferred in-flight removal must flush cleanly on next callback");
+    }
+
+    #[test]
+    fn installed_knaar_30_gems_suit_jingles_and_ambiance_mix_cleanly_at_low_master() {
+        let Some(data_dir) = r3_data::install::guess() else { return };
+        let bank = SoundBank::load_for_level(&data_dir, "knaar_30").expect("load knaar_30 bank");
+        let archives = AudioArchives::open(&data_dir).expect("open audio archives");
+        let cache = Mutex::new(HashMap::new());
+        let user = AudioSettings { master: 0.05, music: 0.8, sfx: 1.0, voice: 1.0, muted: false };
+        let cases = [
+            ("Play_OI_Diamond01", 0x0055_0015u32, SoundCategory::Sound),
+            ("Play_OI_Diamond02", 0x0055_0016, SoundCategory::Sound),
+            ("Play_OI_Diamond03", 0x0055_0017, SoundCategory::Sound),
+            ("Play_RSb_TimerOffAlert01", 0x000b_0046, SoundCategory::Sound),
+            ("Play_MJ_Rm_01PowerDown", 0x003b_0027, SoundCategory::Jingle),
+            ("Play_MJ_Rm_01PowerUp", 0x003b_0028, SoundCategory::Jingle),
+            ("Play_SRs_RmRight", 0x000c_0002, SoundCategory::Sound),
+        ];
+        for (label, ev_id, cat) in cases {
+            let resolved = bank
+                .resolve(ev_id, r3_data::sound::LANG_DE, 1)
+                .unwrap_or_else(|| panic!("resolve {label} ({ev_id:#x})"));
+            let voice = build_voice(
+                &archives,
+                &cache,
+                DecodeRequest {
+                    handle: 1,
+                    category: cat,
+                    resolved,
+                    actor: None,
+                    position: None,
+                    rolloff: DEFAULT_ROLLOFF,
+                    semaphore: None,
+                    pitch_ratio: 1.0,
+                    voice_gen: 0,
+                },
+            )
+            .unwrap_or_else(|| panic!("build_voice {label}"));
+            let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+            let in_flight = Arc::new(Mutex::new(HashMap::new()));
+            let beat = Arc::new(MusicBeatShared::default());
+            let mut mixer = MixerState::new(48_000.0, user, snap, in_flight, beat);
+            mixer.add_voice(voice);
+            // Mix 200ms (9600 frames) so both fade-in ramp and full transient play through.
+            let mut buf = vec![0.0f32; 9600 * 2];
+            mixer.mix_into(&mut buf, 2);
+            let peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            assert!(
+                peak > 0.002,
+                "{label} ({ev_id:#x}) must produce audible output at master=0.05 (peak={peak})"
+            );
+        }
+    }
+
+    #[test]
+    fn playlist_loop_start_idx_plays_intro_once_then_loops_body() {
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap, in_flight, beat);
+
+        // Segment 0 = 100-frame intro (amp 20_000), Segment 1 = 100-frame body (amp 5_000).
+        mixer.add_voice(Voice {
+            handle: 1,
+            event_id: 0x0045_0000,
+            target_uuid: (3, 1),
+            category: SoundCategory::Music,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![
+                PlaylistSegment { wav_uuid: (3, 10), audio: test_tone(48_000, 100, 20_000), gain_linear: 1.0, looping: false },
+                PlaylistSegment { wav_uuid: (3, 11), audio: test_tone(48_000, 100, 5_000), gain_linear: 1.0, looping: false },
+            ],
+            segment_idx: 0,
+            loop_start_idx: 1,
+            loop_playlist: true,
+            semaphore: None,
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 100.0,
+            paused: false,
+        });
+
+        let mut buf = vec![0.0f32; 100 * 2];
+        mixer.mix_into(&mut buf, 2);
+        assert_eq!(mixer.voices[0].segment_idx, 1, "after intro finishes, must advance to body");
+        // Mix through 3 full body lengths; must stay on segment 1 and never wrap back to intro 0!
+        for _ in 0..3 {
+            mixer.mix_into(&mut buf, 2);
+            assert_eq!(mixer.voices[0].segment_idx, 1, "loop must wrap to loop_start_idx=1, skipping intro");
+        }
+    }
+
+    #[test]
+    fn knaaren_creatures_and_mjt_jingles_throttle_and_classify_properly() {
+        // Knaaren patrol threats & body creaks must be rate-limited with room-scaled rolloff,
+        // while combat hits/attacks stay immediate.
+        let threat = ambient_throttle_rule(0x0027_0014).expect("Play_VOr_KnThreat01 must be throttled");
+        assert!(threat.global_cooldown_ms >= 3_000 && threat.suppress_during_voice);
+        assert!(threat.rolloff.is_some_and(|(_, far)| far <= 30.0));
+
+        let creak2 = ambient_throttle_rule(0x001d_0008).expect("Play_PKr_BodyCreak02 must be throttled");
+        let creak3 = ambient_throttle_rule(0x001d_0009).expect("Play_PKr_BodyCreak03 must be throttled");
+        assert_eq!(creak2.group, creak3.group, "body creak variants must share one cooldown bucket");
+
+        assert!(ambient_throttle_rule(0x0027_0000).is_none(), "Knaaren combat attack must stay immediate");
+        assert!(ambient_throttle_rule(0x0027_0003).is_none(), "Knaaren combat pain must stay immediate");
+        assert!(ambient_throttle_rule(0x004e_0002).is_some(), "Play_PVr_Mouse01 must be throttled");
+        assert!(ambient_throttle_rule(0x004e_0003).is_some(), "Play_PVr_Bat01 must be throttled");
+        assert!(ambient_throttle_rule(0x0014_0015).is_some(), "Play_VOr_CSniBreathe01 must be throttled");
+
+        // `Play_MJt_*`, `Play_MGr_*`, `*_Ou2`, and `*_01Out` must never loop infinitely.
+        let long = vec![PlaylistSegment { wav_uuid: (1, 1), audio: test_tone(48_000, 48_000 * 20, 4_000), gain_linear: 1.0, looping: false }];
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MJt_Plum_01Win", &long));
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MJt_Plum_01Lose", &long));
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MGr_Sk10_01Save", &long));
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MGt_Sk10_01Out", &long));
+        assert!(is_one_shot_music(SoundCategory::Music, "Play_MSt_Bg_01Speech_Ou2", &long));
+        assert!(!is_one_shot_music(SoundCategory::Music, "Play_MGt_Sk10_01Disco", &long));
+    }
+
+    #[test]
+    fn distant_silent_loop_does_not_occupy_semaphore_and_becomes_audible_on_approach() {
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let mut mixer = MixerState::new(48_000.0, AudioSettings::default(), snap.clone(), in_flight, beat);
+
+        // Place a looping 3D emitter 200u away (outside far=50u) carrying semaphore 7.
+        mixer.add_voice(Voice {
+            handle: 1,
+            event_id: 0x0039_001e,
+            target_uuid: (3, 1),
+            category: SoundCategory::Sound,
+            actor: Some(2),
+            position: Some(Vec3::new(200.0, 0.0, 0.0)),
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment { wav_uuid: (3, 1), audio: test_tone(48_000, 1024, 16_000), gain_linear: 1.0, looping: true }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: true,
+            semaphore: Some(7),
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+        assert!(
+            snap.lock().unwrap().active_semaphores.is_empty(),
+            "out-of-range silent loop must not block nearby sounds on semaphore 7"
+        );
+
+        let mut buf = vec![0.0f32; 128 * 2];
+        mixer.mix_into(&mut buf, 2);
+        assert!(buf.iter().all(|&s| s == 0.0), "200u emitter must be silent while far");
+        assert_eq!(mixer.voices.len(), 1, "looping emitter must remain alive while far");
+
+        // Walk within 5u of the emitter -> it smoothly becomes audible and claims its semaphore!
+        mixer.apply_op(MixerOp::UpdateFrame {
+            listener_pos: Vec3::new(195.0, 0.0, 0.0),
+            listener_right: Vec3::Y,
+            player_pos: Some(Vec3::new(195.0, 0.0, 0.0)),
+            fast_forward: false,
+            actor_positions: Vec::new(),
+        });
+        mixer.mix_into(&mut buf, 2);
+        let peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.25, "looping emitter must become audible once approached (peak={peak})");
+        assert!(
+            snap.lock().unwrap().active_semaphores.contains(&(7, SoundCategory::Sound)),
+            "audible voice must publish its semaphore"
+        );
     }
 }

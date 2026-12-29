@@ -436,6 +436,9 @@ impl ShadowMap {
                 let mut current_mat = None;
                 for &(idx, _) in casters {
                     let d = &scene.draws[idx];
+                    if d.vertices.is_empty() {
+                        continue;
+                    }
                     if let (Some(set), Some(sec)) = (vis, d.sector) {
                         if !set.contains(sec) {
                             continue;

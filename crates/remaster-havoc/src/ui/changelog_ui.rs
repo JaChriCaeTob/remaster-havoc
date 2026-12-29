@@ -68,6 +68,7 @@ impl ChangelogView {
         page_nav: PageNav,
         actions: &mut Vec<Action>,
     ) -> bool {
+        let p = current();
         let mut go_back = false;
         let incoming: Option<UpdateInfo> = match &updater.state {
             UpdateState::Available(info)
@@ -110,14 +111,15 @@ impl ChangelogView {
             Vec2::new(panel_w, 42.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(RichText::new("Version History").font(display(34.0)).color(MIST));
+                ui.label(RichText::new("Version History").font(display(34.0)).color(p.ink));
                 ui.add_space(10.0);
-                status_pill(ui, &format!("Installed v{}", updater::CURRENT_VERSION), EMERALD);
+                status_pill(ui, &format!("Installed v{}", updater::CURRENT_VERSION), p.emerald);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("Back").font(semibold(13.0)).color(MIST))
-                                .fill(DUSK)
+                            egui::Button::new(RichText::new("Back").font(semibold(13.0)).color(p.ink))
+                                .fill(p.surface)
+                                .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
                                 .corner_radius(7.0)
                                 .min_size(Vec2::new(66.0, 28.0)),
                         )
@@ -127,9 +129,9 @@ impl ChangelogView {
                     }
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("GitHub Releases").font(semibold(12.5)).color(LILAC))
-                                .fill(NIGHT_DEEP)
-                                .stroke(Stroke::new(1.0, DUSK_HI))
+                            egui::Button::new(RichText::new("GitHub Releases").font(semibold(12.5)).color(p.ink_muted))
+                                .fill(p.recessed)
+                                .stroke(Stroke::new(1.0, p.border))
                                 .corner_radius(7.0)
                                 .min_size(Vec2::new(0.0, 28.0)),
                         )
@@ -142,9 +144,10 @@ impl ChangelogView {
                             UpdateState::ReadyToRestart { exe_path, version } => {
                                 let btn = ui.add(
                                     egui::Button::new(
-                                        RichText::new(format!("Restart to v{version}")).font(semibold(12.5)).color(NIGHT),
+                                        RichText::new(format!("Restart to v{version}")).font(semibold(12.5)).color(p.on_emerald),
                                     )
-                                    .fill(EMERALD)
+                                    .fill(p.emerald)
+                                    .stroke(Stroke::NONE)
                                     .corner_radius(7.0)
                                     .min_size(Vec2::new(0.0, 28.0)),
                                 );
@@ -157,9 +160,10 @@ impl ChangelogView {
                                     egui::Button::new(
                                         RichText::new(format!("Update to {}", info.tag_name))
                                             .font(semibold(12.5))
-                                            .color(NIGHT),
+                                            .color(p.on_accent),
                                     )
-                                    .fill(ACCENT)
+                                    .fill(p.accent)
+                                    .stroke(Stroke::NONE)
                                     .corner_radius(7.0)
                                     .min_size(Vec2::new(0.0, 28.0)),
                                 );
@@ -177,8 +181,9 @@ impl ChangelogView {
                                 };
                                 let btn = ui.add_enabled(
                                     !busy,
-                                    egui::Button::new(RichText::new(label).font(semibold(12.5)).color(MIST))
-                                        .fill(DUSK_HI)
+                                    egui::Button::new(RichText::new(label).font(semibold(12.5)).color(p.ink))
+                                        .fill(p.surface_hi)
+                                        .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
                                         .corner_radius(7.0)
                                         .min_size(Vec2::new(0.0, 28.0)),
                                 );
@@ -197,35 +202,35 @@ impl ChangelogView {
         let (status_line, status_col) = if crate::launcher::is_managed() {
             (
                 "RecompLauncher keeps Remaster Havoc up to date.".to_owned(),
-                EMERALD.gamma_multiply(0.9),
+                p.emerald.gamma_multiply(0.92),
             )
         } else {
             match &updater.state {
                 UpdateState::Available(info) => (
                     format!("Newer release {} is available on GitHub — select it on the left to view notes or install.", info.tag_name),
-                    ACCENT,
+                    p.accent,
                 ),
                 UpdateState::Downloading { info, downloaded, total } => {
                     let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
-                    (format!("Downloading Remaster Havoc {}… {pct}%", info.tag_name), ACCENT)
+                    (format!("Downloading Remaster Havoc {}… {pct}%", info.tag_name), p.accent)
                 }
-                UpdateState::Installing { info } => (format!("Installing Remaster Havoc {}…", info.tag_name), ACCENT),
+                UpdateState::Installing { info } => (format!("Installing Remaster Havoc {}…", info.tag_name), p.accent),
                 UpdateState::ReadyToRestart { version, .. } => (
                     format!("Remaster Havoc v{version} is installed and ready — click Restart to apply."),
-                    EMERALD,
+                    p.emerald,
                 ),
                 UpdateState::UpToDate { latest, .. } => {
                     let tail = latest
                         .as_deref()
                         .map(|t| format!(" (latest published release: {t})"))
                         .unwrap_or_default();
-                    (format!("You are running the latest version of Remaster Havoc{tail}."), EMERALD.gamma_multiply(0.9))
+                    (format!("You are running the latest version of Remaster Havoc{tail}."), p.emerald.gamma_multiply(0.92))
                 }
-                UpdateState::Failed { message, .. } => (format!("Update check note: {message}"), BERRY),
-                UpdateState::Checking { .. } => ("Checking GitHub for newer releases…".to_owned(), ACCENT),
+                UpdateState::Failed { message, .. } => (format!("Update check note: {message}"), p.berry),
+                UpdateState::Checking { .. } => ("Checking GitHub for newer releases…".to_owned(), p.accent),
                 UpdateState::Idle => (
                     format!("Browse release highlights and full patch notes across all {} versions.", RELEASES.len()),
-                    LILAC,
+                    p.ink_muted,
                 ),
             }
         };
@@ -267,7 +272,7 @@ impl ChangelogView {
                                         &info.tag_name,
                                         "Available Update",
                                         "GitHub Release",
-                                        Some(("NEW", ACCENT)),
+                                        Some(("NEW", p.accent)),
                                         is_sel,
                                         page_nav.show_focus && is_sel,
                                     );
@@ -284,7 +289,7 @@ impl ChangelogView {
                                     let is_sel = self.selected == VersionSelection::BuiltIn(rel_idx);
                                     let is_current = rel.version == updater::CURRENT_VERSION;
                                     let badge = if is_current {
-                                        Some(("CURRENT", EMERALD))
+                                        Some(("CURRENT", p.emerald))
                                     } else {
                                         None
                                     };
@@ -316,8 +321,8 @@ impl ChangelogView {
                     Layout::top_down(Align::Min),
                     |ui| {
                         egui::Frame::NONE
-                            .fill(DUSK.gamma_multiply(0.93))
-                            .stroke(Stroke::new(1.2, DUSK_HI))
+                            .fill(p.card_fill())
+                            .stroke(Stroke::new(1.2, p.border))
                             .corner_radius(14.0)
                             .inner_margin(Margin::symmetric(22, 18))
                             .show(ui, |ui| {
@@ -376,16 +381,17 @@ impl ChangelogView {
 /// Compact "What's New" current-update changelog card rendered directly on `Page::Home`.
 /// Returns `true` when the user activates the "Version History & Patch Notes" button.
 pub(super) fn draw_home_changelog_card(ui: &mut egui::Ui, panel_w: f32, nav: &mut RowNav) -> bool {
+    let p = current();
     let rel = changelog::current_release();
     let mut open_history = false;
     let f_btn = nav.slot();
 
     egui::Frame::NONE
-        .fill(DUSK.gamma_multiply(0.76))
+        .fill(if p.dark { p.card.gamma_multiply(0.76) } else { p.card })
         .stroke(if f_btn.highlight {
-            Stroke::new(1.8, ACCENT)
+            Stroke::new(1.8, p.accent)
         } else {
-            Stroke::new(1.0, DUSK_HI.gamma_multiply(0.95))
+            Stroke::new(1.0, p.border.gamma_multiply(0.95))
         })
         .corner_radius(12.0)
         .inner_margin(Margin::symmetric(18, 13))
@@ -393,18 +399,18 @@ pub(super) fn draw_home_changelog_card(ui: &mut egui::Ui, panel_w: f32, nav: &mu
             let inner_w = (panel_w - 36.0).max(240.0);
             ui.set_width(inner_w);
             ui.horizontal(|ui| {
-                badge_chip(ui, &format!("WHAT'S NEW · v{}", rel.version), ACCENT);
+                badge_chip(ui, &format!("WHAT'S NEW · v{}", rel.version), p.accent);
                 ui.add_space(4.0);
-                ui.label(RichText::new(rel.title).font(semibold(14.5)).color(MIST));
+                ui.label(RichText::new(rel.title).font(semibold(14.5)).color(p.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let resp = ui.add(
                         egui::Button::new(
                             RichText::new("Version History →")
                                 .font(semibold(12.5))
-                                .color(if f_btn.highlight { NIGHT } else { ACCENT }),
+                                .color(if f_btn.highlight { p.on_accent } else { p.accent }),
                         )
-                        .fill(if f_btn.highlight { ACCENT } else { NIGHT_DEEP })
-                        .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.55)))
+                        .fill(if f_btn.highlight { p.accent } else { p.surface })
+                        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.55)))
                         .corner_radius(7.0)
                         .min_size(Vec2::new(0.0, 26.0)),
                     );
@@ -419,9 +425,9 @@ pub(super) fn draw_home_changelog_card(ui: &mut egui::Ui, panel_w: f32, nav: &mu
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let (dot_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
-                    ui.painter().circle_filled(dot_r.center(), 2.8, ACCENT.gamma_multiply(0.9));
+                    ui.painter().circle_filled(dot_r.center(), 2.8, p.accent.gamma_multiply(0.9));
                     ui.add(
-                        egui::Label::new(RichText::new(*item).font(body(13.0)).color(LILAC))
+                        egui::Label::new(RichText::new(*item).font(body(13.0)).color(p.ink_muted))
                             .wrap(),
                     );
                 });
@@ -442,22 +448,25 @@ fn draw_version_list_item(
     selected: bool,
     focused: bool,
 ) -> (Rect, egui::Response) {
+    let pal = current();
     let height = 66.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if selected {
-        DUSK_HI
+        pal.card_hi
     } else if resp.hovered() {
-        Color32::from_rgb(0x2d, 0x22, 0x47)
+        pal.card_hover
+    } else if pal.dark {
+        pal.card.gamma_multiply(0.75)
     } else {
-        DUSK.gamma_multiply(0.75)
+        pal.card
     };
     let stroke = if focused {
-        Stroke::new(2.2, ACCENT)
+        Stroke::new(2.2, pal.accent)
     } else if selected {
-        Stroke::new(1.6, ACCENT.gamma_multiply(0.85))
+        Stroke::new(1.6, pal.accent.gamma_multiply(0.85))
     } else {
-        Stroke::new(1.0, DUSK_HI.gamma_multiply(0.55))
+        Stroke::new(1.0, pal.border.gamma_multiply(if pal.dark { 0.55 } else { 0.85 }))
     };
     let p = ui.painter();
     p.rect_filled(rect, 10.0, fill);
@@ -481,13 +490,13 @@ fn draw_version_list_item(
                     ui.label(
                         RichText::new(version_label)
                             .font(semibold(15.0))
-                            .color(if selected { MIST } else { MIST.gamma_multiply(0.9) }),
+                            .color(if selected { pal.ink } else { pal.ink.gamma_multiply(0.92) }),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if let Some((tag, col)) = badge {
                             badge_chip(ui, tag, col);
                         } else {
-                            ui.label(RichText::new(date_label).font(body(11.0)).color(LILAC.gamma_multiply(0.72)));
+                            ui.label(RichText::new(date_label).font(body(11.0)).color(pal.ink_muted.gamma_multiply(0.82)));
                         }
                     });
                 },
@@ -496,12 +505,12 @@ fn draw_version_list_item(
                 egui::Label::new(
                     RichText::new(subtitle)
                         .font(body(12.2))
-                        .color(if selected { ACCENT } else { LILAC }),
+                        .color(if selected { pal.accent } else { pal.ink_muted }),
                 )
                 .truncate(),
             );
             if badge.is_some() {
-                ui.label(RichText::new(date_label).font(body(10.8)).color(LILAC.gamma_multiply(0.68)));
+                ui.label(RichText::new(date_label).font(body(10.8)).color(pal.ink_muted.gamma_multiply(0.78)));
             }
         },
     );
@@ -516,21 +525,23 @@ fn draw_builtin_release_detail(
     rel: &ReleaseNotes,
     trigger_open_url: &mut Option<String>,
 ) {
+    let p = current();
     let is_current = rel.version == updater::CURRENT_VERSION;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("v{}", rel.version)).font(display(28.0)).color(MIST));
+        ui.label(RichText::new(format!("v{}", rel.version)).font(display(28.0)).color(p.ink));
         ui.add_space(6.0);
         if is_current {
-            badge_chip(ui, "CURRENT VERSION", EMERALD);
+            badge_chip(ui, "CURRENT VERSION", p.emerald);
         } else {
-            badge_chip(ui, "PREVIOUS RELEASE", LILAC);
+            badge_chip(ui, "PREVIOUS RELEASE", p.ink_muted);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let tag_url = format!("{}/tag/v{}", updater::RELEASES_PAGE_URL, rel.version);
             if ui
                 .add(
-                    egui::Button::new(RichText::new("View on GitHub").font(semibold(12.0)).color(LILAC))
-                        .fill(NIGHT_DEEP)
+                    egui::Button::new(RichText::new("View on GitHub").font(semibold(12.0)).color(p.ink_muted))
+                        .fill(p.recessed)
+                        .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
                         .corner_radius(6.0)
                         .min_size(Vec2::new(0.0, 24.0)),
                 )
@@ -538,18 +549,18 @@ fn draw_builtin_release_detail(
             {
                 *trigger_open_url = Some(tag_url);
             }
-            ui.label(RichText::new(rel.date).font(body(12.5)).color(LILAC.gamma_multiply(0.8)));
+            ui.label(RichText::new(rel.date).font(body(12.5)).color(p.ink_muted.gamma_multiply(0.85)));
         });
     });
 
     ui.add_space(4.0);
-    ui.label(RichText::new(rel.title).font(semibold(18.0)).color(ACCENT));
+    ui.label(RichText::new(rel.title).font(semibold(18.0)).color(p.accent));
     ui.add_space(4.0);
-    ui.add(egui::Label::new(RichText::new(rel.summary).font(body(13.8)).color(LILAC)).wrap());
+    ui.add(egui::Label::new(RichText::new(rel.summary).font(body(13.8)).color(p.ink_muted)).wrap());
 
     ui.add_space(10.0);
     let sep = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover()).0;
-    ui.painter().rect_filled(sep, 0.0, DUSK_HI);
+    ui.painter().rect_filled(sep, 0.0, p.divider);
     ui.add_space(10.0);
 
     let scroll_h = (inner_h - 118.0).max(100.0);
@@ -562,9 +573,9 @@ fn draw_builtin_release_detail(
             ui.spacing_mut().item_spacing.y = 6.0;
             for group in rel.sections {
                 let col = match group.kind {
-                    ChangeKind::Added => EMERALD,
-                    ChangeKind::Improved => Color32::from_rgb(0x84, 0xe4, 0xff),
-                    ChangeKind::Fixed => Color32::from_rgb(0xff, 0xa8, 0x4c),
+                    ChangeKind::Added => p.emerald,
+                    ChangeKind::Improved => p.cyan,
+                    ChangeKind::Fixed => p.amber,
                 };
                 ui.add_space(4.0);
                 badge_chip(ui, group.kind.label(), col);
@@ -578,7 +589,7 @@ fn draw_builtin_release_detail(
                             egui::Label::new(
                                 RichText::new(*item)
                                     .font(body(13.8))
-                                    .color(MIST.gamma_multiply(0.92)),
+                                    .color(p.ink.gamma_multiply(0.94)),
                             )
                             .wrap(),
                         );
@@ -597,10 +608,11 @@ fn draw_incoming_release_detail(
     trigger_install: &mut Option<UpdateInfo>,
     trigger_open_url: &mut Option<String>,
 ) {
+    let p = current();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&info.tag_name).font(display(28.0)).color(MIST));
+        ui.label(RichText::new(&info.tag_name).font(display(28.0)).color(p.ink));
         ui.add_space(6.0);
-        badge_chip(ui, "AVAILABLE UPDATE", ACCENT);
+        badge_chip(ui, "AVAILABLE UPDATE", p.accent);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Open on GitHub").clicked() {
                 *trigger_open_url = Some(info.html_url.clone());
@@ -626,11 +638,11 @@ fn draw_incoming_release_detail(
             info.tag_name
         ))
         .font(body(13.8))
-        .color(LILAC),
+        .color(p.ink_muted),
     );
     ui.add_space(10.0);
     let sep = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover()).0;
-    ui.painter().rect_filled(sep, 0.0, DUSK_HI);
+    ui.painter().rect_filled(sep, 0.0, p.divider);
     ui.add_space(10.0);
 
     let scroll_h = (inner_h - 110.0).max(100.0);
@@ -653,24 +665,25 @@ fn draw_incoming_release_detail(
                 }
                 if let Some(heading) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("# ")) {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(heading.trim()).font(semibold(15.5)).color(ACCENT));
+                    ui.label(RichText::new(heading.trim()).font(semibold(15.5)).color(p.accent));
                 } else if let Some(bullet) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let (dot_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 2.8, ACCENT);
-                        ui.add(egui::Label::new(RichText::new(bullet.trim()).font(body(13.8)).color(MIST.gamma_multiply(0.92))).wrap());
+                        ui.painter().circle_filled(dot_r.center(), 2.8, p.accent);
+                        ui.add(egui::Label::new(RichText::new(bullet.trim()).font(body(13.8)).color(p.ink.gamma_multiply(0.94))).wrap());
                     });
                 } else {
-                    ui.add(egui::Label::new(RichText::new(line).font(body(13.8)).color(LILAC)).wrap());
+                    ui.add(egui::Label::new(RichText::new(line).font(body(13.8)).color(p.ink_muted)).wrap());
                 }
             }
         });
 }
 
 fn badge_chip(ui: &mut egui::Ui, label: &str, color: Color32) {
+    let p = current();
     egui::Frame::NONE
-        .fill(color.gamma_multiply(0.16))
+        .fill(p.tint_fill(color))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
         .corner_radius(6.0)
         .inner_margin(Margin::symmetric(8, 2))

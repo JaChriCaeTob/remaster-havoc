@@ -28,14 +28,18 @@ struct Material {
     scroll: vec4<f32>,
     params: vec4<u32>,
     // Packed shader parameters:
-    // Crystal: x=IOR, y=transparency, z=dispersion, w=specular
-    // Glass:   x=IOR, y=transparency, z=bump,       w=specular
-    // Bubble:  x=IOR, y=iridescence,  z=dispersion, w=specular
-    // Gold:    rgb=24k metallic F0 tint, w=specular
+    // Crystal:  x=IOR, y=transparency, z=dispersion, w=specular
+    // Glass:    x=IOR, y=transparency, z=bump,       w=specular
+    // Bubble:   x=IOR, y=iridescence,  z=dispersion, w=specular
+    // Gold:     rgb=24k metallic F0 tint, w=specular
+    // HeatHaze: x=strength, y=rise_speed, z=wave_freq, w=mode (0=curtain, 1=cone, 2=puff)
     crystal: vec4<f32>,
     // x: 0.0 = crystal gem, 1.0 = leaded/imperfect glass, 2.0 = soap/arcane bubble,
-    //    3.0 = reflective 24k gold, 4.0 = Alyx sloshing liquid-in-glass
-    // y: spatial ripple frequency (glass) / arcane flag (bubble) / polish (gold) / fill (liquid_glass)
+    //    3.0 = reflective 24k gold, 4.0 = Alyx sloshing liquid-in-glass,
+    //    5.0 = clear cut diamond glass, 6.0 = blast shockwave / Doppler / volumetric trail,
+    //    7.0 = Reflux arcane rune shield, 8.0 = physical optical heat haze
+    // y: spatial ripple frequency (glass) / arcane flag (bubble) / polish (gold) /
+    //    fill (liquid_glass) / warm mirage crest sheen (heat_haze)
     // z: industrial imperfections (glass) / wobble scale (liquid_glass)
     water2: vec4<f32>,
     // LiquidGlass: rgb = meniscus foam highlight tint
@@ -1938,6 +1942,183 @@ fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: 
     return vec4<f32>(rgb, 1.0);
 }
 
+// Analytical C2-continuous quintic 3D value noise + exact spatial gradient `(val, dN/dx, dN/dy, dN/dz)`
+// for silky curl-free convective thermal refraction with zero lattice cell seams.
+fn haze_noise3_grad(p: vec3<f32>) -> vec4<f32> {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+
+    let a = ghost_hash3(i + vec3<f32>(0.0, 0.0, 0.0));
+    let b = ghost_hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let c = ghost_hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let d = ghost_hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let e = ghost_hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let f1 = ghost_hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let g = ghost_hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let h = ghost_hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+
+    let k0 = a;
+    let k1 = b - a;
+    let k2 = c - a;
+    let k3 = e - a;
+    let k4 = a - b - c + d;
+    let k5 = a - c - e + g;
+    let k6 = a - b - e + f1;
+    let k7 = -a + b + c - d + e - f1 - g + h;
+
+    let val = k0 + k1 * u.x + k2 * u.y + k3 * u.z
+            + k4 * u.x * u.y + k5 * u.y * u.z + k6 * u.z * u.x
+            + k7 * u.x * u.y * u.z;
+    let grad = du * vec3<f32>(
+        k1 + k4 * u.y + k6 * u.z + k7 * u.y * u.z,
+        k2 + k5 * u.z + k4 * u.x + k7 * u.z * u.x,
+        k3 + k6 * u.x + k5 * u.y + k7 * u.x * u.y,
+    );
+    return vec4<f32>(val, grad.x, grad.y, grad.z);
+}
+
+// =============================================================================
+// Mode 8 (`material.water2.x >= 7.5`) — Physical Optical Heat Haze
+// Pure Schlieren convective air-index refraction reading `scene_bg` (Stage 3
+// `level heat haze` after `level blended`, `depth_write = false`, `ALPHA_BLENDING`).
+// ZERO visible polygon borders, ZERO milky fog wash, 100% seamless feathered
+// boundaries and invisible multi-curtain / multi-puff overlaps from every angle!
+//   - `crystal.x` = peak UV refraction strength (`0.004..0.0095`)
+//   - `crystal.y` = convective rise / exhaust flow speed
+//   - `crystal.z` = 3D spatial turbulence wave frequency
+//   - `crystal.w` = mode: `0` = lava curtain/canopy, `1` = nozzle plume cone,
+//                         `2` = soft radial fire-jet puff
+//   - `water2.y`  = subtle warm mirage crest sheen (`0..1`, capped <= 0.025 RGB)
+// =============================================================================
+fn shade_heat_haze(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+
+    let near_fade = smoothstep(0.28, 1.05, dist);
+    let far_fade = 1.0 - smoothstep(42.0, 118.0, dist);
+    let dist_gate = near_fade * far_fade;
+    if (dist_gate <= 0.002) {
+        discard;
+    }
+
+    let mode = material.crystal.w;
+    let ndv_abs = abs(dot(n_smooth, view));
+    var envelope = 0.0;
+
+    if (mode < 0.5) {
+        // Mode 0: Rising lava curtains & horizontal overhead convective canopies.
+        // Smooth horizontal edge feather + bottom/top convective plume decay +
+        // oblique grazing fade so intersecting curtains NEVER pop or show seams!
+        let u_fade = smoothstep(0.0, 0.22, in.uv0.x) * smoothstep(1.0, 0.78, in.uv0.x);
+        let is_horizontal = abs(n_smooth.z) > 0.75;
+        let v_fade = select(
+            smoothstep(0.0, 0.12, in.uv0.y) * pow(1.0 - smoothstep(0.32, 1.0, in.uv0.y), 1.45),
+            smoothstep(0.0, 0.24, in.uv0.y) * smoothstep(1.0, 0.76, in.uv0.y),
+            is_horizontal,
+        );
+        let grazing = smoothstep(0.08, 0.40, ndv_abs);
+        let alpha_mod = clamp(in.color.a, 0.0, 1.5);
+        envelope = u_fade * v_fade * grazing * alpha_mod;
+    } else if (mode < 1.5) {
+        // Mode 1: Closed 3D aerodynamic Shock Rocket exhaust plume sheath.
+        // `uv0.y = 0` at exhaust nozzle exit -> `1` at trailing tip; front-face
+        // silhouette fade (`ndv -> 0` along the entire 360-deg boundary) guarantees
+        // zero hard cone edges from side, 3/4, AND direct chase-cam angles!
+        let ax = clamp(in.uv0.y, 0.0, 1.0);
+        let axial_env = smoothstep(0.0, 0.12, ax) * pow(1.0 - smoothstep(0.16, 0.98, ax), 1.55);
+        let sil_env = pow(smoothstep(0.04, 0.56, clamp(dot(n_smooth, view), 0.0, 1.0)), 1.25);
+        let alpha_mod = clamp(in.color.a, 0.0, 1.6);
+        envelope = axial_env * sil_env * alpha_mod;
+    } else {
+        // Mode 2: Soft radial billboard puff for directional fire jets (`ago_steamfire`).
+        let d_rad = length(in.uv0 * 2.0 - vec2<f32>(1.0));
+        let radial_env = pow(smoothstep(1.0, 0.16, d_rad), 1.55);
+        let alpha_mod = clamp(in.color.a, 0.0, 1.5);
+        envelope = radial_env * alpha_mod;
+    }
+
+    let weight = envelope * dist_gate;
+    if (weight <= 0.004) {
+        discard;
+    }
+
+    let strength = max(material.crystal.x, 0.0);
+    let rise_speed = max(material.crystal.y, 0.25);
+    let wave_freq = max(material.crystal.z, 0.25);
+
+    // Two-octave rising 3D convective turbulent air-density gradient (`nabla n`):
+    // - Modes 0 & 2 stretch vertically along world +Z so buoyant plumes rise organically.
+    // - Mode 1 combines fast axial nozzle exhaust streaming (`uv0.y`) with gentle upward
+    //   buoyant world +Z thermal curl (looks alive both while idling docked AND flying!).
+    var p1: vec3<f32>;
+    var p2: vec3<f32>;
+    if (mode >= 0.5 && mode < 1.5) {
+        let ax_flow = in.uv0.y * 4.4 - t * rise_speed;
+        let swirl_u = sin(in.uv0.x * 6.2831853 + ax_flow * 0.55) * 0.35;
+        p1 = vec3<f32>(
+            in.world.x * wave_freq + swirl_u,
+            in.world.y * wave_freq + ax_flow * 0.72,
+            in.world.z * wave_freq - t * rise_speed * 0.48,
+        );
+        p2 = vec3<f32>(
+            in.world.x * (wave_freq * 2.15) + 11.7 - swirl_u,
+            in.world.y * (wave_freq * 2.15) + ax_flow * 1.48 - 5.3,
+            in.world.z * (wave_freq * 2.15) - t * rise_speed * 0.92 + 7.1,
+        );
+    } else {
+        let phase_off = select(vec2<f32>(0.0), in.uv1 * 7.3, mode >= 1.5);
+        let meander = sin(in.world.z * (wave_freq * 0.55) - t * rise_speed * 0.65) * 0.28;
+        p1 = vec3<f32>(
+            in.world.x * wave_freq + meander + phase_off.x,
+            in.world.y * wave_freq - meander * 0.8 + phase_off.y,
+            in.world.z * (wave_freq * 0.62) - t * rise_speed,
+        );
+        p2 = vec3<f32>(
+            in.world.x * (wave_freq * 2.08) + 13.4 - meander,
+            in.world.y * (wave_freq * 2.08) - 8.9 + meander,
+            in.world.z * (wave_freq * 1.38) - t * (rise_speed * 1.65) + 4.7,
+        );
+    }
+
+    let n1 = haze_noise3_grad(p1);
+    let n2 = haze_noise3_grad(p2);
+    // Smooth analytical curl-like air refractive-index gradient
+    let g3 = n1.yzw * 0.66 + n2.yzw * 0.40;
+    let refr_screen = vec2<f32>(
+        dot(g3, pass_data.view_right.xyz),
+        -dot(g3, pass_data.view_up.xyz),
+    );
+
+    // Distance-attenuated optical UV deflection (crisp close-up, restrained at distance)
+    let dist_atten = clamp(6.5 / max(dist, 2.2), 0.28, 1.35);
+    let raw_offset = refr_screen * (strength * weight * dist_atten);
+    let max_off = strength * 1.55;
+    let off_len = length(raw_offset);
+    let offset = select(raw_offset, raw_offset * (max_off / max(off_len, 1e-6)), off_len > max_off);
+
+    // Ultra-subtle chromatic dispersion (~8% R/B split only along strong wave crests)
+    let crest_mag = clamp(length(g3), 0.0, 1.6);
+    let disp = 0.08 * crest_mag;
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Ultra-subtle warm mirage highlight strictly on thermal wave crests (<= 0.025 RGB,
+    // keeping the image >98% pure refracted background with zero opaque color wash!)
+    let crest = smoothstep(0.45, 1.35, crest_mag) * weight;
+    let warmth = clamp(material.water2.y, 0.0, 1.0);
+    let mirage_sheen = vec3<f32>(1.0, 0.64, 0.26) * (crest * warmth * 0.024);
+    let blend_alpha = smoothstep(0.0, 0.30, weight);
+    return vec4<f32>(refracted_bg + mirage_sheen, blend_alpha);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -1958,6 +2139,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         }
     }
 
+    if (material.water2.x >= 7.5) {
+        return shade_heat_haze(in, view, dist, n_smooth);
+    }
     if (material.water2.x >= 6.5) {
         return shade_rune_shield(in, view, dist, n_smooth);
     }

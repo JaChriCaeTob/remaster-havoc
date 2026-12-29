@@ -42,6 +42,8 @@ const BORN: f32 = 191.0;
 pub enum TrailLook {
     /// Squares facing the camera.
     Facing,
+    /// Squares facing the camera rotated in the screen plane by `(cos, sin) = (axes[0].x, axes[0].y)`.
+    FacingRotated,
     /// Squares across the direction given at launch.
     Across,
     /// Camera-facing stretched ribbon segment (`axes[0]` = half-vector along segment, `size` = half-width).
@@ -1087,70 +1089,59 @@ impl Effects {
             return true;
         }
 
-        // Animated 4x4 flipbook jetpack & exhaust flames (`LaunchAGO(10010, pos, dir, mat, val)`
-        // using `sfx/ago_steamfire.tga`): emitted underneath flying Hoodstormers (`NIN_m_NewStic`,
-        // `val == 1.0` every 8 ticks) and from Shoe Kart (`Mic_mRayKart`, `val == 0.1..0.2` every
-        // boost tick). Plays through the 15 active fire frames (0..=14) as puffs advect along `dir`.
+        // Animated 4x4 flipbook directional fire/steam/smoke jet (`LaunchAGO(10010, pos, dir, mat, val)`
+        // matching `Rayman3.exe` `0x4a8680` / `0x4a8850` / `0x4a8930`):
+        // Used gamewide by wall-mounted fire mouths (`ODA_mKnaarFire` in `Knaar_30`/`commando`),
+        // factory steam wall vents (`MAT_mSteamWall` in `fact_34`/`fact_55`/`tower_10`),
+        // twin fire-breathing nozzles (`SET_mTwinBF` in `knaar_70`/`mount_50`/`tower_20`),
+        // flying Hoodstormers (`NIN_m_NewStic`), Shoe Kart exhaust (`Mic_mRayKart`), and
+        // rising black smoke (`Levelwood_19`).
+        // Spawns right at `position` and travels along `direction * 8.0` (preserving direction
+        // angle and magnitude, with gentle upward thermal buoyancy in `update()`).
         if kind == 10010 {
-            let is_jetpack = value.abs() >= 0.5;
-            let min_interval = if is_jetpack { 0.05 } else { 0.030 };
             let too_soon = self.particles.iter().any(|p| {
-                p.kind == 10010 && p.age < min_interval && p.position.distance_squared(position) < 1.44
+                p.kind == 10010 && p.age < 0.025 && p.position.distance_squared(position) < 0.25
             });
             if too_soon {
                 return true;
             }
-            let first_handle = self.alloc_handle();
-            let seed = (first_handle as u32)
+            if self.particles.len() >= 512 {
+                self.particles.remove(0);
+            }
+            let handle = self.alloc_handle();
+            let seed = (handle as u32)
                 .wrapping_mul(2654435761)
                 ^ position.x.to_bits().wrapping_mul(2246822519)
                 ^ position.y.to_bits().wrapping_mul(3266489917);
-            let count = if is_jetpack { 2 } else { 1 };
-            let dir_n = direction.normalize_or_zero();
-            for i in 0..count {
-                if self.particles.len() >= 256 {
-                    self.particles.remove(0);
-                }
-                let h = if i == 0 { first_handle } else { self.alloc_handle() };
-                let s = seed.wrapping_add((i as u32).wrapping_mul(0x9e3779b9));
-                let f0 = ((s & 0xffff) as f32) / 65535.0;
-                let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
-                let f2 = ((s.rotate_left(9) & 0xffff) as f32) / 65535.0;
-                let ang = f0 * std::f32::consts::TAU;
-                let spread = if is_jetpack { 0.10 + f1 * 0.16 } else { 0.04 + f1 * 0.09 };
-                let offset = if is_jetpack {
-                    Vec3::new(ang.cos() * spread, ang.sin() * spread, -0.35 - f2 * 0.25)
-                } else {
-                    Vec3::new(ang.cos() * spread, ang.sin() * spread, (f2 - 0.3) * 0.12)
-                };
-                let vel = if is_jetpack {
-                    // Downward hovering jet thrust mixed with gentle backward exhaust & curl.
-                    dir_n * (1.2 + f1 * 1.1) + Vec3::new(ang.cos() * 0.45, ang.sin() * 0.45, -1.6 - f2 * 0.9)
-                } else {
-                    // Crisp backward Shoe Kart exhaust flame shooting out the tailpipe.
-                    dir_n * (3.0 + f1 * 1.8) + Vec3::new(ang.cos() * 0.35, ang.sin() * 0.35, 0.45 + f2 * 0.55)
-                };
-                let sz = if is_jetpack {
-                    0.40 + f2 * 0.22
-                } else {
-                    0.24 + value.abs().clamp(0.0, 0.5) * 0.45 + f2 * 0.14
-                };
-                let lifetime = if is_jetpack { 0.42 + f0 * 0.16 } else { 0.32 + f0 * 0.14 };
-                self.particles.push(ParticleEffect {
-                    handle: h,
-                    kind,
-                    position: position + offset,
-                    velocity: vel,
-                    material,
-                    size: sz,
-                    color: [1.0, 0.92, 0.78, 0.95],
-                    age: if i > 0 { 0.04 } else { 0.0 },
-                    total_age: 0.0,
-                    lifetime,
-                    persistent: false,
-                });
-            }
-            self.last_handle = first_handle;
+            let f0 = ((seed & 0xffff) as f32) / 65535.0;
+            let f1 = (((seed >> 16) & 0xffff) as f32) / 65535.0;
+            let f2 = ((seed.rotate_left(9) & 0xffff) as f32) / 65535.0;
+            let ang = f0 * std::f32::consts::TAU;
+            let dir = if direction.length_squared() > 1e-6 { direction } else { Vec3::Z };
+            let dir_n = dir.normalize();
+            let ref_up = if dir_n.z.abs() > 0.92 { Vec3::X } else { Vec3::Z };
+            let side = dir_n.cross(ref_up).normalize_or(Vec3::X);
+            let perp = side.cross(dir_n).normalize_or(Vec3::Z);
+            // Tiny nozzle turbulence orthogonal to `dir` (never shifts below the mouth/nozzle).
+            let nozzle_jitter = (side * ang.cos() + perp * ang.sin()) * (0.04 * f1);
+            let cone_jitter = (side * ang.cos() + perp * ang.sin()) * (0.35 * f2);
+            let vel = dir * 8.0 + cone_jitter;
+            let sz = 0.46 + f2 * 0.26;
+            let lifetime = 0.50 + f0 * 0.45;
+            self.particles.push(ParticleEffect {
+                handle,
+                kind,
+                position: position + nozzle_jitter,
+                velocity: vel,
+                material,
+                size: sz,
+                color: [1.0, 1.0, 1.0, 1.0],
+                age: 0.0,
+                total_age: 0.0,
+                lifetime,
+                persistent: false,
+            });
+            self.last_handle = handle;
             return true;
         }
 
@@ -2287,6 +2278,15 @@ impl Effects {
         for p in &mut self.particles {
             p.age += dt;
             p.total_age += dt;
+            if p.kind == 10010 {
+                // `Rayman3.exe` `0x4a8850..0x4a8928`: directional fire/steam/smoke jet
+                // swells smoothly (`+0.68/s`) and curls gently upward with thermal buoyancy
+                // as the puff ages, while maintaining full authored velocity along `dir`.
+                p.position += p.velocity * dt;
+                p.position.z += p.age * 1.45 * dt;
+                p.size += 0.68 * dt;
+                continue;
+            }
             if p.kind == 3500 && p.material.is_none() {
                 // Popped balloon rubber shreds decelerate and flutter down under gravity.
                 p.velocity.z -= 8.5 * dt;
@@ -2647,7 +2647,12 @@ impl Effects {
                 continue;
             }
             if p.kind == 10010 {
-                // 4x4 animated flipbook flame (`sfx/ago_steamfire.tga`, frames 0..=14 active).
+                // 4x4 animated flipbook directional fire/steam/smoke puff (`ago_steamfire`,
+                // `ago_steam2`, `ago_blacksmoke_mul_effect`, frames 0..=14 active).
+                // Neutral white vertex tint preserves the authored texture color (hot orange
+                // fire, white factory steam, dark charcoal smoke) and per-particle spin
+                // (`[-5, +5]` rad/s matching `Rayman3.exe` `0x4a8684` / `0x4a893d`) breaks up
+                // billboard repetition cleanly.
                 let t = (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0);
                 let frame = ((t * 15.0) as usize).min(14);
                 let col = (frame % 4) as f32;
@@ -2655,22 +2660,20 @@ impl Effects {
                 // Slightly inset UV cell to avoid bleeding neighboring flipbook frames.
                 let eps = 0.008;
                 let uv = [col * 0.25 + eps, row * 0.25 + eps, (col + 1.0) * 0.25 - eps, (row + 1.0) * 0.25 - eps];
-                let scale = p.size * (0.68 + 0.72 * t);
-                let alpha = p.color[3] * (t * 7.0).min(1.0) * (1.0 - t * t);
-                // Hot white-gold core -> rich orange -> deep ember fade.
-                let color = [
-                    1.0,
-                    (1.0 - t * 0.42).clamp(0.45, 1.0),
-                    (0.85 - t * 0.72).clamp(0.10, 0.85),
-                    alpha,
-                ];
+                let scale = p.size;
+                let alpha = 0.56 * (t * 8.0).min(1.0) * (1.0 - t * t);
+                let h = (p.handle as u32).wrapping_mul(2_654_435_761);
+                let spin_rate = ((h & 0xffff) as f32 / 65535.0) * 10.0 - 5.0;
+                let phase = (((h >> 16) & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+                let angle = phase + p.total_age * spin_rate;
+                let color = [p.color[0], p.color[1], p.color[2], alpha];
                 if alpha > 0.01 && scale > 0.01 {
                     out.push(Sprite {
                         material: p.material,
-                        look: TrailLook::Facing,
+                        look: TrailLook::FacingRotated,
                         position: p.position,
                         size: scale,
-                        axes: [Vec3::X, Vec3::Y],
+                        axes: [Vec3::new(angle.cos(), angle.sin(), 0.0), Vec3::Y],
                         color,
                         uv,
                     });
@@ -3214,5 +3217,46 @@ mod tests {
             e.update(1.0 / 60.0);
         }
         assert!(e.particles.is_empty());
+    }
+
+    #[test]
+    fn directional_jet_10010_shoots_from_origin_along_direction_without_downward_drop() {
+        let mut e = Effects::default();
+        let origin = Vec3::new(-138.67, 62.34, 2.08);
+        let sight = Vec3::new(0.8944272, 0.4472136, 0.0);
+        // Simulate `ODA_mKnaarFire` firing every 2 ticks (`SetBrainComputeFrequency(2)` with `val = 10.0`).
+        for tick in 0..48 {
+            if tick % 2 == 0 {
+                assert!(e.launch(10010, origin, sight, None, 10.0));
+            }
+            e.update(1.0 / 60.0);
+        }
+        assert!(e.particles.len() >= 12, "continuous 30 Hz fire jet must populate a dense stream (got {})", e.particles.len());
+        let mut max_along = 0.0f32;
+        for p in &e.particles {
+            let d = p.position - origin;
+            let along = d.dot(sight);
+            let lateral = (d - sight * along).truncate().length();
+            max_along = max_along.max(along);
+            assert!(along > -0.1, "fire puff must not spawn behind mouth (along={along:.3})");
+            assert!(lateral < 0.45, "fire puff must stay tight along mouth axis (lateral={lateral:.3})");
+            assert!(
+                p.position.z >= origin.z - 0.12 && p.position.z <= origin.z + 1.1,
+                "fire puff must emerge out of mouth with gentle upward curl, never plunge below jaw (z={:.3} vs origin.z={:.3})",
+                p.position.z,
+                origin.z
+            );
+        }
+        assert!(max_along >= 3.5, "fire jet must shoot at least 3.5m out of mouth (max_along={max_along:.2})");
+        let sprites = e.sprites();
+        assert!(!sprites.is_empty());
+        for sp in &sprites {
+            assert_eq!(sp.look, TrailLook::FacingRotated, "10010 puffs must rotate like Rayman3.exe");
+            assert!(
+                (sp.color[0] - 1.0).abs() < 1e-4 && (sp.color[1] - 1.0).abs() < 1e-4 && (sp.color[2] - 1.0).abs() < 1e-4,
+                "10010 vertex tint must stay neutral white so steam/smoke/fire keep authored colors (got {:?})",
+                sp.color
+            );
+        }
     }
 }

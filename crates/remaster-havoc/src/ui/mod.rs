@@ -20,7 +20,7 @@ use crate::fonts::{Role, Source};
 use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::save::{self, SaveBank, SLOT_COUNT};
 use crate::settings::{
-    BindAction, BindKey, DlssMode, FpsCap, GraphicsQuality, KeyBindings, LightShadows, Settings,
+    BindAction, BindKey, DlssMode, FpsCap, GraphicsQuality, KeyBindings, LightShadows, Settings, ThemeMode,
 };
 use crate::updater::{self, UpdateState, Updater};
 use crate::video::{self, FfmpegInstallState, FfmpegInstaller};
@@ -452,18 +452,19 @@ impl Menu {
             }
         }
 
+        let p = current();
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
 
-        // Background: rich night gradient with a warm violet top-right glow
-        painter.rect_filled(screen, 0.0, NIGHT);
+        // Background: adaptive light/dark gradient with a subtle ambient top-right glow
+        painter.rect_filled(screen, 0.0, p.bg);
         let mesh = {
             let mut m = egui::Mesh::default();
             let i = m.vertices.len() as u32;
-            m.colored_vertex(screen.left_top(), NIGHT);
-            m.colored_vertex(screen.right_top(), NIGHT);
-            m.colored_vertex(screen.right_bottom(), NIGHT_DEEP);
-            m.colored_vertex(screen.left_bottom(), NIGHT_DEEP);
+            m.colored_vertex(screen.left_top(), p.bg);
+            m.colored_vertex(screen.right_top(), p.bg);
+            m.colored_vertex(screen.right_bottom(), p.bg_deep);
+            m.colored_vertex(screen.left_bottom(), p.bg_deep);
             m.add_triangle(i, i + 1, i + 2);
             m.add_triangle(i, i + 2, i + 3);
             m
@@ -471,7 +472,7 @@ impl Menu {
         painter.add(egui::Shape::mesh(mesh));
         let glow = Pos2::new(screen.min.x + screen.width() * 0.82, screen.min.y + screen.height() * 0.14);
         for k in (1..=36).rev() {
-            painter.circle_filled(glow, 16.0 * k as f32, egui::Color32::from_rgba_unmultiplied(0x6b, 0x4f, 0xa8, 3));
+            painter.circle_filled(glow, 16.0 * k as f32, p.glow_color());
         }
 
         if self.brand_logo.is_none() {
@@ -500,7 +501,7 @@ impl Menu {
                     Align2::LEFT_CENTER,
                     "Rayman 3: Hoodlum Havoc · Remastered",
                     semibold(16.0),
-                    ACCENT,
+                    p.accent,
                 );
                 (rect.max.y + 24.0, rect.max.y + 18.0)
             } else {
@@ -527,18 +528,18 @@ impl Menu {
                     Align2::LEFT_TOP,
                     "Rayman 3 · Remastered",
                     semibold(15.5),
-                    ACCENT,
+                    p.accent,
                 );
                 (rect.max.y + 46.0, top + 40.0)
             }
         } else {
-            painter.text(Pos2::new(left - 2.0, top), Align2::LEFT_TOP, "Remaster Havoc", display(62.0), MIST);
+            painter.text(Pos2::new(left - 2.0, top), Align2::LEFT_TOP, "Remaster Havoc", display(62.0), p.ink);
             painter.text(
                 Pos2::new(left, top + 70.0),
                 Align2::LEFT_TOP,
                 "Rayman 3: Hoodlum Havoc · Remastered",
                 semibold(17.0),
-                ACCENT,
+                p.accent,
             );
             (top + 144.0, top + 112.0)
         };
@@ -652,7 +653,7 @@ impl Menu {
                 }
                 Err(e) => {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                        ui.colored_label(BERRY, e);
+                        ui.colored_label(p.berry, e);
                     });
                 }
             }
@@ -661,7 +662,11 @@ impl Menu {
             let back_rect = Rect::from_min_size(Pos2::new(left, screen.max.y - 44.0), Vec2::new(176.0, 30.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(back_rect), |ui| {
                 if ui
-                    .add(egui::Button::new(egui::RichText::new(back_label).font(semibold(13.5)).color(MIST)).fill(DUSK))
+                    .add(
+                        egui::Button::new(egui::RichText::new(back_label).font(semibold(13.5)).color(p.ink))
+                            .fill(p.surface)
+                            .stroke(if p.dark { egui::Stroke::NONE } else { egui::Stroke::new(1.0, p.border) }),
+                    )
                     .clicked()
                 {
                     self.page = back_dest;
@@ -677,7 +682,7 @@ impl Menu {
         let mut mouse_hover = None;
         for (i, (label, page)) in ENTRIES.iter().enumerate() {
             let pos = Pos2::new(x, y0 + i as f32 * step);
-            let galley = painter.layout_no_wrap(label.to_string(), display(36.0), MIST);
+            let galley = painter.layout_no_wrap(label.to_string(), display(36.0), p.ink);
             let rect = Rect::from_min_size(pos, galley.size() + Vec2::new(34.0, 0.0));
             let resp = ui.interact(rect, ui.scope_id().with(("entry", i)), egui::Sense::click());
             if resp.hovered() {
@@ -696,7 +701,7 @@ impl Menu {
                 Align2::LEFT_TOP,
                 label,
                 display(36.0),
-                if active { MIST } else { LILAC.gamma_multiply(0.88) },
+                if active { p.ink } else { p.ink_muted.gamma_multiply(if p.dark { 0.88 } else { 0.92 }) },
             );
         }
         if let (Some(i), false) = (mouse_hover, nav_open) {
@@ -790,23 +795,23 @@ impl Menu {
                 let show_f = page_nav.show_focus;
                 ui.add_space(76.0);
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.85))
-                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.0, p.border))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(28, 24))
                     .show(ui, |ui| {
                         ui.set_max_width(420.0);
-                        ui.label(egui::RichText::new("Quit Remaster Havoc?").font(display(34.0)).color(MIST));
+                        ui.label(egui::RichText::new("Quit Remaster Havoc?").font(display(34.0)).color(p.ink));
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Your settings and campaign progress are saved automatically.").font(body(15.0)).color(LILAC));
+                        ui.label(egui::RichText::new("Your settings and campaign progress are saved automatically.").font(body(15.0)).color(p.ink_muted));
                         ui.add_space(18.0);
                         ui.horizontal(|ui| {
                             let f_quit = show_f && self.quit_focus == 0;
                             let f_stay = show_f && self.quit_focus == 1;
                             let q_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("Quit to Desktop").color(NIGHT).font(semibold(15.5)))
-                                    .fill(BERRY)
-                                    .stroke(if f_quit { egui::Stroke::new(2.5, MIST) } else { egui::Stroke::NONE }),
+                                egui::Button::new(egui::RichText::new("Quit to Desktop").color(p.on_berry).font(semibold(15.5)))
+                                    .fill(p.berry)
+                                    .stroke(if f_quit { egui::Stroke::new(2.5, p.ink) } else { egui::Stroke::NONE }),
                             );
                             if q_resp.hovered() {
                                 self.quit_focus = 0;
@@ -815,9 +820,15 @@ impl Menu {
                                 actions.push(Action::Quit);
                             }
                             let s_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("Stay").color(MIST).font(semibold(15.0)))
-                                    .fill(if f_stay { DUSK_HI } else { DUSK })
-                                    .stroke(if f_stay { egui::Stroke::new(2.5, ACCENT) } else { egui::Stroke::NONE }),
+                                egui::Button::new(egui::RichText::new("Stay").color(p.ink).font(semibold(15.0)))
+                                    .fill(if f_stay { p.surface_hi } else { p.surface })
+                                    .stroke(if f_stay {
+                                        egui::Stroke::new(2.5, p.accent)
+                                    } else if p.dark {
+                                        egui::Stroke::NONE
+                                    } else {
+                                        egui::Stroke::new(1.0, p.border)
+                                    }),
                             );
                             if s_resp.hovered() {
                                 self.quit_focus = 1;
@@ -873,7 +884,7 @@ impl Menu {
             Align2::LEFT_CENTER,
             nav_hint,
             body(13.0),
-            LILAC.gamma_multiply(0.68),
+            p.ink_muted.gamma_multiply(if p.dark { 0.68 } else { 0.88 }),
         );
 
         let right_edge = screen.max.x - 36.0;
@@ -883,7 +894,7 @@ impl Menu {
         let (status_label, status_col, status_tip, status_clickable) = if crate::launcher::is_managed() {
             (
                 "Managed by RecompLauncher".to_owned(),
-                EMERALD.gamma_multiply(0.85),
+                p.emerald.gamma_multiply(0.9),
                 "RecompLauncher keeps Remaster Havoc up to date.".to_owned(),
                 false,
             )
@@ -891,13 +902,13 @@ impl Menu {
             match &self.updater.state {
                 UpdateState::Checking { .. } => (
                     "Checking updates…".to_owned(),
-                    LILAC.gamma_multiply(0.82),
+                    p.ink_muted.gamma_multiply(0.88),
                     "Checking GitHub for newer releases…".to_owned(),
                     false,
                 ),
                 UpdateState::Available(info) => (
                     format!("Update {} available", info.tag_name),
-                    ACCENT,
+                    p.accent,
                     format!("Update {} available — click to view or install automatically", info.tag_name),
                     true,
                 ),
@@ -905,20 +916,20 @@ impl Menu {
                     let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
                     (
                         format!("Updating… {pct}%"),
-                        ACCENT,
+                        p.accent,
                         "Downloading update in background…".to_owned(),
                         true,
                     )
                 }
                 UpdateState::Installing { .. } => (
                     "Installing update…".to_owned(),
-                    ACCENT,
+                    p.accent,
                     "Verifying and installing updated binary…".to_owned(),
                     false,
                 ),
                 UpdateState::ReadyToRestart { version, .. } => (
                     format!("Restart to apply v{version}"),
-                    EMERALD,
+                    p.emerald,
                     format!("Remaster Havoc v{version} is installed — click to restart now"),
                     true,
                 ),
@@ -927,17 +938,17 @@ impl Menu {
                         Some(tag) => format!("Up to date (latest on GitHub: {tag}) · Click to check again"),
                         None => "Up to date · Click to check GitHub for updates".to_owned(),
                     };
-                    ("Up to date".to_owned(), EMERALD.gamma_multiply(0.85), tip, true)
+                    ("Up to date".to_owned(), p.emerald.gamma_multiply(0.9), tip, true)
                 }
                 UpdateState::Failed { message, .. } => (
                     "Check updates".to_owned(),
-                    LILAC.gamma_multiply(0.84),
+                    p.ink_muted.gamma_multiply(0.9),
                     format!("{message} · Click to retry"),
                     true,
                 ),
                 UpdateState::Idle => (
                     "Check updates".to_owned(),
-                    LILAC.gamma_multiply(0.84),
+                    p.ink_muted.gamma_multiply(0.9),
                     "Click to check GitHub for a newer release".to_owned(),
                     true,
                 ),
@@ -960,7 +971,7 @@ impl Menu {
         } else {
             status_resp
         };
-        let draw_col = if status_clickable && status_resp.hovered() { MIST } else { status_col };
+        let draw_col = if status_clickable && status_resp.hovered() { p.ink } else { status_col };
         let status_galley = painter.layout_no_wrap(status_label, semibold(13.0), draw_col);
         painter.galley(status_pos, status_galley, draw_col);
         if status_clickable && status_resp.hovered() {
@@ -987,12 +998,12 @@ impl Menu {
         }
 
         let sep_r = "  ·  ";
-        let sep_r_galley = painter.layout_no_wrap(sep_r.to_owned(), body(13.0), LILAC.gamma_multiply(0.55));
+        let sep_r_galley = painter.layout_no_wrap(sep_r.to_owned(), body(13.0), p.ink_muted.gamma_multiply(0.65));
         let sep_r_pos = Pos2::new(status_pos.x - sep_r_galley.size().x, footer_y - sep_r_galley.size().y * 0.5);
-        painter.galley(sep_r_pos, sep_r_galley, LILAC.gamma_multiply(0.55));
+        painter.galley(sep_r_pos, sep_r_galley, p.ink_muted.gamma_multiply(0.65));
 
         let ver_label = concat!("Remaster Havoc v", env!("CARGO_PKG_VERSION"));
-        let ver_size = painter.layout_no_wrap(ver_label.to_owned(), semibold(13.0), MIST).size();
+        let ver_size = painter.layout_no_wrap(ver_label.to_owned(), semibold(13.0), p.ink).size();
         let ver_pos = Pos2::new(sep_r_pos.x - ver_size.x, footer_y - ver_size.y * 0.5);
         let ver_rect = Rect::from_min_size(ver_pos, ver_size).expand2(Vec2::new(4.0, 3.0));
         let ver_resp = ui
@@ -1000,9 +1011,9 @@ impl Menu {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Open Version History & Patch Notes");
         let ver_col = if ver_resp.hovered() || self.page == Page::Changelog {
-            ACCENT
+            p.accent
         } else {
-            LILAC.gamma_multiply(0.84)
+            p.ink_muted.gamma_multiply(0.9)
         };
         let ver_galley = painter.layout_no_wrap(ver_label.to_owned(), semibold(13.0), ver_col);
         painter.galley(ver_pos, ver_galley, ver_col);
@@ -1010,7 +1021,7 @@ impl Menu {
             let uy = ver_pos.y + ver_size.y + 1.0;
             painter.line_segment(
                 [Pos2::new(ver_pos.x, uy), Pos2::new(ver_pos.x + ver_size.x, uy)],
-                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.85)),
+                egui::Stroke::new(1.0, p.accent.gamma_multiply(0.85)),
             );
         }
         if ver_resp.clicked() {
@@ -1021,14 +1032,14 @@ impl Menu {
             }
         }
 
-        let sep_l_galley = painter.layout_no_wrap(sep_r.to_owned(), body(13.0), LILAC.gamma_multiply(0.55));
+        let sep_l_galley = painter.layout_no_wrap(sep_r.to_owned(), body(13.0), p.ink_muted.gamma_multiply(0.65));
         let version_pos = Pos2::new(ver_pos.x - sep_l_galley.size().x, footer_y - sep_l_galley.size().y * 0.5);
-        painter.galley(version_pos, sep_l_galley, LILAC.gamma_multiply(0.55));
+        painter.galley(version_pos, sep_l_galley, p.ink_muted.gamma_multiply(0.65));
 
         const REPO_LABEL: &str = "github.com/JaChriCaeTob/remaster-havoc";
         const REPO_URL: &str = "https://github.com/JaChriCaeTob/remaster-havoc";
         let link_size = painter
-            .layout_no_wrap(REPO_LABEL.to_owned(), semibold(13.0), MIST)
+            .layout_no_wrap(REPO_LABEL.to_owned(), semibold(13.0), p.ink)
             .size();
         let link_pos = Pos2::new(version_pos.x - link_size.x, footer_y - link_size.y * 0.5);
         let link_rect = Rect::from_min_size(link_pos, link_size).expand2(Vec2::new(4.0, 3.0));
@@ -1037,9 +1048,9 @@ impl Menu {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(REPO_URL);
         let link_col = if link_resp.hovered() {
-            ACCENT
+            p.accent
         } else {
-            LILAC.gamma_multiply(0.84)
+            p.ink_muted.gamma_multiply(0.9)
         };
         let link_galley = painter.layout_no_wrap(REPO_LABEL.to_owned(), semibold(13.0), link_col);
         painter.galley(link_pos, link_galley, link_col);
@@ -1047,7 +1058,7 @@ impl Menu {
             let uy = link_pos.y + link_size.y + 1.0;
             painter.line_segment(
                 [Pos2::new(link_pos.x, uy), Pos2::new(link_pos.x + link_size.x, uy)],
-                egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.85)),
+                egui::Stroke::new(1.0, p.accent.gamma_multiply(0.85)),
             );
         }
         if link_resp.clicked() {
@@ -1067,6 +1078,7 @@ impl Menu {
         if crate::launcher::is_managed() {
             return;
         }
+        let p = current();
         let mut start_download: Option<updater::UpdateInfo> = None;
         let mut cancel_download = false;
         let mut retry_check = false;
@@ -1077,9 +1089,9 @@ impl Menu {
 
         match &self.updater.state {
             UpdateState::Available(info) if !self.updater.banner_dismissed => {
-                let warn_amber = egui::Color32::from_rgb(0xff, 0xa8, 0x38);
+                let warn_amber = p.amber;
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(0x3a, 0x25, 0x45).gamma_multiply(0.96))
+                    .fill(if p.dark { p.warn_bg.gamma_multiply(0.96) } else { p.warn_bg })
                     .stroke(egui::Stroke::new(1.5, warn_amber.gamma_multiply(0.85)))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(20, 15))
@@ -1091,7 +1103,7 @@ impl Menu {
                                 ui.label(
                                     egui::RichText::new(format!("v{} → {}", updater::CURRENT_VERSION, info.tag_name))
                                         .font(semibold(13.5))
-                                        .color(ACCENT),
+                                        .color(p.accent),
                                 );
                             });
                         });
@@ -1099,14 +1111,14 @@ impl Menu {
                         ui.label(
                             egui::RichText::new(format!("Remaster Havoc {} is available", info.tag_name))
                                 .font(semibold(18.0))
-                                .color(MIST),
+                                .color(p.ink),
                         );
                         let desc = if !info.summary.is_empty() {
                             info.summary.clone()
                         } else {
                             "A newer release is available on GitHub. Your saves, settings, and Rayman 3 files are preserved.".to_owned()
                         };
-                        ui.label(egui::RichText::new(desc).font(body(13.5)).color(LILAC));
+                        ui.label(egui::RichText::new(desc).font(body(13.5)).color(p.ink_muted));
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             let f_upd = nav.slot();
@@ -1144,7 +1156,7 @@ impl Menu {
                             ui.label(
                                 egui::RichText::new("Release package for this platform is still building — click Check Again in a moment.")
                                     .font(body(12.5))
-                                    .color(LILAC.gamma_multiply(0.82)),
+                                    .color(p.ink_muted.gamma_multiply(0.88)),
                             );
                         }
                         ui.add_space(8.0);
@@ -1157,7 +1169,7 @@ impl Menu {
                             ui.label(
                                 egui::RichText::new("Update automatically on startup for future releases")
                                     .font(body(13.0))
-                                    .color(if f_auto.highlight { ACCENT } else { LILAC }),
+                                    .color(if f_auto.highlight { p.accent } else { p.ink_muted }),
                             );
                         });
                         if f_auto.highlight {
@@ -1171,8 +1183,8 @@ impl Menu {
             }
             UpdateState::Downloading { info, downloaded, total } => {
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.95))
-                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.75)))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.5, p.accent.gamma_multiply(0.75)))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(20, 15))
                     .show(ui, |ui| {
@@ -1183,7 +1195,7 @@ impl Menu {
                             ui.label(
                                 egui::RichText::new(format!("Downloading Remaster Havoc {}…", info.tag_name))
                                     .font(semibold(16.5))
-                                    .color(MIST),
+                                    .color(p.ink),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let prog = if *total > 0 {
@@ -1191,15 +1203,15 @@ impl Menu {
                                 } else {
                                     updater::format_bytes(*downloaded)
                                 };
-                                ui.label(egui::RichText::new(prog).font(semibold(13.5)).color(ACCENT));
+                                ui.label(egui::RichText::new(prog).font(semibold(13.5)).color(p.accent));
                             });
                         });
                         ui.add_space(8.0);
                         let bar_w = ui.available_width();
                         let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
-                        ui.painter().rect_filled(bar_rect, 4.0, NIGHT_DEEP);
+                        ui.painter().rect_filled(bar_rect, 4.0, p.recessed);
                         let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac.max(0.02), bar_rect.height()));
-                        ui.painter().rect_filled(fill, 4.0, ACCENT);
+                        ui.painter().rect_filled(fill, 4.0, p.accent);
                         ui.add_space(10.0);
                         let f_can = nav.slot();
                         let c_resp = ui.button("Cancel");
@@ -1211,8 +1223,8 @@ impl Menu {
             }
             UpdateState::Installing { info } => {
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.95))
-                    .stroke(egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.75)))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.5, p.accent.gamma_multiply(0.75)))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(20, 15))
                     .show(ui, |ui| {
@@ -1220,39 +1232,40 @@ impl Menu {
                         ui.label(
                             egui::RichText::new(format!("Installing Remaster Havoc {}…", info.tag_name))
                                 .font(semibold(16.5))
-                                .color(MIST),
+                                .color(p.ink),
                         );
                         ui.label(
                             egui::RichText::new("Verifying archive integrity and replacing executable…")
                                 .font(body(13.5))
-                                .color(LILAC),
+                                .color(p.ink_muted),
                         );
                     });
                 ui.add_space(12.0);
             }
             UpdateState::ReadyToRestart { version, exe_path } if !self.updater.banner_dismissed => {
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.95))
-                    .stroke(egui::Stroke::new(1.5, EMERALD.gamma_multiply(0.85)))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.5, p.emerald.gamma_multiply(0.85)))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(20, 15))
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 40.0).max(260.0));
-                        status_pill(ui, &format!("Updated to v{version}"), EMERALD);
+                        status_pill(ui, &format!("Updated to v{version}"), p.emerald);
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(format!(
                                 "Remaster Havoc v{version} is installed and ready. Restart now to launch the updated version."
                             ))
                             .font(body(14.0))
-                            .color(MIST),
+                            .color(p.ink),
                         );
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             let f_res = nav.slot();
                             let r_resp = ui.add(
-                                egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.5)))
-                                    .fill(EMERALD),
+                                egui::Button::new(egui::RichText::new("Restart Now").color(p.on_emerald).font(semibold(15.5)))
+                                    .fill(p.emerald)
+                                    .stroke(egui::Stroke::NONE),
                             );
                             if f_res.apply_ring(ui, &r_resp) || r_resp.clicked() {
                                 restart_path = Some(exe_path.clone());
@@ -1268,15 +1281,15 @@ impl Menu {
             }
             UpdateState::Failed { message, manual: true, retry_info } if !self.updater.banner_dismissed => {
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.92))
-                    .stroke(egui::Stroke::new(1.2, BERRY.gamma_multiply(0.75)))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.2, p.berry.gamma_multiply(0.75)))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(20, 14))
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 40.0).max(260.0));
-                        ui.label(egui::RichText::new("Update Check / Install Issue").font(semibold(16.0)).color(BERRY));
+                        ui.label(egui::RichText::new("Update Check / Install Issue").font(semibold(16.0)).color(p.berry));
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new(message).font(body(13.5)).color(LILAC));
+                        ui.label(egui::RichText::new(message).font(body(13.5)).color(p.ink_muted));
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             let f_ret = nav.slot();
@@ -1307,7 +1320,7 @@ impl Menu {
                 ui.add_space(12.0);
             }
             UpdateState::Checking { manual: true } => {
-                status_pill(ui, "Checking GitHub for updates…", ACCENT);
+                status_pill(ui, "Checking GitHub for updates…", p.accent);
                 ui.add_space(10.0);
             }
             UpdateState::UpToDate { latest, manual: true } if !self.updater.banner_dismissed => {
@@ -1316,8 +1329,8 @@ impl Menu {
                     None => format!("Up to date · Remaster Havoc v{}", updater::CURRENT_VERSION),
                 };
                 ui.horizontal(|ui| {
-                    status_pill(ui, &text, EMERALD);
-                    if ui.add(egui::Button::new(egui::RichText::new("×").color(LILAC)).frame(false)).clicked() {
+                    status_pill(ui, &text, p.emerald);
+                    if ui.add(egui::Button::new(egui::RichText::new("×").color(p.ink_muted)).frame(false)).clicked() {
                         dismiss = true;
                     }
                 });
@@ -1416,20 +1429,21 @@ impl Menu {
         nav: &mut RowNav,
         actions: &mut Vec<Action>,
     ) {
+        let p = current();
 
         match data {
             Ok(_) => {
-                status_pill(ui, "Rayman 3 Ready", EMERALD);
+                status_pill(ui, "Rayman 3 Ready", p.emerald);
                 ui.add_space(12.0);
 
                 // Primary hero card: Continue Adventure or Start New Campaign
                 let card_stroke = if self.home_right_focused && nav.show_focus() {
-                    egui::Stroke::new(2.0, ACCENT.gamma_multiply(0.90))
+                    egui::Stroke::new(2.0, p.accent.gamma_multiply(0.90))
                 } else {
-                    egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.45))
+                    egui::Stroke::new(1.5, p.accent.gamma_multiply(if p.dark { 0.45 } else { 0.55 }))
                 };
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.92))
+                    .fill(p.card_fill())
                     .stroke(card_stroke)
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(24, 22))
@@ -1443,28 +1457,28 @@ impl Menu {
                                 .unwrap_or(("Rayman 3", cont.as_str()));
                             let pct = (s.completion_fraction() * 100.0).round() as u32;
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).font(semibold(12.5)).color(LILAC));
+                                ui.label(egui::RichText::new(format!("SLOT {}", slot + 1)).font(semibold(12.5)).color(p.ink_muted));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     let badge = if s.end_of_game {
-                                        ("★ Campaign Complete".to_owned(), EMERALD)
+                                        ("★ Campaign Complete".to_owned(), p.emerald)
                                     } else {
-                                        (format!("{pct}% complete"), ACCENT)
+                                        (format!("{pct}% complete"), p.accent)
                                     };
                                     ui.label(egui::RichText::new(badge.0).font(semibold(13.5)).color(badge.1));
                                 });
                             });
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(world_name).font(display(32.0)).color(MIST));
-                            ui.label(egui::RichText::new(stage_title).font(semibold(16.5)).color(ACCENT));
+                            ui.label(egui::RichText::new(world_name).font(display(32.0)).color(p.ink));
+                            ui.label(egui::RichText::new(stage_title).font(semibold(16.5)).color(p.accent));
                             ui.add_space(10.0);
 
                             // Progress bar
                             let bar_w = ui.available_width();
                             let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 6.0), egui::Sense::hover());
-                            ui.painter().rect_filled(bar_rect, 3.0, NIGHT_DEEP);
+                            ui.painter().rect_filled(bar_rect, 3.0, p.recessed);
                             let frac = s.completion_fraction().max(0.03);
                             let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, bar_rect.height()));
-                            ui.painter().rect_filled(fill, 3.0, if s.end_of_game { EMERALD } else { ACCENT });
+                            ui.painter().rect_filled(fill, 3.0, if s.end_of_game { p.emerald } else { p.accent });
                             ui.add_space(10.0);
 
                             let age = save::format_saved_age(s.updated_epoch_secs);
@@ -1478,7 +1492,7 @@ impl Menu {
                                     save::format_play_time(s.play_time_secs)
                                 ))
                                 .font(body(13.5))
-                                .color(LILAC),
+                                .color(p.ink_muted),
                             );
                             ui.add_space(16.0);
                             ui.horizontal_wrapped(|ui| {
@@ -1489,14 +1503,14 @@ impl Menu {
                                 }
                                 if let Some(qs) = saves.quicksave.as_ref() {
                                     let f_qs = nav.slot();
-                                    let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                                    let qs_accent = p.cyan;
                                     let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
                                     let qs_resp = ui
                                         .add(
                                             egui::Button::new(
                                                 egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
                                             )
-                                            .fill(NIGHT_DEEP)
+                                            .fill(if p.dark { p.recessed } else { p.surface })
                                             .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
                                             .corner_radius(8.0)
                                             .min_size(egui::vec2(0.0, 38.0)),
@@ -1520,7 +1534,6 @@ impl Menu {
                             });
                             if let Some(qs) = saves.quicksave.as_ref() {
                                 ui.add_space(8.0);
-                                let qs_accent = egui::Color32::from_rgb(132, 228, 255);
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "Last Quicksave (F9): {} · {}",
@@ -1528,11 +1541,11 @@ impl Menu {
                                         qs.time_label()
                                     ))
                                     .font(body(13.0))
-                                    .color(qs_accent.gamma_multiply(0.90)),
+                                    .color(p.cyan.gamma_multiply(0.92)),
                                 );
                             }
                         } else {
-                            ui.label(egui::RichText::new("Begin Your Adventure").font(display(32.0)).color(MIST));
+                            ui.label(egui::RichText::new("Begin Your Adventure").font(display(32.0)).color(p.ink));
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(
@@ -1540,7 +1553,7 @@ impl Menu {
                                      modern materials, 3D audio, and full controller or keyboard and mouse support.",
                                 )
                                 .font(body(14.5))
-                                .color(LILAC),
+                                .color(p.ink_muted),
                             );
                             ui.add_space(16.0);
                             ui.horizontal_wrapped(|ui| {
@@ -1551,13 +1564,13 @@ impl Menu {
                                 }
                                 if let Some(qs) = saves.quicksave.as_ref() {
                                     let f_qs = nav.slot();
-                                    let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                                    let qs_accent = p.cyan;
                                     let qs_label = format!("Load Last Quicksave · {}", qs.stage_title());
                                     let qs_resp = ui.add(
                                         egui::Button::new(
                                             egui::RichText::new(qs_label).font(semibold(15.5)).color(qs_accent),
                                         )
-                                        .fill(NIGHT_DEEP)
+                                        .fill(if p.dark { p.recessed } else { p.surface })
                                         .stroke(egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.75)))
                                         .corner_radius(8.0)
                                         .min_size(egui::vec2(0.0, 38.0)),
@@ -1576,7 +1589,6 @@ impl Menu {
                             });
                             if let Some(qs) = saves.quicksave.as_ref() {
                                 ui.add_space(8.0);
-                                let qs_accent = egui::Color32::from_rgb(132, 228, 255);
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "Last Quicksave (F9): {} · {}",
@@ -1584,7 +1596,7 @@ impl Menu {
                                         qs.time_label()
                                     ))
                                     .font(body(13.0))
-                                    .color(qs_accent.gamma_multiply(0.90)),
+                                    .color(p.cyan.gamma_multiply(0.92)),
                                 );
                             }
                         }
@@ -1602,8 +1614,8 @@ impl Menu {
                 ui.add_space(12.0);
                 // Quick tips strip
                 egui::Frame::NONE
-                    .fill(NIGHT_DEEP.gamma_multiply(0.65))
-                    .stroke(egui::Stroke::new(1.0, DUSK))
+                    .fill(if p.dark { p.recessed.gamma_multiply(0.65) } else { p.card })
+                    .stroke(egui::Stroke::new(1.0, p.border))
                     .corner_radius(12.0)
                     .inner_margin(egui::Margin::symmetric(18, 12))
                     .show(ui, |ui| {
@@ -1618,28 +1630,29 @@ impl Menu {
                         ] {
                             ui.horizontal(|ui| {
                                 egui::Frame::NONE
-                                    .fill(DUSK)
+                                    .fill(p.surface)
+                                    .stroke(if p.dark { egui::Stroke::NONE } else { egui::Stroke::new(1.0, p.border) })
                                     .corner_radius(6.0)
                                     .inner_margin(egui::Margin::symmetric(8, 2))
                                     .show(ui, |ui| {
-                                        ui.label(egui::RichText::new(key).font(semibold(12.5)).color(ACCENT));
+                                        ui.label(egui::RichText::new(key).font(semibold(12.5)).color(p.accent));
                                     });
-                                ui.label(egui::RichText::new(desc).font(body(13.5)).color(LILAC));
+                                ui.label(egui::RichText::new(desc).font(body(13.5)).color(p.ink_muted));
                             });
                         }
                     });
             }
             Err(e) => {
-                status_pill(ui, "Rayman 3 Installation Required", BERRY);
+                status_pill(ui, "Rayman 3 Installation Required", p.berry);
                 ui.add_space(16.0);
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.92))
-                    .stroke(egui::Stroke::new(1.5, BERRY.gamma_multiply(0.65)))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.5, p.berry.gamma_multiply(0.65)))
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(24, 22))
                     .show(ui, |ui| {
                         ui.set_width((panel_w - 48.0).max(260.0));
-                        ui.label(egui::RichText::new("Locate Your Rayman 3 Folder").font(display(30.0)).color(MIST));
+                        ui.label(egui::RichText::new("Locate Your Rayman 3 Folder").font(display(30.0)).color(p.ink));
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(
@@ -1647,13 +1660,13 @@ impl Menu {
                                  (GOG, Ubisoft Connect, Steam, or Retail). Original game files are read-only and never modified.",
                             )
                             .font(body(14.5))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(10.0);
-                        ui.label(egui::RichText::new(e).font(body(13.5)).color(BERRY));
+                        ui.label(egui::RichText::new(e).font(body(13.5)).color(p.berry));
                         if let Some(note) = &self.browse_note {
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(note).font(body(13.0)).color(ACCENT));
+                            ui.label(egui::RichText::new(note).font(body(13.0)).color(p.accent));
                         }
                         ui.add_space(16.0);
                         ui.horizontal_wrapped(|ui| {
@@ -1663,10 +1676,11 @@ impl Menu {
                                 !picking,
                                 egui::Button::new(
                                     egui::RichText::new(if picking { "Waiting for dialog…" } else { "Browse for Game Folder…" })
-                                        .color(NIGHT)
+                                        .color(p.on_accent)
                                         .font(semibold(15.5)),
                                 )
-                                .fill(ACCENT),
+                                .fill(p.accent)
+                                .stroke(egui::Stroke::NONE),
                             );
                             if (f_br.apply_ring(ui, &br_resp) && !picking) || br_resp.clicked() {
                                 self.start_folder_browse(BrowseTarget::GameFolder, "Select your Rayman 3 installation folder", None);
@@ -1701,6 +1715,7 @@ impl Menu {
         achievements: &crate::achievements::Achievements,
         page_nav: PageNav,
     ) {
+        let p = current();
         if page_nav.down {
             self.extras_focus = (self.extras_focus + 1) % 3;
         }
@@ -1713,11 +1728,11 @@ impl Menu {
         let panel_w = ui.max_rect().width().min(760.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Extras").font(display(38.0)).color(MIST));
+        ui.label(egui::RichText::new("Extras").font(display(38.0)).color(p.ink));
         ui.label(
             egui::RichText::new("Track your achievements, explore any stage freely in 3D sandbox mode, or browse full release patch notes.")
                 .font(body(14.5))
-                .color(LILAC),
+                .color(p.ink_muted),
         );
         ui.add_space(16.0);
 
@@ -1758,8 +1773,8 @@ impl Menu {
         for (idx, (title, desc, btn, enabled, dest)) in cards.into_iter().enumerate() {
             let focused = page_nav.show_focus && self.extras_focus == idx;
             egui::Frame::NONE
-                .fill(if focused { DUSK_HI.gamma_multiply(0.92) } else { DUSK.gamma_multiply(0.9) })
-                .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { ACCENT } else { DUSK_HI }))
+                .fill(if focused { p.card_hi } else { p.card_fill() })
+                .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { p.accent } else { p.border }))
                 .corner_radius(12.0)
                 .inner_margin(egui::Margin::symmetric(20, 16))
                 .show(ui, |ui| {
@@ -1767,9 +1782,9 @@ impl Menu {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_max_width((panel_w - 200.0).max(180.0));
-                            ui.label(egui::RichText::new(title).font(semibold(19.0)).color(MIST));
+                            ui.label(egui::RichText::new(title).font(semibold(19.0)).color(p.ink));
                             ui.add_space(3.0);
-                            ui.label(egui::RichText::new(&desc).font(body(13.5)).color(LILAC));
+                            ui.label(egui::RichText::new(&desc).font(body(13.5)).color(p.ink_muted));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let resp = ui.add_enabled(
@@ -1777,10 +1792,10 @@ impl Menu {
                                 egui::Button::new(
                                     egui::RichText::new(btn)
                                         .font(semibold(14.5))
-                                        .color(if enabled { NIGHT } else { LILAC }),
+                                        .color(if enabled { p.on_accent } else { p.ink_muted }),
                                 )
-                                .fill(if enabled { ACCENT } else { NIGHT_DEEP })
-                                .stroke(if focused && enabled { egui::Stroke::new(2.0, MIST) } else { egui::Stroke::NONE })
+                                .fill(if enabled { p.accent } else { p.recessed })
+                                .stroke(if focused && enabled { egui::Stroke::new(2.0, p.ink) } else { egui::Stroke::NONE })
                                 .min_size(egui::vec2(134.0, 34.0)),
                             );
                             if resp.hovered() {
@@ -1807,12 +1822,13 @@ impl Menu {
             ui.label(
                 egui::RichText::new("Locate your Rayman 3 installation in Options → Data & Updates to unlock Level Explorer.")
                     .font(body(13.5))
-                    .color(BERRY),
+                    .color(p.berry),
             );
         }
     }
 
     fn achievements_page(&mut self, ui: &mut egui::Ui, achievements: &crate::achievements::Achievements) {
+        let p = current();
         let panel_w = ui.max_rect().width().min(920.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
@@ -1822,19 +1838,19 @@ impl Menu {
         let (pts_earned, pts_total) = achievements.points_summary();
         let beaten = achievements.is_beaten();
         let mastered = achievements.is_mastered();
-        let gold = egui::Color32::from_rgb(0xff, 0xc8, 0x45);
-        let cyan = egui::Color32::from_rgb(0x6e, 0xd8, 0xff);
+        let gold = p.amber;
+        let cyan = p.cyan;
 
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Achievements").font(display(36.0)).color(MIST));
+            ui.label(egui::RichText::new("Achievements").font(display(36.0)).color(p.ink));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Back").clicked() {
                     self.page = Page::Extras;
                 }
                 if achievements.is_connected_to_launcher() {
-                    status_pill(ui, "RecompLauncher Sync", EMERALD);
+                    status_pill(ui, "RecompLauncher Sync", p.emerald);
                 } else {
-                    status_pill(ui, "Local Profile", LILAC);
+                    status_pill(ui, "Local Profile", p.ink_muted);
                 }
             });
         });
@@ -1842,8 +1858,8 @@ impl Menu {
 
         // Summary header card with progress bar, Beaten/Mastered pills, and gem/suit sub-trackers.
         egui::Frame::NONE
-            .fill(DUSK.gamma_multiply(0.94))
-            .stroke(egui::Stroke::new(1.0, DUSK_HI))
+            .fill(p.card_fill())
+            .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(12.0)
             .inner_margin(egui::Margin::symmetric(18, 14))
             .show(ui, |ui| {
@@ -1853,7 +1869,7 @@ impl Menu {
                     ui.label(
                         egui::RichText::new(format!("{unlocked_count} / {total_count} Unlocked"))
                             .font(semibold(17.0))
-                            .color(MIST),
+                            .color(p.ink),
                     );
                     ui.add_space(8.0);
                     status_pill(ui, &format!("{pts_earned} / {pts_total} pts"), gold);
@@ -1861,19 +1877,19 @@ impl Menu {
                     status_pill(
                         ui,
                         if beaten { "Beaten" } else { "Story In Progress" },
-                        if beaten { EMERALD } else { LILAC.gamma_multiply(0.65) },
+                        if beaten { p.emerald } else { p.ink_muted.gamma_multiply(0.7) },
                     );
                     ui.add_space(4.0);
                     status_pill(
                         ui,
                         if mastered { "Mastered!" } else { "Not Yet Mastered" },
-                        if mastered { gold } else { LILAC.gamma_multiply(0.65) },
+                        if mastered { gold } else { p.ink_muted.gamma_multiply(0.7) },
                     );
                 });
                 ui.add_space(8.0);
                 let frac = if total_count > 0 { unlocked_count as f32 / total_count as f32 } else { 0.0 };
                 let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(inner_w, 8.0), egui::Sense::hover());
-                ui.painter().rect_filled(bar_rect, 4.0, NIGHT_DEEP);
+                ui.painter().rect_filled(bar_rect, 4.0, p.recessed);
                 if frac > 0.001 {
                     let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac, bar_rect.height()));
                     ui.painter().rect_filled(fill, 4.0, gold);
@@ -1882,17 +1898,17 @@ impl Menu {
                 let gmask = achievements.gems_mask();
                 let pmask = achievements.powerups_mask();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("Gem Tiers:").font(semibold(12.5)).color(LILAC));
+                    ui.label(egui::RichText::new("Gem Tiers:").font(semibold(12.5)).color(p.ink_muted));
                     for (bit, name, col) in [
                         (0u8, "Yellow", gold),
-                        (1u8, "Red", egui::Color32::from_rgb(0xff, 0x62, 0x62)),
-                        (2u8, "Green", EMERALD),
+                        (1u8, "Red", p.berry),
+                        (2u8, "Green", p.emerald),
                     ] {
                         let have = (gmask & (1 << bit)) != 0;
-                        status_pill(ui, name, if have { col } else { LILAC.gamma_multiply(0.45) });
+                        status_pill(ui, name, if have { col } else { p.ink_muted.gamma_multiply(0.55) });
                     }
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Combat Fatigues:").font(semibold(12.5)).color(LILAC));
+                    ui.label(egui::RichText::new("Combat Fatigues:").font(semibold(12.5)).color(p.ink_muted));
                     for (bit, name) in [
                         (0u8, "Vortex"),
                         (1u8, "Throttle"),
@@ -1901,7 +1917,7 @@ impl Menu {
                         (4u8, "Heavy Metal"),
                     ] {
                         let have = (pmask & (1 << bit)) != 0;
-                        status_pill(ui, name, if have { cyan } else { LILAC.gamma_multiply(0.45) });
+                        status_pill(ui, name, if have { cyan } else { p.ink_muted.gamma_multiply(0.55) });
                     }
                 });
             });
@@ -1917,8 +1933,14 @@ impl Menu {
                 for def in crate::achievements::ACHIEVEMENTS {
                     let unlocked = achievements.is_unlocked(def.event);
                     let accent = if def.bonus { cyan } else { gold };
-                    let fill = if unlocked { DUSK.gamma_multiply(0.95) } else { NIGHT_DEEP.gamma_multiply(0.84) };
-                    let stroke_col = if unlocked { accent.gamma_multiply(0.75) } else { DUSK_HI.gamma_multiply(0.7) };
+                    let fill = if unlocked {
+                        p.card_fill()
+                    } else if p.dark {
+                        p.recessed.gamma_multiply(0.84)
+                    } else {
+                        p.locked_card
+                    };
+                    let stroke_col = if unlocked { accent.gamma_multiply(0.75) } else { p.border.gamma_multiply(0.8) };
 
                     egui::Frame::NONE
                         .fill(fill)
@@ -1930,8 +1952,8 @@ impl Menu {
                             ui.horizontal(|ui| {
                                 // Left trophy/star emblem
                                 let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                                let tile_col = if unlocked { accent } else { LILAC.gamma_multiply(0.45) };
-                                ui.painter().rect_filled(icon_rect, 9.0, tile_col.gamma_multiply(0.16));
+                                let tile_col = if unlocked { accent } else { p.ink_muted.gamma_multiply(0.55) };
+                                ui.painter().rect_filled(icon_rect, 9.0, p.tint_fill(tile_col));
                                 ui.painter().rect_stroke(
                                     icon_rect,
                                     9.0,
@@ -1963,20 +1985,20 @@ impl Menu {
                                         ui.label(
                                             egui::RichText::new(def.title)
                                                 .font(semibold(16.0))
-                                                .color(if unlocked { MIST } else { LILAC.gamma_multiply(0.86) }),
+                                                .color(if unlocked { p.ink } else { p.ink_muted.gamma_multiply(0.9) }),
                                         );
                                         if let Some(kind) = def.kind {
                                             let tag = if kind == "win" { "Clear" } else { "Story" };
-                                            status_pill(ui, tag, if unlocked { EMERALD } else { LILAC.gamma_multiply(0.55) });
+                                            status_pill(ui, tag, if unlocked { p.emerald } else { p.ink_muted.gamma_multiply(0.65) });
                                         } else if def.bonus {
-                                            status_pill(ui, "Bonus", if unlocked { cyan } else { LILAC.gamma_multiply(0.55) });
+                                            status_pill(ui, "Bonus", if unlocked { cyan } else { p.ink_muted.gamma_multiply(0.65) });
                                         }
                                     });
                                     ui.add_space(2.0);
                                     ui.label(
                                         egui::RichText::new(def.description)
                                             .font(body(13.0))
-                                            .color(if unlocked { LILAC } else { LILAC.gamma_multiply(0.68) }),
+                                            .color(if unlocked { p.ink_muted } else { p.ink_muted.gamma_multiply(0.76) }),
                                     );
                                 });
 
@@ -1984,13 +2006,13 @@ impl Menu {
                                     status_pill(
                                         ui,
                                         if unlocked { "Unlocked" } else { "Locked" },
-                                        if unlocked { EMERALD } else { LILAC.gamma_multiply(0.5) },
+                                        if unlocked { p.emerald } else { p.ink_muted.gamma_multiply(0.62) },
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
                                         egui::RichText::new(format!("+{} pts", def.points))
                                             .font(semibold(13.0))
-                                            .color(if unlocked { accent } else { LILAC.gamma_multiply(0.6) }),
+                                            .color(if unlocked { accent } else { p.ink_muted.gamma_multiply(0.68) }),
                                     );
                                 });
                             });
@@ -2009,6 +2031,7 @@ impl Menu {
         page_nav: PageNav,
         actions: &mut Vec<Action>,
     ) {
+        let p = current();
         let count = self.dev_item_count.max(1);
         if self.dev_focus >= count {
             self.dev_focus = count - 1;
@@ -2034,13 +2057,13 @@ impl Menu {
         let panel_w = ui.max_rect().width().min(820.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("Dev · Asset & Model Pipeline").font(display(38.0)).color(MIST));
+        ui.label(egui::RichText::new("Dev · Asset & Model Pipeline").font(display(38.0)).color(p.ink));
         ui.label(
             egui::RichText::new(
                 "Inspect every updated 3D model in the measurement playground and manage the mesh, texture, and font replacement pipeline.",
             )
             .font(body(14.5))
-            .color(LILAC),
+            .color(p.ink_muted),
         );
         ui.add_space(12.0);
 
@@ -2060,11 +2083,11 @@ impl Menu {
                 // 1. Featured Hero Card: BeamNG-Style Dev Model Showcase Playground
                 let f_play = if ready { nav.slot() } else { SlotFocus::disabled() };
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.95))
+                    .fill(p.card_fill())
                     .stroke(if f_play.highlight {
-                        egui::Stroke::new(2.2, ACCENT)
+                        egui::Stroke::new(2.2, p.accent)
                     } else {
-                        egui::Stroke::new(1.5, ACCENT.gamma_multiply(0.55))
+                        egui::Stroke::new(1.5, p.accent.gamma_multiply(0.55))
                     })
                     .corner_radius(14.0)
                     .inner_margin(egui::Margin::symmetric(20, 16))
@@ -2072,7 +2095,7 @@ impl Menu {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("MODEL SHOWCASE PLAYGROUND").font(semibold(11.5)).color(ACCENT));
+                            ui.label(egui::RichText::new("MODEL SHOWCASE PLAYGROUND").font(semibold(11.5)).color(p.accent));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 status_pill(
                                     ui,
@@ -2081,12 +2104,12 @@ impl Menu {
                                     } else {
                                         "Updated Models: OFF"
                                     },
-                                    if settings.display.effective_updated_models() { EMERALD } else { LILAC },
+                                    if settings.display.effective_updated_models() { p.emerald } else { p.ink_muted },
                                 );
                             });
                         });
                         ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Dev Test Map — Inspect All Updated Models").font(semibold(21.0)).color(MIST));
+                        ui.label(egui::RichText::new("Dev Test Map — Inspect All Updated Models").font(semibold(21.0)).color(p.ink));
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
@@ -2095,7 +2118,7 @@ impl Menu {
                                  1 m measurement grid with a 4 m height ruler wall. Toggle Updated Models (M) or Classic 2003 (F1) live to compare.",
                             )
                             .font(body(13.5))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(8.0);
                         ui.label(
@@ -2103,7 +2126,7 @@ impl Menu {
                                 "Built-in upgraded: Shock Rocket · Cutscene Rocket (6-part) · 5× Conserve Powerup Cans · 3× Faceted Gems · Roundflask Crate  ·  Custom .obj overrides: {override_count}"
                             ))
                             .font(semibold(12.5))
-                            .color(EMERALD),
+                            .color(p.emerald),
                         );
                         ui.add_space(12.0);
                         let launch_resp = ui.add_enabled(
@@ -2111,9 +2134,10 @@ impl Menu {
                             egui::Button::new(
                                 egui::RichText::new("Launch Dev Test Map")
                                     .font(semibold(15.5))
-                                    .color(if ready { NIGHT } else { LILAC }),
+                                    .color(if ready { p.on_accent } else { p.ink_muted }),
                             )
-                            .fill(if ready { ACCENT } else { NIGHT_DEEP })
+                            .fill(if ready { p.accent } else { p.recessed })
+                            .stroke(egui::Stroke::NONE)
                             .corner_radius(8.0)
                             .min_size(egui::vec2(220.0, 38.0)),
                         );
@@ -2124,20 +2148,20 @@ impl Menu {
 
                 // 2. Model Replacement Pipeline (`rework/meshes/`)
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.9))
-                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.0, p.border))
                     .corner_radius(12.0)
                     .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("3D Model Replacement Pipeline (.obj)").font(semibold(18.5)).color(MIST));
+                            ui.label(egui::RichText::new("3D Model Replacement Pipeline (.obj)").font(semibold(18.5)).color(p.ink));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 ui.label(
                                     egui::RichText::new(format!("{override_count} active override(s)"))
                                         .font(semibold(12.5))
-                                        .color(if override_count > 0 { EMERALD } else { LILAC }),
+                                        .color(if override_count > 0 { p.emerald } else { p.ink_muted }),
                                 );
                             });
                         });
@@ -2149,7 +2173,7 @@ impl Menu {
                                  (with K-NN skin-weight & vertex-lighting transfer).",
                             )
                             .font(body(13.0))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(10.0);
                         let exporting = self.mesh_export_rx.is_some();
@@ -2191,20 +2215,20 @@ impl Menu {
                         });
                         if let Some(note) = &self.mesh_export_note {
                             ui.add_space(6.0);
-                            ui.label(egui::RichText::new(note).font(body(13.0)).color(ACCENT));
+                            ui.label(egui::RichText::new(note).font(body(13.0)).color(p.accent));
                         }
                     });
 
                 // 3. Texture & Font Replacement Pipeline
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.9))
-                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.0, p.border))
                     .corner_radius(12.0)
                     .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
-                        ui.label(egui::RichText::new("Texture & Font Replacement Pipeline").font(semibold(18.5)).color(MIST));
+                        ui.label(egui::RichText::new("Texture & Font Replacement Pipeline").font(semibold(18.5)).color(p.ink));
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
@@ -2212,7 +2236,7 @@ impl Menu {
                                  and customize UI/HUD typography via TrueType or OpenType files.",
                             )
                             .font(body(13.0))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2220,8 +2244,9 @@ impl Menu {
                             nav.horizontal_step(f_tx, false, true);
                             let r_tx = ui.add_enabled(
                                 ready,
-                                egui::Button::new(egui::RichText::new("Open Texture Studio").font(semibold(14.0)).color(if ready { NIGHT } else { LILAC }))
-                                    .fill(if ready { ACCENT } else { NIGHT_DEEP }),
+                                egui::Button::new(egui::RichText::new("Open Texture Studio").font(semibold(14.0)).color(if ready { p.on_accent } else { p.ink_muted }))
+                                    .fill(if ready { p.accent } else { p.recessed })
+                                    .stroke(egui::Stroke::NONE),
                             );
                             if (f_tx.apply_ring(ui, &r_tx) && ready) || r_tx.clicked() {
                                 if let Ok(d) = data {
@@ -2240,20 +2265,20 @@ impl Menu {
 
                 // 4. Shared Mods & Rework Folder Configuration
                 egui::Frame::NONE
-                    .fill(DUSK.gamma_multiply(0.9))
-                    .stroke(egui::Stroke::new(1.0, DUSK_HI))
+                    .fill(p.card_fill())
+                    .stroke(egui::Stroke::new(1.0, p.border))
                     .corner_radius(12.0)
                     .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {
                         let inner_w = (row_w - 40.0).max(260.0);
                         ui.set_width(inner_w);
-                        ui.label(egui::RichText::new("Rework & Mods Root Folder").font(semibold(17.5)).color(MIST));
+                        ui.label(egui::RichText::new("Rework & Mods Root Folder").font(semibold(17.5)).color(p.ink));
                         ui.label(
                             egui::RichText::new(
                                 "Holds custom HD textures, meshes/, materials.toml, and fonts/. Automatically uses a rework/ folder next to the game if present.",
                             )
                             .font(body(13.0))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(8.0);
                         ui.add(egui::TextEdit::singleline(&mut self.rework_edit).desired_width(inner_w - 8.0));
@@ -2332,10 +2357,11 @@ impl Menu {
     }
 
     fn fonts_page(&mut self, ui: &mut egui::Ui, assets: &Assets) {
+        let p = current();
         let dir = assets.rework.fonts_dir();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Custom Fonts").font(display(36.0)).color(MIST));
+            ui.label(egui::RichText::new("Custom Fonts").font(display(36.0)).color(p.ink));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Back to Dev").clicked() {
                     self.page = Page::Dev;
@@ -2348,7 +2374,7 @@ impl Menu {
                 "Drop a TrueType (.ttf) or OpenType (.otf) file named after any role into the fonts folder to replace it live.",
             )
             .font(body(14.0))
-            .color(LILAC),
+            .color(p.ink_muted),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -2357,10 +2383,10 @@ impl Menu {
                     log::warn!("could not open {}: {e}", dir.display());
                 }
             }
-            ui.add(egui::Label::new(egui::RichText::new(textures::pretty_path(&dir)).color(LILAC).font(body(13.5))).truncate());
+            ui.add(egui::Label::new(egui::RichText::new(textures::pretty_path(&dir)).color(p.ink_muted).font(body(13.5))).truncate());
         });
         for e in &assets.fonts.errors {
-            ui.colored_label(BERRY, format!("Could not load font (using built-in): {e}"));
+            ui.colored_label(p.berry, format!("Could not load font (using built-in): {e}"));
         }
         ui.add_space(10.0);
         egui::ScrollArea::vertical().id_salt("fonts").auto_shrink([false, false]).show(ui, |ui| {
@@ -2369,17 +2395,17 @@ impl Menu {
             for role in Role::ALL {
                 let font = assets.fonts.get(role);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(role.label()).font(semibold(17.0)));
+                    ui.label(egui::RichText::new(role.label()).font(semibold(17.0)).color(p.ink));
                     let (source, color) = match &font.source {
                         Source::BuiltIn(name) => {
-                            (format!("{name} (built-in) · fonts/{}.ttf or .otf", role.key()), LILAC)
+                            (format!("{name} (built-in) · fonts/{}.ttf or .otf", role.key()), p.ink_muted)
                         }
-                        Source::File(path) => (format!("fonts/{}", path.file_name().unwrap_or_default().to_string_lossy()), ACCENT),
+                        Source::File(path) => (format!("fonts/{}", path.file_name().unwrap_or_default().to_string_lossy()), p.accent),
                     };
                     ui.add(egui::Label::new(egui::RichText::new(source).color(color).font(body(13.5))).truncate());
                 });
-                ui.label(egui::RichText::new(role.about()).color(LILAC).font(body(13.5)));
-                ui.add(egui::Label::new(egui::RichText::new(role.sample()).font(role_font(role, 24.0))).truncate());
+                ui.label(egui::RichText::new(role.about()).color(p.ink_muted).font(body(13.5)));
+                ui.add(egui::Label::new(egui::RichText::new(role.sample()).font(role_font(role, 24.0)).color(p.ink)).truncate());
                 ui.add_space(12.0);
             }
         });
@@ -2396,6 +2422,7 @@ impl Menu {
         page_nav: PageNav,
         controller_name: Option<&str>,
     ) -> Option<Action> {
+        let p = current();
         let mut action = None;
         let panel_w = ui.max_rect().width().min(820.0);
         ui.set_max_width(panel_w);
@@ -2438,14 +2465,14 @@ impl Menu {
             }
             for (i, name) in ["Display", "Graphics", "Audio", "Controls", "Data & Updates"].iter().enumerate() {
                 let sel = self.options_tab == i;
-                let text = egui::RichText::new(*name).font(display(24.0)).color(if sel { MIST } else { LILAC });
+                let text = egui::RichText::new(*name).font(display(24.0)).color(if sel { p.ink } else { p.ink_muted });
                 let resp = ui.add(egui::Button::new(text).frame(false));
                 if sel {
                     let r = resp.rect;
                     ui.painter().rect_filled(
                         Rect::from_min_max(Pos2::new(r.min.x + 2.0, r.max.y), Pos2::new(r.max.x - 2.0, r.max.y + 3.0)),
                         2.0,
-                        ACCENT,
+                        p.accent,
                     );
                 }
                 if resp.clicked() {
@@ -2489,6 +2516,31 @@ impl Menu {
                         }
                         setting_row(ui, row_w, "Language", &lang_note, f, |ui| {
                             segmented(ui, &mut settings.language, &langs);
+                        });
+
+                        let f = nav.slot();
+                        let themes = [
+                            (ThemeMode::System.label(), ThemeMode::System),
+                            (ThemeMode::Light.label(), ThemeMode::Light),
+                            (ThemeMode::Dark.label(), ThemeMode::Dark),
+                        ];
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = themes.map(|(_, v)| v);
+                            cycle_option(&mut settings.display.theme, &vals, d);
+                        }
+                        let theme_note = match settings.display.theme {
+                            ThemeMode::System => {
+                                if is_dark() {
+                                    "Follows system preference (currently Dark)."
+                                } else {
+                                    "Follows system preference (currently Light)."
+                                }
+                            }
+                            ThemeMode::Light => "Light theme for menus and dialogs.",
+                            ThemeMode::Dark => "Dark theme for menus and dialogs.",
+                        };
+                        setting_row(ui, row_w, "UI theme", theme_note, f, |ui| {
+                            segmented(ui, &mut settings.display.theme, &themes);
                         });
 
                         let f = nav.slot();
@@ -2543,7 +2595,7 @@ impl Menu {
                             ui.label(
                                 egui::RichText::new(format!("{:>3}°", settings.display.fov_deg.round() as i32))
                                     .font(semibold(13.5))
-                                    .color(LILAC),
+                                    .color(if f.highlight { p.accent } else { p.ink_muted }),
                             );
                         });
 
@@ -2770,12 +2822,12 @@ impl Menu {
                                 ui.label(
                                     egui::RichText::new("RAY TRACING")
                                         .font(semibold(11.5))
-                                        .color(MIST),
+                                        .color(p.ink),
                                 );
                                 ui.label(
                                     egui::RichText::new("EXPERIMENTAL")
                                         .font(semibold(10.5))
-                                        .color(ACCENT),
+                                        .color(p.accent),
                                 );
                             });
                             ui.add_space(2.0);
@@ -2883,9 +2935,9 @@ impl Menu {
                                 ControllerKind::Nintendo => "Controller connected · Nintendo prompts",
                                 ControllerKind::Generic => "Controller connected",
                             };
-                            status_pill(ui, layout_label, EMERALD);
+                            status_pill(ui, layout_label, p.emerald);
                         } else {
-                            status_pill(ui, "No controller detected — plug in USB or Bluetooth anytime", LILAC);
+                            status_pill(ui, "No controller detected — plug in USB or Bluetooth anytime", p.ink_muted);
                         }
                         ui.add_space(10.0);
 
@@ -2981,7 +3033,7 @@ impl Menu {
 
                         ui.add_space(14.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(17.5)).color(MIST));
+                            ui.label(egui::RichText::new("Keyboard Bindings").font(semibold(17.5)).color(p.ink));
                             ui.add_space(10.0);
                             let f_wasd = nav.slot();
                             nav.horizontal_step(f_wasd, false, true);
@@ -3008,7 +3060,7 @@ impl Menu {
                         ui.label(
                             egui::RichText::new("Click any binding to reassign it (Arrow keys also work for movement).")
                                 .font(body(13.0))
-                                .color(LILAC),
+                                .color(p.ink_muted),
                         );
                         ui.add_space(6.0);
 
@@ -3024,7 +3076,7 @@ impl Menu {
                             f.paint_row_bg(ui, row);
                             ui.painter().line_segment(
                                 [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
-                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.75)),
+                                egui::Stroke::new(1.0, p.divider.gamma_multiply(0.85)),
                             );
                             let split = row.min.x + row.width() * 0.52;
                             ui.scope_builder(
@@ -3032,7 +3084,7 @@ impl Menu {
                                     .max_rect(Rect::from_min_max(row.min + Vec2::new(8.0, 0.0), Pos2::new(split - 8.0, row.max.y)))
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 |ui| {
-                                    ui.label(egui::RichText::new(act.label()).font(body(14.0)).color(if f.highlight { ACCENT } else { MIST }));
+                                    ui.label(egui::RichText::new(act.label()).font(body(14.0)).color(if f.highlight { p.accent } else { p.ink }));
                                 },
                             );
                             ui.scope_builder(
@@ -3043,10 +3095,10 @@ impl Menu {
                                     let btn = egui::Button::new(
                                         egui::RichText::new(key_text)
                                             .font(semibold(13.0))
-                                            .color(if listening { NIGHT } else { ACCENT }),
+                                            .color(if listening { p.on_accent } else { p.accent }),
                                     )
-                                    .fill(if listening { ACCENT } else { NIGHT_DEEP })
-                                    .stroke(egui::Stroke::new(if f.highlight { 2.0 } else { 1.0 }, if listening || f.highlight { ACCENT } else { DUSK }))
+                                    .fill(if listening { p.accent } else if p.dark { p.recessed } else { p.surface })
+                                    .stroke(egui::Stroke::new(if f.highlight { 2.0 } else { 1.0 }, if listening || f.highlight { p.accent } else { p.border }))
                                     .corner_radius(6.0)
                                     .min_size(egui::vec2(160.0, 26.0));
                                     if ui.add(btn).clicked() || f.activate {
@@ -3058,7 +3110,7 @@ impl Menu {
                         }
 
                         ui.add_space(12.0);
-                        ui.label(egui::RichText::new("Controller & System Shortcuts").font(semibold(15.5)).color(MIST));
+                        ui.label(egui::RichText::new("Controller & System Shortcuts").font(semibold(15.5)).color(p.ink));
                         ui.add_space(4.0);
                         let ps = detected_kind == ControllerKind::PlayStation;
                         let binds: [(&str, &str, &str); 10] = if ps {
@@ -3092,7 +3144,7 @@ impl Menu {
                             let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 32.0));
                             ui.painter().line_segment(
                                 [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
-                                egui::Stroke::new(1.0, DUSK.gamma_multiply(0.65)),
+                                egui::Stroke::new(1.0, p.divider.gamma_multiply(0.75)),
                             );
                             let c1 = row.min.x + row.width() * 0.36;
                             let c2 = row.min.x + row.width() * 0.70;
@@ -3101,7 +3153,7 @@ impl Menu {
                                     .max_rect(Rect::from_min_max(row.min, Pos2::new(c1 - 8.0, row.max.y)))
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 |ui| {
-                                    ui.label(egui::RichText::new(label).font(body(13.5)).color(MIST));
+                                    ui.label(egui::RichText::new(label).font(body(13.5)).color(p.ink));
                                 },
                             );
                             ui.scope_builder(
@@ -3110,14 +3162,15 @@ impl Menu {
                                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 |ui| {
                                     if pad_bind == "—" {
-                                        ui.label(egui::RichText::new("—").font(body(13.0)).color(LILAC.gamma_multiply(0.5)));
+                                        ui.label(egui::RichText::new("—").font(body(13.0)).color(p.ink_muted.gamma_multiply(0.55)));
                                     } else {
                                         egui::Frame::NONE
-                                            .fill(DUSK)
+                                            .fill(p.surface)
+                                            .stroke(if p.dark { egui::Stroke::NONE } else { egui::Stroke::new(1.0, p.border) })
                                             .corner_radius(6.0)
                                             .inner_margin(egui::Margin::symmetric(8, 2))
                                             .show(ui, |ui| {
-                                                ui.label(egui::RichText::new(pad_bind).font(semibold(12.5)).color(ACCENT));
+                                                ui.label(egui::RichText::new(pad_bind).font(semibold(12.5)).color(p.accent));
                                             });
                                     }
                                 },
@@ -3128,12 +3181,12 @@ impl Menu {
                                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
                                 |ui| {
                                     egui::Frame::NONE
-                                        .fill(NIGHT_DEEP)
-                                        .stroke(egui::Stroke::new(1.0, DUSK))
+                                        .fill(if p.dark { p.recessed } else { p.card })
+                                        .stroke(egui::Stroke::new(1.0, p.border))
                                         .corner_radius(6.0)
                                         .inner_margin(egui::Margin::symmetric(8, 2))
                                         .show(ui, |ui| {
-                                            ui.label(egui::RichText::new(kb_bind).font(semibold(12.5)).color(LILAC));
+                                            ui.label(egui::RichText::new(kb_bind).font(semibold(12.5)).color(p.ink_muted));
                                         });
                                 },
                             );
@@ -3157,20 +3210,20 @@ impl Menu {
                                     d.levels.len(),
                                     group_digits(d.texture_count())
                                 ),
-                                EMERALD,
+                                p.emerald,
                             ),
-                            Err(_) => status_pill(ui, "Rayman 3 installation required", BERRY),
+                            Err(_) => status_pill(ui, "Rayman 3 installation required", p.berry),
                         }
                         ui.add_space(12.0);
 
-                        ui.label(egui::RichText::new("Rayman 3 Installation Folder").font(semibold(17.5)).color(MIST));
+                        ui.label(egui::RichText::new("Rayman 3 Installation Folder").font(semibold(17.5)).color(p.ink));
                         ui.label(
                             egui::RichText::new(
                                 "Point to your pre-installed Rayman 3 folder (or its Gamedatabin subfolder). \
                                  Original game files are read-only and never modified.",
                             )
                             .font(body(13.5))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(8.0);
                         ui.add(egui::TextEdit::singleline(&mut self.folder_edit).desired_width(row_w - 8.0));
@@ -3181,8 +3234,8 @@ impl Menu {
                             nav.horizontal_step(f_ap, false, true);
                             let r_ap = primary_button(ui, "Apply Folder");
                             if f_ap.apply_ring(ui, &r_ap) || r_ap.clicked() {
-                                let p = PathBuf::from(self.folder_edit.trim());
-                                settings.game_dir = (!self.folder_edit.trim().is_empty()).then_some(p);
+                                let p_buf = PathBuf::from(self.folder_edit.trim());
+                                settings.game_dir = (!self.folder_edit.trim().is_empty()).then_some(p_buf);
                                 action = Some(Action::ReloadData);
                             }
                             let f_br = nav.slot();
@@ -3205,24 +3258,24 @@ impl Menu {
                         });
                         if let Err(e) = data {
                             ui.add_space(6.0);
-                            ui.colored_label(BERRY, e);
+                            ui.colored_label(p.berry, e);
                         }
                         if let Some(note) = &self.browse_note {
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(note).font(body(13.0)).color(ACCENT));
+                            ui.label(egui::RichText::new(note).font(body(13.0)).color(p.accent));
                         }
 
                         ui.add_space(24.0);
                         ui.separator();
                         ui.add_space(16.0);
 
-                        ui.label(egui::RichText::new("Model & Texture Replacement Pipeline").font(semibold(17.5)).color(MIST));
+                        ui.label(egui::RichText::new("Model & Texture Replacement Pipeline").font(semibold(17.5)).color(p.ink));
                         ui.label(
                             egui::RichText::new(
                                 "Manage your rework folder, export/replace 3D models & textures, and launch the Dev Model Showcase Playground under Dev.",
                             )
                             .font(body(13.5))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(6.0);
                         let f_dev = nav.slot();
@@ -3236,28 +3289,28 @@ impl Menu {
                         ui.separator();
                         ui.add_space(16.0);
 
-                        ui.label(egui::RichText::new("Video Cutscenes (Bink .bik)").font(semibold(17.5)).color(MIST));
+                        ui.label(egui::RichText::new("Video Cutscenes (Bink .bik)").font(semibold(17.5)).color(p.ink));
                         ui.label(
                             egui::RichText::new(
                                 "Doctor Otto, Roméo, and story FMVs decode using FFmpeg (detected automatically or stored locally).",
                             )
                             .font(body(13.5))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                         ui.add_space(6.0);
                         let ff_ok = *self.ffmpeg_available.get_or_insert_with(video::is_ffmpeg_available);
                         match &self.ffmpeg_installer.state {
                             FfmpegInstallState::Working(msg) => {
-                                status_pill(ui, msg, ACCENT);
+                                status_pill(ui, msg, p.accent);
                             }
                             FfmpegInstallState::Failed(err) => {
-                                status_pill(ui, err, BERRY);
+                                status_pill(ui, err, p.berry);
                             }
                             _ if ff_ok => {
-                                status_pill(ui, "FFmpeg ready — Bink (.bik) cutscenes enabled", EMERALD);
+                                status_pill(ui, "FFmpeg ready — Bink (.bik) cutscenes enabled", p.emerald);
                             }
                             _ => {
-                                status_pill(ui, "FFmpeg not found — story FMVs will skip", ACCENT);
+                                status_pill(ui, "FFmpeg not found — story FMVs will skip", p.accent);
                             }
                         }
                         ui.add_space(8.0);
@@ -3271,10 +3324,11 @@ impl Menu {
                                     !busy,
                                     egui::Button::new(
                                         egui::RichText::new(if busy { "Installing…" } else { "Install FFmpeg Automatically" })
-                                            .color(NIGHT)
+                                            .color(p.on_accent)
                                             .font(semibold(14.5)),
                                     )
-                                    .fill(ACCENT),
+                                    .fill(p.accent)
+                                    .stroke(egui::Stroke::NONE),
                                 );
                                 if (f_fi.apply_ring(ui, &r_fi) && !busy) || r_fi.clicked() {
                                     self.ffmpeg_installer.start();
@@ -3303,16 +3357,16 @@ impl Menu {
                         ui.label(
                             egui::RichText::new(format!("Updates · Remaster Havoc v{}", updater::CURRENT_VERSION))
                                 .font(semibold(17.5))
-                                .color(MIST),
+                                .color(p.ink),
                         );
                         ui.add_space(6.0);
                         if crate::launcher::is_managed() {
-                            status_pill(ui, "Managed by RecompLauncher", EMERALD);
+                            status_pill(ui, "Managed by RecompLauncher", p.emerald);
                             ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new("RecompLauncher keeps Remaster Havoc up to date.")
                                     .font(body(13.5))
-                                    .color(LILAC),
+                                    .color(p.ink_muted),
                             );
                             ui.add_space(10.0);
                             let mut opt_open_url: Option<String> = None;
@@ -3342,33 +3396,33 @@ impl Menu {
                             let mut opt_open_url: Option<String> = None;
                             match &self.updater.state {
                                 UpdateState::Checking { .. } => {
-                                    status_pill(ui, "Checking GitHub for updates…", ACCENT);
+                                    status_pill(ui, "Checking GitHub for updates…", p.accent);
                                 }
                                 UpdateState::Available(info) => {
-                                    status_pill(ui, &format!("Update available: {}", info.tag_name), ACCENT);
+                                    status_pill(ui, &format!("Update available: {}", info.tag_name), p.accent);
                                 }
                                 UpdateState::Downloading { downloaded, total, .. } => {
                                     let pct = if *total > 0 { ((*downloaded as f64 / *total as f64) * 100.0).min(100.0) as u32 } else { 0 };
-                                    status_pill(ui, &format!("Downloading update… {pct}%"), ACCENT);
+                                    status_pill(ui, &format!("Downloading update… {pct}%"), p.accent);
                                 }
                                 UpdateState::Installing { .. } => {
-                                    status_pill(ui, "Installing update…", ACCENT);
+                                    status_pill(ui, "Installing update…", p.accent);
                                 }
                                 UpdateState::ReadyToRestart { version, .. } => {
-                                    status_pill(ui, &format!("v{version} installed — restart required"), EMERALD);
+                                    status_pill(ui, &format!("v{version} installed — restart required"), p.emerald);
                                 }
                                 UpdateState::UpToDate { latest, .. } => {
                                     let label = match latest {
                                         Some(tag) => format!("Up to date (latest on GitHub: {tag})"),
                                         None => "Up to date".to_owned(),
                                     };
-                                    status_pill(ui, &label, EMERALD);
+                                    status_pill(ui, &label, p.emerald);
                                 }
                                 UpdateState::Failed { message, .. } => {
-                                    status_pill(ui, message, BERRY);
+                                    status_pill(ui, message, p.berry);
                                 }
                                 UpdateState::Idle => {
-                                    status_pill(ui, "Not checked yet", LILAC);
+                                    status_pill(ui, "Not checked yet", p.ink_muted);
                                 }
                             }
                             ui.add_space(10.0);
@@ -3394,8 +3448,9 @@ impl Menu {
                                     let f_rs = nav.slot();
                                     nav.horizontal_step(f_rs, true, true);
                                     let r_rs = ui.add(
-                                        egui::Button::new(egui::RichText::new("Restart Now").color(NIGHT).font(semibold(15.0)))
-                                            .fill(EMERALD),
+                                        egui::Button::new(egui::RichText::new("Restart Now").color(p.on_emerald).font(semibold(15.0)))
+                                            .fill(p.emerald)
+                                            .stroke(egui::Stroke::NONE),
                                     );
                                     if f_rs.apply_ring(ui, &r_rs) || r_rs.clicked() {
                                         opt_restart = Some(exe_path.clone());
@@ -3483,14 +3538,15 @@ impl Menu {
         page_nav: PageNav,
         actions: &mut Vec<Action>,
     ) {
+        let p = current();
         let Ok(game_data) = data else {
             if let Err(e) = data {
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("Progress Hub").font(display(36.0)).color(MIST));
+                ui.label(egui::RichText::new("Progress Hub").font(display(36.0)).color(p.ink));
                 ui.add_space(10.0);
-                status_pill(ui, "Rayman 3 Installation Required", BERRY);
+                status_pill(ui, "Rayman 3 Installation Required", p.berry);
                 ui.add_space(10.0);
-                ui.colored_label(BERRY, e);
+                ui.colored_label(p.berry, e);
                 ui.add_space(10.0);
                 let resp = primary_button(ui, "Set Rayman 3 Folder");
                 if page_nav.show_focus {
@@ -3517,11 +3573,12 @@ impl Menu {
         page_nav: PageNav,
         actions: &mut Vec<Action>,
     ) {
+        let pal = current();
         let panel_w = ui.max_rect().width().min(860.0);
         ui.set_max_width(panel_w);
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Play").font(display(36.0)).color(MIST));
+            ui.label(egui::RichText::new("Play").font(display(36.0)).color(pal.ink));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if pad.connected {
                     let (lb, rb) = match pad.kind {
@@ -3530,16 +3587,16 @@ impl Menu {
                         _ => ("LB", "RB"),
                     };
                     bumper_badge(ui, rb);
-                    ui.label(egui::RichText::new("Save Slot").font(body(12.5)).color(LILAC));
+                    ui.label(egui::RichText::new("Save Slot").font(body(12.5)).color(pal.ink_muted));
                     bumper_badge(ui, lb);
                 }
             });
         });
         ui.add_space(6.0);
         if let Err(e) = data {
-            status_pill(ui, "Rayman 3 Installation Required", BERRY);
+            status_pill(ui, "Rayman 3 Installation Required", pal.berry);
             ui.add_space(10.0);
-            ui.colored_label(BERRY, e);
+            ui.colored_label(pal.berry, e);
             ui.add_space(10.0);
             let resp = primary_button(ui, "Set Rayman 3 Folder");
             if page_nav.show_focus {
@@ -3624,18 +3681,18 @@ impl Menu {
                     actions.push(Action::SelectSlot(idx));
                 }
                 let fill = if selected {
-                    DUSK_HI
+                    pal.card_hi
                 } else if resp.hovered() {
-                    DUSK_HI.gamma_multiply(0.85)
+                    pal.card_hover
                 } else {
-                    DUSK
+                    pal.card
                 };
                 let stroke = if selected && f_slots.highlight {
-                    egui::Stroke::new(2.6, MIST)
+                    egui::Stroke::new(2.6, pal.ink)
                 } else if selected {
-                    egui::Stroke::new(2.0, ACCENT)
+                    egui::Stroke::new(2.0, pal.accent)
                 } else {
-                    egui::Stroke::new(1.0, DUSK_HI)
+                    egui::Stroke::new(1.0, pal.border)
                 };
                 let p = ui.painter();
                 p.rect_filled(rect, 10.0, fill);
@@ -3659,18 +3716,18 @@ impl Menu {
                                 ui.label(
                                     egui::RichText::new(format!("Slot {}", idx + 1))
                                         .font(semibold(13.5))
-                                        .color(if selected { MIST } else { LILAC }),
+                                        .color(if selected { pal.ink } else { pal.ink_muted }),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if let Some(s) = slot_state {
                                         if s.end_of_game {
-                                            ui.label(egui::RichText::new("★ 100%").font(semibold(12.5)).color(EMERALD));
+                                            ui.label(egui::RichText::new("★ 100%").font(semibold(12.5)).color(pal.emerald));
                                         } else {
                                             let pct = (s.completion_fraction() * 100.0).round() as u32;
-                                            ui.label(egui::RichText::new(format!("{pct}%")).font(semibold(12.5)).color(ACCENT));
+                                            ui.label(egui::RichText::new(format!("{pct}%")).font(semibold(12.5)).color(pal.accent));
                                         }
                                     } else {
-                                        ui.label(egui::RichText::new("Empty").font(body(11.5)).color(LILAC.gamma_multiply(0.7)));
+                                        ui.label(egui::RichText::new("Empty").font(body(11.5)).color(pal.ink_muted.gamma_multiply(0.75)));
                                     }
                                 });
                             },
@@ -3680,28 +3737,28 @@ impl Menu {
                             let (world_name, stage_title) = r3_sim::campaign::find_stage(&cont)
                                 .map(|(_, w, st)| (w.name, st.title))
                                 .unwrap_or(("Rayman 3", cont.as_str()));
-                            ui.add(egui::Label::new(egui::RichText::new(world_name).font(semibold(13.0)).color(MIST)).truncate());
-                            ui.add(egui::Label::new(egui::RichText::new(stage_title).font(body(11.5)).color(LILAC)).truncate());
+                            ui.add(egui::Label::new(egui::RichText::new(world_name).font(semibold(13.0)).color(pal.ink)).truncate());
+                            ui.add(egui::Label::new(egui::RichText::new(stage_title).font(body(11.5)).color(pal.ink_muted)).truncate());
                             ui.add_space(3.0);
                             let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(inner.width(), 4.0), egui::Sense::hover());
-                            ui.painter().rect_filled(bar_rect, 2.0, NIGHT_DEEP);
+                            ui.painter().rect_filled(bar_rect, 2.0, pal.recessed);
                             let frac = s.completion_fraction().max(0.03);
                             let fill_rect = egui::Rect::from_min_size(
                                 bar_rect.min,
                                 egui::vec2(bar_rect.width() * frac, bar_rect.height()),
                             );
-                            ui.painter().rect_filled(fill_rect, 2.0, if s.end_of_game { EMERALD } else { ACCENT });
+                            ui.painter().rect_filled(fill_rect, 2.0, if s.end_of_game { pal.emerald } else { pal.accent });
                             ui.add_space(2.0);
                             let footer = format!(
                                 "Score {} · {}",
                                 group_digits(s.total_score().max(0) as usize),
                                 save::format_play_time(s.play_time_secs)
                             );
-                            ui.add(egui::Label::new(egui::RichText::new(footer).font(body(11.0)).color(LILAC)).truncate());
+                            ui.add(egui::Label::new(egui::RichText::new(footer).font(body(11.0)).color(pal.ink_muted)).truncate());
                         } else {
                             ui.add_space(12.0);
-                            ui.label(egui::RichText::new("No saved progress").font(body(12.5)).color(LILAC));
-                            ui.label(egui::RichText::new("Select to start here").font(body(11.0)).color(LILAC.gamma_multiply(0.7)));
+                            ui.label(egui::RichText::new("No saved progress").font(body(12.5)).color(pal.ink_muted));
+                            ui.label(egui::RichText::new("Select to start here").font(body(11.0)).color(pal.ink_muted.gamma_multiply(0.75)));
                         }
                     },
                 );
@@ -3730,11 +3787,11 @@ impl Menu {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::Frame::NONE
-                            .fill(DUSK.gamma_multiply(0.95))
+                            .fill(pal.card_fill())
                             .stroke(if f_cont.highlight {
-                                egui::Stroke::new(2.2, ACCENT)
+                                egui::Stroke::new(2.2, pal.accent)
                             } else {
-                                egui::Stroke::new(1.4, ACCENT.gamma_multiply(0.5))
+                                egui::Stroke::new(1.4, pal.accent.gamma_multiply(0.5))
                             })
                             .corner_radius(14.0)
                             .inner_margin(egui::Margin::symmetric(20, 18))
@@ -3772,17 +3829,17 @@ impl Menu {
                                     ui.label(
                                         egui::RichText::new("CURRENT CHAPTER")
                                             .font(semibold(11.5))
-                                            .color(ACCENT),
+                                            .color(pal.accent),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if let Some(s) = active_save {
                                             if s.end_of_game {
-                                                ui.label(egui::RichText::new("★ Complete").font(semibold(12.0)).color(EMERALD));
+                                                ui.label(egui::RichText::new("★ Complete").font(semibold(12.0)).color(pal.emerald));
                                             } else if let Some(p) = pct {
-                                                ui.label(egui::RichText::new(format!("{p}%")).font(semibold(12.0)).color(ACCENT));
+                                                ui.label(egui::RichText::new(format!("{p}%")).font(semibold(12.0)).color(pal.accent));
                                             }
                                         } else {
-                                            ui.label(egui::RichText::new("New Slot").font(semibold(12.0)).color(LILAC));
+                                            ui.label(egui::RichText::new("New Slot").font(semibold(12.0)).color(pal.ink_muted));
                                         }
                                     });
                                 });
@@ -3805,18 +3862,19 @@ impl Menu {
                                         ui.set_width((inner_w - 80.0).max(120.0));
                                         ui.spacing_mut().item_spacing.y = 3.0;
                                         let w_name = world_opt.map_or("Rayman 3", |w| w.name);
-                                        ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(MIST));
-                                        ui.label(egui::RichText::new(&stage_title).font(semibold(14.5)).color(ACCENT));
+                                        ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(pal.ink));
+                                        ui.label(egui::RichText::new(&stage_title).font(semibold(14.5)).color(pal.accent));
                                     });
                                 });
 
                                 ui.add_space(10.0);
-                                ui.label(egui::RichText::new(summary_line).font(body(12.5)).color(LILAC));
+                                ui.label(egui::RichText::new(summary_line).font(body(12.5)).color(pal.ink_muted));
                                 ui.add_space(14.0);
 
                                 let r_cont = ui.add(
-                                    egui::Button::new(egui::RichText::new(btn_label).color(NIGHT).font(semibold(15.0)))
-                                        .fill(ACCENT)
+                                    egui::Button::new(egui::RichText::new(btn_label).color(pal.on_accent).font(semibold(15.0)))
+                                        .fill(pal.accent)
+                                        .stroke(egui::Stroke::NONE)
                                         .corner_radius(8.0)
                                         .min_size(egui::vec2(inner_w, 40.0)),
                                 );
@@ -3834,7 +3892,7 @@ impl Menu {
                 );
 
                 // Option 2: Quick Load (F9)
-                let qs_accent = egui::Color32::from_rgb(132, 228, 255);
+                let qs_accent = pal.cyan;
                 let has_qs = saves.quicksave.is_some();
                 let f_qs = if has_qs { nav.slot() } else { SlotFocus::disabled() };
                 ui.allocate_ui_with_layout(
@@ -3842,13 +3900,13 @@ impl Menu {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::Frame::NONE
-                            .fill(if has_qs { DUSK.gamma_multiply(0.95) } else { NIGHT_DEEP.gamma_multiply(0.75) })
+                            .fill(if has_qs { pal.card_fill() } else { pal.locked_card })
                             .stroke(if f_qs.highlight {
                                 egui::Stroke::new(2.2, qs_accent)
                             } else if has_qs {
                                 egui::Stroke::new(1.4, qs_accent.gamma_multiply(0.55))
                             } else {
-                                egui::Stroke::new(1.0, DUSK_HI.gamma_multiply(0.6))
+                                egui::Stroke::new(1.0, pal.border.gamma_multiply(0.75))
                             })
                             .corner_radius(14.0)
                             .inner_margin(egui::Margin::symmetric(20, 18))
@@ -3860,7 +3918,7 @@ impl Menu {
                                     ui.label(
                                         egui::RichText::new("QUICK LOAD (F9)")
                                             .font(semibold(11.5))
-                                            .color(if has_qs { qs_accent } else { LILAC.gamma_multiply(0.6) }),
+                                            .color(if has_qs { qs_accent } else { pal.ink_muted.gamma_multiply(0.7) }),
                                     );
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         if let Some(qs) = saves.quicksave.as_ref() {
@@ -3868,7 +3926,7 @@ impl Menu {
                                                 ui.label(
                                                     egui::RichText::new(format!("Slot {}", qs_slot + 1))
                                                         .font(semibold(12.0))
-                                                        .color(LILAC),
+                                                        .color(pal.ink_muted),
                                                 );
                                             }
                                         }
@@ -3896,7 +3954,7 @@ impl Menu {
                                             ui.set_width((inner_w - 80.0).max(120.0));
                                             ui.spacing_mut().item_spacing.y = 3.0;
                                             let w_name = qs_world.map_or("Saved Position", |w| w.name);
-                                            ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(MIST));
+                                            ui.label(egui::RichText::new(w_name).font(semibold(18.0)).color(pal.ink));
                                             ui.label(egui::RichText::new(qs.stage_title()).font(semibold(14.5)).color(qs_accent));
                                         });
                                     });
@@ -3904,14 +3962,15 @@ impl Menu {
                                     ui.label(
                                         egui::RichText::new(format!("Saved {} · Exact spot on foot", qs.time_label()))
                                             .font(body(12.5))
-                                            .color(LILAC),
+                                            .color(pal.ink_muted),
                                     );
                                     ui.add_space(14.0);
                                     let r_qs = ui.add(
                                         egui::Button::new(
-                                            egui::RichText::new("Load Quicksave").font(semibold(15.0)).color(NIGHT),
+                                            egui::RichText::new("Load Quicksave").font(semibold(15.0)).color(pal.on_cyan),
                                         )
                                         .fill(qs_accent)
+                                        .stroke(egui::Stroke::NONE)
                                         .corner_radius(8.0)
                                         .min_size(egui::vec2(inner_w, 40.0)),
                                     );
@@ -3925,7 +3984,7 @@ impl Menu {
                                     ui.label(
                                         egui::RichText::new("No Quicksave Yet")
                                             .font(semibold(18.0))
-                                            .color(LILAC.gamma_multiply(0.75)),
+                                            .color(pal.ink_muted.gamma_multiply(0.85)),
                                     );
                                     ui.add_space(6.0);
                                     ui.label(
@@ -3933,7 +3992,7 @@ impl Menu {
                                             "Press F5 while grounded on foot in-game to capture an instant snapshot of your exact position.",
                                         )
                                         .font(body(13.0))
-                                        .color(LILAC.gamma_multiply(0.68)),
+                                        .color(pal.ink_muted.gamma_multiply(0.78)),
                                     );
                                     ui.add_space(24.0);
                                     ui.add_enabled(
@@ -3941,9 +4000,9 @@ impl Menu {
                                         egui::Button::new(
                                             egui::RichText::new("No Quicksave Available")
                                                 .font(semibold(14.0))
-                                                .color(LILAC.gamma_multiply(0.55)),
+                                                .color(pal.ink_muted.gamma_multiply(0.65)),
                                         )
-                                        .fill(DUSK.gamma_multiply(0.5))
+                                        .fill(pal.recessed)
                                         .corner_radius(8.0)
                                         .min_size(egui::vec2(inner_w, 40.0)),
                                     );
@@ -3960,9 +4019,9 @@ impl Menu {
         ui.horizontal_wrapped(|ui| {
             let f_ls = nav.slot();
             let r_ls = ui.add(
-                egui::Button::new(egui::RichText::new("Open Level Select & Progress Hub →").font(semibold(14.0)).color(MIST))
-                    .fill(DUSK_HI)
-                    .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.45)))
+                egui::Button::new(egui::RichText::new("Open Level Select & Progress Hub →").font(semibold(14.0)).color(pal.ink))
+                    .fill(pal.surface_hi)
+                    .stroke(egui::Stroke::new(1.0, pal.accent.gamma_multiply(0.45)))
                     .corner_radius(8.0)
                     .min_size(egui::vec2(0.0, 34.0)),
             );
@@ -3975,11 +4034,12 @@ impl Menu {
 
             if active_save.is_some() {
                 if self.confirm_overwrite_slot == Some(slot) {
-                    ui.label(egui::RichText::new(format!("Reset Slot {}?", slot + 1)).color(ACCENT).font(semibold(13.5)));
+                    ui.label(egui::RichText::new(format!("Reset Slot {}?", slot + 1)).color(pal.accent).font(semibold(13.5)));
                     let f_cr = nav.slot();
                     let r_cr = ui.add(
-                        egui::Button::new(egui::RichText::new("Confirm Reset").color(NIGHT).font(semibold(13.5)))
-                            .fill(BERRY),
+                        egui::Button::new(egui::RichText::new("Confirm Reset").color(pal.on_berry).font(semibold(13.5)))
+                            .fill(pal.berry)
+                            .stroke(egui::Stroke::NONE),
                     );
                     if f_cr.apply_ring(ui, &r_cr) || r_cr.clicked() {
                         self.confirm_overwrite_slot = None;
@@ -4000,11 +4060,12 @@ impl Menu {
                 }
 
                 if self.confirm_delete_slot == Some(slot) {
-                    ui.label(egui::RichText::new(format!("Delete Slot {}?", slot + 1)).color(BERRY).font(semibold(13.5)));
+                    ui.label(egui::RichText::new(format!("Delete Slot {}?", slot + 1)).color(pal.berry).font(semibold(13.5)));
                     let f_cd = nav.slot();
                     let r_cd = ui.add(
-                        egui::Button::new(egui::RichText::new("Confirm Delete").color(NIGHT).font(semibold(13.5)))
-                            .fill(BERRY),
+                        egui::Button::new(egui::RichText::new("Confirm Delete").color(pal.on_berry).font(semibold(13.5)))
+                            .fill(pal.berry)
+                            .stroke(egui::Stroke::NONE),
                     );
                     if f_cd.apply_ring(ui, &r_cd) || r_cd.clicked() {
                         self.confirm_delete_slot = None;
@@ -4017,7 +4078,7 @@ impl Menu {
                     }
                 } else {
                     let f_ds = nav.slot();
-                    let r_ds = ui.add(egui::Button::new(egui::RichText::new("Delete Slot").color(BERRY)));
+                    let r_ds = ui.add(egui::Button::new(egui::RichText::new("Delete Slot").color(pal.berry)));
                     if f_ds.apply_ring(ui, &r_ds) || r_ds.clicked() {
                         self.confirm_overwrite_slot = None;
                         self.confirm_delete_slot = Some(slot);
@@ -4160,12 +4221,13 @@ impl SlotFocus {
 
     /// Paints a subtle glowing highlight backdrop and left accent bar for a focused settings row.
     pub(crate) fn paint_row_bg(self, ui: &mut egui::Ui, row: Rect) {
+        let p = current();
         if self.highlight {
             let bg = row.shrink2(Vec2::new(0.0, 2.0));
-            ui.painter().rect_filled(bg, 8.0, DUSK_HI.gamma_multiply(0.55));
-            ui.painter().rect_stroke(bg, 8.0, egui::Stroke::new(1.2, ACCENT.gamma_multiply(0.85)), egui::StrokeKind::Inside);
+            ui.painter().rect_filled(bg, 8.0, p.surface_hi.gamma_multiply(if p.dark { 0.55 } else { 0.85 }));
+            ui.painter().rect_stroke(bg, 8.0, egui::Stroke::new(1.2, p.accent.gamma_multiply(0.85)), egui::StrokeKind::Inside);
             let bar = Rect::from_min_size(Pos2::new(bg.min.x + 1.0, bg.min.y + 6.0), Vec2::new(3.5, (bg.height() - 12.0).max(4.0)));
-            ui.painter().rect_filled(bar, 2.0, ACCENT);
+            ui.painter().rect_filled(bar, 2.0, p.accent);
         }
         if self.should_scroll {
             ui.scroll_to_rect(row.expand(14.0), None);
@@ -4174,28 +4236,30 @@ impl SlotFocus {
 }
 
 pub(crate) fn paint_focus_ring(ui: &egui::Ui, rect: Rect, rounding: f32) {
+    let p = current();
     ui.painter().rect_stroke(
         rect.expand(2.5),
         rounding + 2.0,
-        egui::Stroke::new(2.5, MIST),
+        egui::Stroke::new(2.5, p.ink),
         egui::StrokeKind::Outside,
     );
     ui.painter().rect_stroke(
         rect.expand(1.0),
         rounding + 1.0,
-        egui::Stroke::new(1.5, ACCENT),
+        egui::Stroke::new(1.5, p.accent),
         egui::StrokeKind::Outside,
     );
 }
 
 pub(crate) fn bumper_badge(ui: &mut egui::Ui, text: &str) {
+    let p = current();
     egui::Frame::NONE
-        .fill(DUSK_HI)
-        .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.65)))
+        .fill(p.surface_hi)
+        .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.65)))
         .corner_radius(6.0)
         .inner_margin(egui::Margin::symmetric(7, 3))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).font(semibold(12.0)).color(ACCENT));
+            ui.label(egui::RichText::new(text).font(semibold(12.0)).color(p.accent));
         });
 }
 
@@ -4223,17 +4287,18 @@ pub(crate) fn step_f32(value: &mut f32, delta: f32, min: f32, max: f32) {
 /// One settings row: label and description on the left, control aligned on the right,
 /// with controller/keyboard focus highlight and auto-scroll.
 fn setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, focus: SlotFocus, control: impl FnOnce(&mut egui::Ui)) {
+    let p = current();
     let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 60.0));
     focus.paint_row_bg(ui, row);
     ui.painter().line_segment(
         [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
-        egui::Stroke::new(1.0, DUSK),
+        egui::Stroke::new(1.0, p.divider),
     );
     let text = Rect::from_min_max(row.min + Vec2::new(10.0, 0.0), Pos2::new(row.min.x + row.width() * 0.48 - 14.0, row.max.y));
     ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(label).font(semibold(16.0)).color(if focus.highlight { ACCENT } else { MIST }));
-        ui.label(egui::RichText::new(note).color(LILAC).font(body(13.0)));
+        ui.label(egui::RichText::new(label).font(semibold(16.0)).color(if focus.highlight { p.accent } else { p.ink }));
+        ui.label(egui::RichText::new(note).color(p.ink_muted).font(body(13.0)));
     });
     let split = row.min.x + row.width() * 0.48;
     let control_rect = Rect::from_min_max(Pos2::new(split, row.min.y), row.max);
@@ -4254,13 +4319,14 @@ fn slider_setting_row(
     range: std::ops::RangeInclusive<f32>,
     focus: SlotFocus,
 ) {
+    let p = current();
     setting_row(ui, row_w, label, note, focus, |ui| {
         ui.add(egui::Slider::new(value, range).show_value(false));
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(format!("{:>3}%", (*value * 100.0).round() as i32))
                 .font(semibold(13.5))
-                .color(if focus.highlight { ACCENT } else { LILAC }),
+                .color(if focus.highlight { p.accent } else { p.ink_muted }),
         );
     });
 }

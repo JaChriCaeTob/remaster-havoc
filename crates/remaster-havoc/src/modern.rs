@@ -153,6 +153,26 @@ pub struct RuneShieldLook {
     pub curtain: bool,
 }
 
+/// Physical screen-space optical thermal convection heat-haze refraction
+/// (`crystal.wgsl` mode 8, `water2.x == 8.0`) for molten lava pools & pours,
+/// fixed directional fire jets (`ago_steamfire`), and Shock Rocket exhaust plumes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatHazeLook {
+    /// Peak screen-space UV refraction distortion amplitude (typical `0.005..0.0095`).
+    pub strength: f32,
+    /// Upward / axial convective thermal ripple speed (typical `2.2..9.0`).
+    pub rise_speed: f32,
+    /// Spatial 3D turbulence frequency in world units (typical `1.4..5.5`).
+    pub wave_freq: f32,
+    /// Geometry envelope mode:
+    /// - `0`: Rising vertical curtain / horizontal overhead canopy (lava pools & pour streams)
+    /// - `1`: Closed 3D aerodynamic nozzle exhaust plume (Shock Rocket idle/docked/flying/cutscene)
+    /// - `2`: Soft radial billboard puff (directional fire jets `LaunchAGO(10010)` with `ago_steamfire`)
+    pub mode: u8,
+    /// Subtle warm mirage sheen at peak thermal wave crests (`0.0..1.0`).
+    pub warmth: f32,
+}
+
 /// Gleaming reflective metallic 24k gold (e.g. Teensie Highway / Fairy Council crowns).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GoldLook {
@@ -303,6 +323,7 @@ pub enum ModernLook {
     Bubble(BubbleLook),
     Shockwave(ShockwaveLook),
     RuneShield(RuneShieldLook),
+    HeatHaze(HeatHazeLook),
     Gold(GoldLook),
     Metal(MetalLook),
     Cobweb(CobwebLook),

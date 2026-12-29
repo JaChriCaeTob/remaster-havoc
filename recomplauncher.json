@@ -59,6 +59,18 @@
       ]
     },
     {
+      "id": "theme",
+      "label": "Menu Theme",
+      "help": "Follow OS appearance (defaults to Light when unspecified) or force Light / Dark menus.",
+      "group": "Display",
+      "defaults": { "display/theme": "\"system\"" },
+      "choices": [
+        { "label": "System (Auto)", "set": { "display/theme": "\"system\"" } },
+        { "label": "Light", "set": { "display/theme": "\"light\"" } },
+        { "label": "Dark", "set": { "display/theme": "\"dark\"" } }
+      ]
+    },
+    {
       "id": "window",
       "label": "Display Mode",
       "group": "Display",

@@ -7120,6 +7120,436 @@ fn menu_20_secret_door_opens_when_both_chimney_switches_flip() {
     );
 }
 
+#[test]
+fn knaar_30_bone_shaft_climbing_flush_latch_wall_tangent_controls_and_wall_to_wall_jump() {
+    let Some(dir) = data() else { return };
+    use r3_data::level::collision::flags as surface;
+    let level = Level::load(&dir, "Knaar_30").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    // Exact user-reported bone climbing shaft camera in Knaar_30 (`-157.6, 61.4, 21.2`, facing `169°`)
+    let cam_pos = glam::Vec3::new(-157.6, 61.4, 21.2);
+    let cam_yaw = 169.0f32.to_radians();
+    let cam_fwd = glam::Vec3::new(cam_yaw.cos(), cam_yaw.sin(), 0.0);
+    let cam_right = cam_fwd.cross(glam::Vec3::Z);
+
+    // Advance past Knaar_30 arrival until Rayman has full gameplay control (`rule[1]`, `UByte_4 == 0`).
+    for tick in 0..900 {
+        if tick == 20 {
+            w.input.keys.insert(28);
+        } else {
+            w.input.keys.remove(&28);
+        }
+        w.step(1.0 / 60.0);
+        let r = w.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)).map(|b| b.index);
+        let u4 = w.actors[ray].mind.as_ref().and_then(|m| m.vars.get(4)).map_or(0, |v| v.int());
+        if r == Some(1) && u4 == 0 && tick > 30 {
+            break;
+        }
+    }
+
+    // Locate the opposing left and right bone climbing walls in Knaar_30's bone shaft (`node=177`).
+    let col = r3_data::level::collision::Collision::read(&level).unwrap();
+    let mut left_wall: Option<(glam::Vec3, glam::Vec3)> = None;
+    let mut right_wall: Option<(glam::Vec3, glam::Vec3)> = None;
+    for inst in &col.instances {
+        let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+        let mesh = &col.meshes[&inst.mesh];
+        for g in &mesh.triangles {
+            let flags = g.material.and_then(|p| col.materials.get(&p)).map_or(0, |mt| mt.flags());
+            if flags & surface::CLIMBABLE_WALL == 0 {
+                continue;
+            }
+            for (ti, tri) in g.triangles.iter().enumerate() {
+                let a = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[0] as usize]));
+                let b = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[1] as usize]));
+                let c = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[2] as usize]));
+                let mid = (a + b + c) / 3.0;
+                if (mid - cam_pos).length() > 30.0 {
+                    continue;
+                }
+                let n = g
+                    .normals
+                    .get(ti)
+                    .map(|&vn| m.transform_vector3(glam::Vec3::from(vn)).normalize_or_zero())
+                    .unwrap_or_else(|| (b - a).cross(c - a).normalize_or_zero());
+                if n.y > 0.6 && left_wall.is_none_or(|(p, _)| (mid - cam_pos).length() < (p - cam_pos).length()) {
+                    left_wall = Some((mid, n));
+                } else if n.y < -0.6 && right_wall.is_none_or(|(p, _)| (mid - cam_pos).length() < (p - cam_pos).length()) {
+                    right_wall = Some((mid, n));
+                }
+            }
+        }
+    }
+    let (lw_mid, lw_n) = left_wall.expect("Knaar_30 must have left bone wall");
+    let (rw_mid, rw_n) = right_wall.expect("Knaar_30 must have right bone wall");
+    let ray_model = w.actors[ray].mind.as_ref().unwrap().model;
+    let r2 = ai.models[&ray_model].rules[2].at;
+    let ref1 = ai.models[&ray_model].reflexes[1].at;
+    let state10 = ai.models[&ray_model].rules[2].scripts[0]
+        .nodes
+        .iter()
+        .find_map(|n| (n.kind == r3_data::level::ai::NodeKind::ActionRef).then_some(n.ptr).flatten())
+        .expect("state10");
+    let jump_key = w.controls.key_for("Action_Sauter").unwrap_or(57);
+    let cur_rule = |w: &World| {
+        w.actors[ray]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .map(|b| b.index)
+    };
+
+    // 1. Mid-air proximity check: falling/hovering 2.4m away from the left bone wall
+    //    MUST NEVER stick Rayman in mid-air in his climbing pose!
+    {
+        w.change_comport(ray, Some(Some(r2)), Some(Some(ref1)));
+        w.change_action(ray, Some(state10));
+        w.actors[ray].set_position(lw_mid + lw_n * 2.4 + glam::Vec3::Z * 1.0);
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        w.actors[ray].face(-lw_n);
+        w.actors[ray].speed = glam::Vec3::new(0.0, 0.0, 1.0);
+        w.actors[ray].motion.on_ground = false;
+        w.actors[ray].motion.report = Default::default();
+        if let Some(m) = w.actors[ray].mind.as_mut() {
+            m.vars[25] = r3_sim::Value::Int(500);
+        }
+        w.input.stick = [0.0, 0.0];
+        w.input.world_stick = glam::Vec3::ZERO;
+        for _ in 0..25 {
+            w.set_view_camera(cam_pos, cam_fwd);
+            w.sync_camera(cam_pos, cam_fwd);
+            w.step(1.0 / 60.0);
+            let dist = (w.actors[ray].position() - lw_mid).dot(lw_n);
+            assert!(
+                !matches!(cur_rule(&w), Some(48 | 69)) || dist <= 1.05,
+                "Rayman must NEVER latch into climbing while floating away from the wall (dist={dist:.2}, rule={:?})",
+                cur_rule(&w)
+            );
+        }
+    }
+
+    // 2. Oblique jump INTO the left bone wall (facing 169° parallel down the corridor):
+    //    must latch ONLY once Rayman reaches the wall, seat flush (~0.60m via zdm[10]),
+    //    never float 1.5–2.8m in mid-air, and stay firmly attached.
+    {
+        w.change_comport(ray, Some(Some(r2)), Some(Some(ref1)));
+        w.change_action(ray, Some(state10));
+        w.actors[ray].set_position(lw_mid + lw_n * 2.3 + glam::Vec3::Z * 0.6);
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        w.actors[ray].face(cam_fwd); // sideways/oblique approach!
+        w.actors[ray].speed = -lw_n * 7.0 + glam::Vec3::Z * 3.5;
+        w.actors[ray].motion.on_ground = false;
+        w.actors[ray].motion.report = Default::default();
+        if let Some(m) = w.actors[ray].mind.as_mut() {
+            m.vars[25] = r3_sim::Value::Int(500);
+        }
+        let mut latched_dist = None;
+        for _ in 0..75 {
+            w.set_view_camera(cam_pos, cam_fwd);
+            w.sync_camera(cam_pos, cam_fwd);
+            // Push toward left wall while airborne
+            w.input.stick = [-1.0, 0.0];
+            w.input.world_stick = -lw_n;
+            w.step(1.0 / 60.0);
+            let dist = (w.actors[ray].position() - lw_mid).dot(lw_n);
+            if matches!(cur_rule(&w), Some(48 | 69)) {
+                if latched_dist.is_none() {
+                    latched_dist = Some(dist);
+                }
+                assert!(
+                    dist <= 0.95,
+                    "while climbing left bone wall Rayman must stay flush, not detached in mid-air (dist={dist:.3})"
+                );
+            }
+        }
+        let first_d = latched_dist.expect("jumping obliquely into Knaar_30 left bone wall must latch cleanly");
+        assert!(first_d <= 0.95, "must latch only when physically reaching the wall, got {first_d:.3}");
+        let settled_d = (w.actors[ray].position() - lw_mid).dot(lw_n);
+        assert!(
+            (0.45..=0.78).contains(&settled_d),
+            "Rayman must seat flush (~0.60m) on the left bone wall (got {settled_d:.3})"
+        );
+        assert_eq!(cur_rule(&w), Some(48), "Rayman must stay reliably on the wall without timing out/falling");
+    }
+
+    // 3. Holding Right (D), Left (A), Up (W), Down (S), and diagonal Up+Right (W+D)
+    //    with the camera facing 169° parallel down the shaft (where camera-relative
+    //    world_stick points perpendicular OFF the wall!) MUST move Rayman strictly
+    //    ON the climbing surface across the 14° convex bend and stay attached!
+    {
+        let start_p = w.actors[ray].position();
+        let wall_right = (-lw_n).cross(glam::Vec3::Z).normalize();
+        // Hold Right (D) across Segment 1 and over the 14° convex bend onto Segment 2!
+        for tick in 0..190 {
+            w.set_view_camera(cam_pos, cam_fwd);
+            w.sync_camera(cam_pos, cam_fwd);
+            w.input.stick = [1.0, 0.0];
+            w.input.world_stick = cam_right; // points OUT OF the left wall!
+            // Also simulate stray RMB/strafe orient_player_to every 30 ticks!
+            if tick % 30 == 15 {
+                w.orient_player_to(cam_fwd, 1.0 / 60.0);
+            }
+            w.step(1.0 / 60.0);
+            assert_eq!(
+                cur_rule(&w),
+                Some(48),
+                "holding Right with 169° parallel camera must NEVER push Rayman off the wall (tick={tick}, pos={:.2?})",
+                w.actors[ray].position()
+            );
+        }
+        let after_right = w.actors[ray].position();
+        let horiz_traversed = (after_right - start_p).dot(wall_right);
+        assert!(
+            horiz_traversed > 8.0,
+            "holding Right must traverse smoothly across both segments of the left bone wall (got {horiz_traversed:.2}m)"
+        );
+        // Climb UP to top edge and verify Rayman stops cleanly without falling off,
+        // then climb DOWN and LEFT back toward start.
+        let z_before_up = w.actors[ray].position().z;
+        for _ in 0..90 {
+            w.set_view_camera(cam_pos, cam_fwd);
+            w.sync_camera(cam_pos, cam_fwd);
+            w.input.stick = [0.0, 1.0];
+            w.input.world_stick = cam_fwd;
+            w.step(1.0 / 60.0);
+            assert_eq!(cur_rule(&w), Some(48), "climbing Up must stay on wall");
+        }
+        let z_after_up = w.actors[ray].position().z;
+        assert!(z_after_up > z_before_up + 0.8, "holding Up must climb upward on the bone wall ({z_before_up:.2} -> {z_after_up:.2})");
+
+        // Diagonal W+D at top edge must slide smoothly right (or hold edge) without stalling!
+        let pos_before_left = w.actors[ray].position();
+        for _ in 0..90 {
+            w.set_view_camera(cam_pos, cam_fwd);
+            w.sync_camera(cam_pos, cam_fwd);
+            w.input.stick = [-1.0, 0.0];
+            w.input.world_stick = -cam_right;
+            w.step(1.0 / 60.0);
+            assert_eq!(cur_rule(&w), Some(48), "holding Left with 169° camera must stay on wall");
+        }
+        let moved_left = (pos_before_left - w.actors[ray].position()).dot(wall_right);
+        assert!(moved_left > 3.0, "holding Left must traverse back along the bone wall (got {moved_left:.2}m)");
+    }
+
+    // 4. Wall-to-wall jump: from the left bone wall, press Jump + steer + helicopter
+    //    across the shaft to the opposing right bone wall -> must NOT re-grab the left
+    //    wall, must latch flush onto the opposing right bone wall, and Left/Right on
+    //    the right bone wall with camera still facing 169° must traverse ON the right wall!
+    {
+        // Position squarely opposite the right bone wall on the left bone wall
+        let jump_from = glam::Vec3::new(-171.2, 63.3, 21.8);
+        let probe_left = w.collision.ray_where(jump_from + lw_n * 2.0, jump_from - lw_n * 4.0, true, |f| f & surface::CLIMBABLE_WALL != 0).expect("left wall hit");
+        let ln = probe_left.normal.normalize();
+        w.actors[ray].set_position(probe_left.point + ln * 0.62);
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        w.actors[ray].face(-ln);
+        w.actors[ray].speed = glam::Vec3::ZERO;
+        // Stabilize 3 ticks on left wall
+        w.input.stick = [0.0, 0.0];
+        w.input.world_stick = glam::Vec3::ZERO;
+        for _ in 0..3 {
+            w.step(1.0 / 60.0);
+        }
+        assert_eq!(cur_rule(&w), Some(48));
+
+        let across_dir = glam::Vec3::new(rw_mid.x - w.actors[ray].position().x, rw_mid.y - w.actors[ray].position().y, 0.0).normalize();
+        let mut left_wall_regrabbed = false;
+        let mut latched_right_wall = false;
+        for tick in 0..160 {
+            w.set_view_camera(cam_pos, cam_fwd);
+            w.sync_camera(cam_pos, cam_fwd);
+            // Jump on tick 0, then trigger & hold helicopter hair from tick 18 to cross the ~11m shaft!
+            if tick == 0 || (tick >= 18 && tick <= 120) {
+                w.input.keys.insert(jump_key);
+            } else {
+                w.input.keys.remove(&jump_key);
+            }
+            w.input.stick = [0.0, 1.0];
+            w.input.world_stick = across_dir;
+            w.step(1.0 / 60.0);
+            let p = w.actors[ray].position();
+            if tick > 1 && tick < 20 && matches!(cur_rule(&w), Some(48 | 69)) {
+                left_wall_regrabbed = true;
+            }
+            if tick > 25 && matches!(cur_rule(&w), Some(48 | 69)) && w.actors[ray].sighting().dot(-rw_n) > 0.7 {
+                let d_right = (p - rw_mid).dot(rw_n);
+                assert!(
+                    d_right <= 1.05,
+                    "opposing right bone wall latch must be flush, not floating in mid-air (d_right={d_right:.3})"
+                );
+                latched_right_wall = true;
+                break;
+            }
+        }
+        w.input.keys.remove(&jump_key);
+        assert!(!left_wall_regrabbed, "jumping off left bone wall must never immediately re-grab the left wall");
+        assert!(latched_right_wall, "leaping across Knaar_30 bone shaft must cleanly latch onto opposing right bone wall (end={:.2?}, rule={:?})", w.actors[ray].position(), cur_rule(&w));
+
+        // Now hold A (Left) on the opposing right bone wall with camera still facing 169°:
+        // Rayman must stay flush ON the right bone wall and traverse smoothly along it!
+        let rw_start = w.actors[ray].position();
+        for tick in 0..75 {
+            w.set_view_camera(cam_pos, cam_fwd);
+            w.sync_camera(cam_pos, cam_fwd);
+            w.input.stick = [-1.0, 0.0];
+            w.input.world_stick = -cam_right;
+            w.step(1.0 / 60.0);
+            assert_eq!(
+                cur_rule(&w),
+                Some(48),
+                "holding Left on opposing right bone wall must stay attached (tick={tick}, pos={:.2?})",
+                w.actors[ray].position()
+            );
+        }
+        let rw_end = w.actors[ray].position();
+        let rw_moved = (rw_end - rw_start).length();
+        let rw_gap = (rw_end - rw_mid).dot(rw_n);
+        assert!(rw_moved > 2.5, "must traverse along opposing right bone wall (moved={rw_moved:.2}m)");
+        assert!((0.40..=0.90).contains(&rw_gap), "must stay flush on opposing right bone wall (gap={rw_gap:.3})");
+    }
+}
+
+#[test]
+fn tower_10_overhanging_wall_climbs_both_up_and_down_without_peeling_off() {
+    let Some(dir) = data() else { return };
+    use r3_data::level::collision::flags as surface;
+    let level = Level::load(&dir, "tower_10").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    for a in &mut w.actors {
+        if a.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("ODA_GenArrival")) {
+            a.active = false;
+        }
+    }
+    for _ in 0..10 {
+        w.step(1.0 / 60.0);
+    }
+    let col = r3_data::level::collision::Collision::read(&level).unwrap();
+    let mut best: Option<(glam::Vec3, glam::Vec3, f32)> = None;
+    for inst in &col.instances {
+        let m = glam::Mat4::from_cols_array_2d(&inst.transform);
+        let mesh = &col.meshes[&inst.mesh];
+        for g in &mesh.triangles {
+            let fl = g.material.and_then(|p| col.materials.get(&p)).map_or(0, |mt| mt.flags());
+            if fl & surface::CLIMBABLE_WALL == 0 {
+                continue;
+            }
+            for tri in &g.triangles {
+                let a = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[0] as usize]));
+                let b = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[1] as usize]));
+                let c = m.transform_point3(glam::Vec3::from(mesh.vertices[tri[2] as usize]));
+                let cr = (b - a).cross(c - a);
+                let len = cr.length();
+                if len < 1e-4 {
+                    continue;
+                }
+                let n = cr / len;
+                if n.z < -0.15 && n.z > -0.35 && len > best.map_or(0.0, |b| b.2) {
+                    best = Some(((a + b + c) / 3.0, n, len));
+                }
+            }
+        }
+    }
+    let (tri_c, tri_n, _) = best.expect("tower_10 must have an overhanging CLIMBABLE_WALL triangle");
+    let ray_model = w.actors[ray].mind.as_ref().unwrap().model;
+    let r48 = ai.models[&ray_model].rules[48].at;
+    let ref6 = ai.models[&ray_model].reflexes[6].at;
+    let state17 = ai.models[&ray_model]
+        .macros
+        .iter()
+        .flat_map(|m| &m.script.nodes)
+        .find_map(|n| (n.kind == r3_data::level::ai::NodeKind::ActionRef && n.ptr.is_some_and(|p| p.offset == 0x046c68)).then_some(n.ptr).flatten())
+        .expect("state17");
+    w.change_comport(ray, Some(Some(r48)), Some(Some(ref6)));
+    w.change_action(ray, Some(state17));
+    w.actors[ray].set_position(tri_c + tri_n * 0.62);
+    w.actors[ray].prev_transform = w.actors[ray].transform;
+    w.actors[ray].face(-tri_n);
+    w.actors[ray].speed = glam::Vec3::ZERO;
+    if let Some(m) = w.actors[ray].mind.as_mut() {
+        m.vars[4] = r3_sim::Value::Int(0);
+        m.vars[111] = r3_sim::Value::Bool(false);
+        m.vars[112] = r3_sim::Value::Bool(false);
+        m.vars[47] = r3_sim::Value::Int(0);
+    }
+    // Climb UP then DOWN on the overhanging wall: previously DOWN peeled Rayman off (`+n.z * 4.2 > 1.0`)!
+    for (dir_label, sy) in [("UP", 1.0f32), ("DOWN", -1.0f32)] {
+        let z0 = w.actors[ray].position().z;
+        for tick in 0..25 {
+            w.input.stick = [0.0, sy];
+            w.input.world_stick = glam::Vec3::ZERO;
+            w.step(1.0 / 60.0);
+            let r = w.actors[ray].mind.as_ref().and_then(|m| m.rule).and_then(|r| ai.behavior_ref(r)).map(|b| b.index);
+            assert_eq!(r, Some(48), "overhanging wall climb {dir_label} must stay attached at tick {tick}");
+            let gap = (w.actors[ray].position() - tri_c).dot(tri_n);
+            assert!(gap < 1.10, "overhanging wall climb {dir_label} must not peel off (gap={gap:.3})");
+        }
+        let dz = (w.actors[ray].position().z - z0) * sy;
+        assert!(dz > 0.35, "overhanging wall climb {dir_label} must make real vertical progress (dz={dz:.2})");
+    }
+}
+
+#[test]
+fn knaar_30_wall_mouth_flamethrowers_shoot_horizontally_out_of_mouths_along_sighting() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "Knaar_30").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai, &chars);
+    let m1 = w.find("ODA_mKnaarFire_I1").expect("ODA_mKnaarFire_I1");
+    let m2 = w.find("ODA_mKnaarFire_I2").expect("ODA_mKnaarFire_I2");
+    let m1_pos = w.actors[m1].position();
+    let m1_sight = w.actors[m1].sighting().normalize();
+    let m2_pos = w.actors[m2].position();
+    let m2_sight = w.actors[m2].sighting().normalize();
+    // Point the view camera into the sconce hallway (same pose as the user screenshot)
+    // so both `ODA_mKnaarFire_I1` and `ODA_mKnaarFire_I2` are on-screen and awake.
+    let cam_pos = glam::Vec3::new(-128.8, 59.7, 0.2);
+    let cam_fwd = ((m1_pos + m2_pos) * 0.5 - cam_pos).normalize();
+    w.set_view_camera(cam_pos, cam_fwd);
+
+    for _ in 0..90 {
+        w.step(1.0 / 60.0);
+    }
+
+    for (label, origin, sight) in [("ODA_mKnaarFire_I1", m1_pos, m1_sight), ("ODA_mKnaarFire_I2", m2_pos, m2_sight)] {
+        let near: Vec<_> = w
+            .effects
+            .particles
+            .iter()
+            .filter(|p| {
+                let d = p.position - origin;
+                let along = d.dot(sight);
+                let lat = (d - sight * along).truncate().length();
+                p.kind == 10010 && along > -0.25 && along < 8.5 && lat < 1.0
+            })
+            .collect();
+        assert!(near.len() >= 10, "{label} must emit a continuous flame jet (got {} particles)", near.len());
+        let max_reach = near.iter().map(|p| (p.position - origin).dot(sight)).fold(0.0f32, f32::max);
+        assert!(max_reach >= 3.5, "{label} flame jet must reach across doorway along sighting (max_reach={max_reach:.2})");
+        for p in &near {
+            assert!(
+                p.position.z >= origin.z - 0.15,
+                "{label} flame puff must come out of the mouth, never drop under the jaw (z={:.2} vs mouth z={:.2})",
+                p.position.z,
+                origin.z
+            );
+            assert!(
+                p.velocity.dot(sight) > 6.5,
+                "{label} flame velocity must shoot along mouth sighting (vel={:.2?}, sight={:.2?})",
+                p.velocity,
+                sight
+            );
+        }
+    }
+}
+
 
 
 

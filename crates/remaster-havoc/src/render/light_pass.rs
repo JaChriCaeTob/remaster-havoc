@@ -29,8 +29,6 @@ const FLAME_REBAKES_PER_FRAME: usize = 2;
 /// Duration (seconds) over which a point-light shadow slot smoothly fades out/in
 /// when swapping lights, completely eliminating 1-frame shadow pop-in.
 const FADE_SECONDS: f32 = 0.42;
-/// How far a character reaches from its centre, for the light it shadows.
-const CHARACTER_RADIUS: f32 = 10.0;
 
 static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
 
@@ -83,7 +81,9 @@ pub struct LightPass {
     /// Round-robin cursor for live visible dancing flame shadow cubemap updates.
     flame_rebake_cursor: usize,
     casters_scratch: Vec<usize>,
+    mover_casters_scratch: Vec<usize>,
     visible_scratch: Vec<usize>,
+    visible_movers_scratch: Vec<usize>,
     current_scratch: Vec<Option<u32>>,
     near_draws_scratch: Vec<usize>,
 }
@@ -204,7 +204,9 @@ impl LightPass {
             animated_lights: Vec::new(),
             flame_rebake_cursor: 0,
             casters_scratch: Vec::with_capacity(64),
+            mover_casters_scratch: Vec::with_capacity(32),
             visible_scratch: Vec::with_capacity(64),
+            visible_movers_scratch: Vec::with_capacity(32),
             current_scratch: Vec::with_capacity(MAX_SLOTS),
             near_draws_scratch: Vec::with_capacity(128),
         }
@@ -457,12 +459,55 @@ impl LightPass {
             if !in_view && !slot.live_dirty {
                 continue;
             }
-            let reach_sq = (far + CHARACTER_RADIUS) * (far + CHARACTER_RADIUS);
+            // Exclude this light's own hanging lantern mover slot so its opaque frosted globe
+            // never self-occludes the point light sitting dead-center inside it.
+            let skip_mover_slot = scene
+                .lights
+                .cpu
+                .attached_lamps
+                .iter()
+                .find(|att| att.light_idx == light as usize)
+                .and_then(|att| scene.mover_slot_for_node(att.node))
+                .filter(|&slot| slot != 0);
             self.casters_scratch.clear();
+            self.mover_casters_scratch.clear();
             let mut casters_hash = 0xcbf29ce484222325u64;
+            let mover_mats = scene.mover_transforms();
+            // 1. Live moving SPO casters (e.g. `Swamp_51` Razoff's swinging wrecking ball + chain,
+            //    moving doors/gates/platforms/lanterns) tested with exact AABB-vs-sphere overlap.
+            for &d in scene.mover_shadow_draws() {
+                let draw = &scene.draws[d];
+                if draw.vertices.is_empty() || Some(draw.mover_slot) == skip_mover_slot {
+                    continue;
+                }
+                if lights::box_touches_sphere(draw.lo, draw.hi, position, far) {
+                    self.mover_casters_scratch.push(d);
+                    let mut mix = |v: u64| {
+                        casters_hash ^= v;
+                        casters_hash = casters_hash.wrapping_mul(0x100000001b3);
+                    };
+                    mix((d as u64) ^ 0x9e3779b97f4a7c15);
+                    mix(((draw.vertices.start as u64) << 32) | (draw.vertices.end as u64));
+                    mix(((draw.material as u64) << 32) | (draw.mover_slot as u64));
+                    mix(((draw.lo.x.to_bits() as u64) << 32) | (draw.lo.y.to_bits() as u64));
+                    mix(((draw.lo.z.to_bits() as u64) << 32) | (draw.hi.x.to_bits() as u64));
+                    mix(((draw.hi.y.to_bits() as u64) << 32) | (draw.hi.z.to_bits() as u64));
+                    if let Some(mt) = mover_mats.get(draw.mover_slot as usize) {
+                        for col in &mt.model {
+                            mix(((col[0].to_bits() as u64) << 32) | (col[1].to_bits() as u64));
+                            mix(((col[2].to_bits() as u64) << 32) | (col[3].to_bits() as u64));
+                        }
+                    }
+                }
+            }
+            // 2. Live dynamic character casters tested with exact AABB-vs-sphere overlap so tall
+            //    or wide boss meshes (e.g. Razoff ball+23m chain, Reflux, Céloche) never cull out.
             for d in static_draws..scene.draws.len() {
                 let draw = &scene.draws[d];
-                if matches!(draw.blend, Blend::Opaque | Blend::Cutout) && draw.center.distance_squared(position) < reach_sq {
+                if !draw.vertices.is_empty()
+                    && matches!(draw.blend, Blend::Opaque | Blend::Cutout)
+                    && lights::box_touches_sphere(draw.lo, draw.hi, position, far)
+                {
                     self.casters_scratch.push(d);
                     let mut mix = |v: u64| {
                         casters_hash ^= v;
@@ -477,36 +522,54 @@ impl LightPass {
                     mix(draw.hi.z.to_bits() as u64);
                 }
             }
-            let has_casters = !self.casters_scratch.is_empty() && scene.dynamic_buffer.is_some();
+            let has_dyn_chars = !self.casters_scratch.is_empty() && scene.dynamic_buffer.is_some();
+            let has_movers = !self.mover_casters_scratch.is_empty();
+            let has_casters = has_dyn_chars || has_movers;
             let fingerprint = if has_casters { casters_hash.max(1) } else { 0 };
-            // Skip copying all 6 faces (6 MB/slot) when `live` already matches `cache`
-            // with 0 casters, or when every character inside this light's sphere has
-            // bit-identical posed bounds/centroid since the previous frame.
-            if (!has_casters && !slot.live_dirty) || (has_casters && !slot.live_dirty && slot.last_casters_hash == fingerprint) {
+            // Skip copying all 6 faces (6 MB/slot) when `live` already matches `cache` +
+            // every live moving SPO and character inside this light's sphere has bit-identical
+            // posed bounds and transforms since the previous frame.
+            if !slot.live_dirty && slot.last_casters_hash == fingerprint {
                 continue;
             }
             let copy = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: 0, z: (i * 6) as u32 }, aspect: wgpu::TextureAspect::DepthOnly };
             encoder.copy_texture_to_texture(copy(&self.cache), copy(&self.live), wgpu::Extent3d { width: MAP_SIZE, height: MAP_SIZE, depth_or_array_layers: 6 });
             slot.live_dirty = false;
             slot.last_casters_hash = fingerprint;
-            let Some(buffer) = scene.dynamic_buffer.as_ref().filter(|_| has_casters) else { continue };
+            if !has_casters {
+                continue;
+            }
+            let dyn_buf = scene.dynamic_buffer.as_ref().filter(|_| has_dyn_chars);
             for (f, m) in slot.faces.iter().enumerate() {
-                self.visible_scratch.clear();
-                for &d in &self.casters_scratch {
+                self.visible_movers_scratch.clear();
+                for &d in &self.mover_casters_scratch {
                     let draw = &scene.draws[d];
                     let ext = draw.hi - draw.lo;
                     if ext.max_element() < 0.08 {
                         continue;
                     }
                     if lights::box_in_view(m, draw.lo, draw.hi) {
-                        self.visible_scratch.push(d);
+                        self.visible_movers_scratch.push(d);
                     }
                 }
-                if self.visible_scratch.is_empty() {
+                self.visible_scratch.clear();
+                if dyn_buf.is_some() {
+                    for &d in &self.casters_scratch {
+                        let draw = &scene.draws[d];
+                        let ext = draw.hi - draw.lo;
+                        if ext.max_element() < 0.08 {
+                            continue;
+                        }
+                        if lights::box_in_view(m, draw.lo, draw.hi) {
+                            self.visible_scratch.push(d);
+                        }
+                    }
+                }
+                if self.visible_movers_scratch.is_empty() && self.visible_scratch.is_empty() {
                     continue;
                 }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("light shadow characters"),
+                    label: Some("light shadow dynamic"),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &self.live_layers[i * 6 + f],
@@ -518,21 +581,39 @@ impl LightPass {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &self.faces[i * 6 + f].group, &[]);
-                pass.set_vertex_buffer(0, buffer.slice(..));
                 let mut current = None;
                 let mut current_mat = None;
-                for &d in &self.visible_scratch {
-                    let draw = &scene.draws[d];
-                    let cutout = draw.blend == Blend::Cutout;
-                    if current != Some(cutout) {
-                        pass.set_pipeline(self.casters.pipeline(cutout));
-                        current = Some(cutout);
+                if !self.visible_movers_scratch.is_empty() {
+                    pass.set_vertex_buffer(0, scene.vertex_buffer.slice(..));
+                    for &d in &self.visible_movers_scratch {
+                        let draw = &scene.draws[d];
+                        let cutout = draw.blend == Blend::Cutout;
+                        if current != Some(cutout) {
+                            pass.set_pipeline(self.casters.pipeline(cutout));
+                            current = Some(cutout);
+                        }
+                        if current_mat != Some(draw.material) {
+                            pass.set_bind_group(1, scene.materials[draw.material].bind_group(time), &[]);
+                            current_mat = Some(draw.material);
+                        }
+                        pass.draw(draw.vertices.clone(), draw.mover_slot..(draw.mover_slot + 1));
                     }
-                    if current_mat != Some(draw.material) {
-                        pass.set_bind_group(1, scene.materials[draw.material].bind_group(time), &[]);
-                        current_mat = Some(draw.material);
+                }
+                if let Some(buffer) = dyn_buf.filter(|_| !self.visible_scratch.is_empty()) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    for &d in &self.visible_scratch {
+                        let draw = &scene.draws[d];
+                        let cutout = draw.blend == Blend::Cutout;
+                        if current != Some(cutout) {
+                            pass.set_pipeline(self.casters.pipeline(cutout));
+                            current = Some(cutout);
+                        }
+                        if current_mat != Some(draw.material) {
+                            pass.set_bind_group(1, scene.materials[draw.material].bind_group(time), &[]);
+                            current_mat = Some(draw.material);
+                        }
+                        pass.draw(draw.vertices.clone(), 0..1);
                     }
-                    pass.draw(draw.vertices.clone(), 0..1);
                 }
             }
         }
@@ -560,10 +641,12 @@ impl LightPass {
             .find(|att| att.light_idx == light as usize)
             .and_then(|att| scene.mover_slot_for_node(att.node))
             .filter(|&slot| slot != 0);
-        // what can cast: opaque and cut-out parts inside the light's reach (reusing scratch vec!)
+        // what can cast: truly stationary opaque and cut-out parts inside the light's reach
+        // (script-controlled moving SPOs are composited live into `self.live` each frame so
+        // swinging balls, opening doors, and moving platforms never leave frozen ghost shadows!).
         self.near_draws_scratch.clear();
         for (di, d) in static_draws.iter().enumerate() {
-            if Some(d.mover_slot) == skip_mover_slot {
+            if d.vertices.is_empty() || Some(d.mover_slot) == skip_mover_slot || scene.is_mover_shadow_draw(di) {
                 continue;
             }
             if matches!(d.blend, Blend::Opaque | Blend::Cutout) && lights::box_touches_sphere(d.lo, d.hi, position, far) {

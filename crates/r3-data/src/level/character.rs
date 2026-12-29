@@ -89,30 +89,47 @@ impl AnimEvent {
     /// The DARE sound event ID (`CEventResData` `uuid_id`) triggered by this
     /// animation event (`kind` byte 0 == `0`).
     ///
-    /// `kind` (`w1`) packs 4 flag bytes:
+    /// `kind` (`w1`) packs 4 flag bytes (matching `Rayman3.exe` `0x46e3c0..0x46e6d3`):
     /// - byte 0 (`kind & 0xFF`): event type (`0` = Sound, `3` = UserEvent)
     /// - byte 1 (`(kind >> 8) & 0xFF`): sub-type (`0x00` = SFX, `0x02` = vocal grunt)
-    /// - byte 2 (`(kind >> 16) & 0xFF`): `0xFF` = fire on **state exit** (`Stop_*`)
-    /// - byte 3 (`(kind >> 24) & 0xFF`): `0xFF` = fire once on **state enter** (loops),
-    ///   `0x00` = every cycle at `frame`, `1..=254` = every `N` cycles at `frame`.
+    /// - byte 2 (`(kind >> 16) & 0xFF`): `0xFF` = fire on **state exit** (`Stop_*`),
+    ///   `0..=254` = initial cycle skip count before first trigger.
+    /// - byte 3 (`(kind >> 24) & 0xFF`): `0xFF` = fire **once** at `frame` on cycle `b2`,
+    ///   `0..=254` = post-fire reload count (`period = b3 + 1` cycles).
     pub fn sound_event(&self) -> Option<u32> {
         ((self.kind & 0xFF) == 0 && self.code != 0 && self.code != u32::MAX).then_some(self.code)
     }
 
-    /// True when this sound event fires on exiting the state (`Stop_RSb_Helico01`, etc.).
+    /// True when this sound event fires on exiting the state (`b2 == 0xFF`).
     pub fn is_on_exit(&self) -> bool {
         ((self.kind >> 16) & 0xFF) == 0xFF
     }
 
-    /// True when this sound event fires once on entering the state (`Play_RSb_Helico01`, etc.).
+    /// True when this sound event fires once on cycle `b2` (`b3 == 0xFF`).
     pub fn is_on_enter(&self) -> bool {
         ((self.kind >> 24) & 0xFF) == 0xFF
     }
 
-    /// Cycle repeat interval (`0` = every cycle; `N > 1` = every `N` cycles).
+    /// Exact `Rayman3.exe` (`0x46e3c0..0x46e6d3`) per-cycle trigger check:
+    /// `b2` = initial skip cycles (`0xFF` = exit only),
+    /// `b3` = post-fire reload (`0xFF` = fire once on cycle `b2`, else period `b3 + 1`).
+    pub fn should_fire_on_cycle(&self, cycle: u32) -> bool {
+        let b2 = (self.kind >> 16) & 0xFF;
+        let b3 = (self.kind >> 24) & 0xFF;
+        if b2 == 0xFF {
+            return false;
+        }
+        if b3 == 0xFF {
+            cycle == b2
+        } else {
+            cycle >= b2 && (cycle - b2) % (b3 + 1) == 0
+        }
+    }
+
+    /// Cycle repeat period (`1` = every cycle, `b3 + 1` for `b3 in 1..=254`, `0` for one-shot `0xFF`).
     pub fn repeat_interval(&self) -> u32 {
         let b = (self.kind >> 24) & 0xFF;
-        if b == 0 || b == 0xFF { 0 } else { b }
+        if b == 0xFF { 0 } else { b + 1 }
     }
 }
 

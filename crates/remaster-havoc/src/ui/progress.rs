@@ -333,6 +333,7 @@ impl LevelSelectHub {
             }
         }
 
+        let p = current();
         let panel_w = ui.available_width().min(1320.0);
         ui.set_max_width(panel_w);
 
@@ -343,13 +344,13 @@ impl LevelSelectHub {
             |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(RichText::new("Progress Hub").font(display(34.0)).color(MIST));
+                    ui.label(RichText::new("Progress Hub").font(display(34.0)).color(p.ink));
                 });
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new("9 Worlds · Chapters, Collectibles & Secrets")
                         .font(body(13.5))
-                        .color(LILAC.gamma_multiply(0.88)),
+                        .color(p.ink_muted.gamma_multiply(0.92)),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (lb, rb) = match pad.kind {
@@ -365,19 +366,19 @@ impl LevelSelectHub {
                         let occupied = saves.slot(idx).is_some();
                         let label = format!("Slot {}", idx + 1);
                         let text_col = if selected {
-                            NIGHT
+                            p.on_accent
                         } else if occupied {
-                            MIST
+                            p.ink
                         } else {
-                            LILAC.gamma_multiply(0.68)
+                            p.ink_muted.gamma_multiply(0.76)
                         };
                         let resp = ui.add(
                             egui::Button::new(RichText::new(label).font(semibold(12.5)).color(text_col))
-                                .fill(if selected { ACCENT } else { DUSK })
+                                .fill(if selected { p.accent } else { p.surface })
                                 .stroke(if selected {
                                     Stroke::NONE
                                 } else {
-                                    Stroke::new(1.0, DUSK_HI)
+                                    Stroke::new(1.0, p.border)
                                 })
                                 .corner_radius(7.0)
                                 .min_size(Vec2::new(58.0, 26.0)),
@@ -424,19 +425,19 @@ impl LevelSelectHub {
         let playtime = active_save.map_or(0.0, |s| s.play_time_secs);
 
         egui::Frame::NONE
-            .fill(NIGHT_DEEP.gamma_multiply(0.84))
-            .stroke(Stroke::new(1.0, DUSK_HI.gamma_multiply(0.8)))
+            .fill(if p.dark { p.recessed.gamma_multiply(0.84) } else { p.card })
+            .stroke(Stroke::new(1.0, p.border.gamma_multiply(if p.dark { 0.8 } else { 1.0 })))
             .corner_radius(10.0)
             .inner_margin(Margin::symmetric(14, 8))
             .show(ui, |ui| {
                 ui.set_width((panel_w - 28.0).max(260.0));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    stat_chip(ui, "Stages", done_stages, total_stages, ACCENT);
-                    stat_chip(ui, "Cages", totals.cages_found, totals.cages_total, Color32::from_rgb(0xff, 0xc8, 0x45));
-                    stat_chip(ui, "Matuvus", totals.matuvus_found, totals.matuvus_total, Color32::from_rgb(0x4c, 0xe0, 0xb3));
-                    stat_chip(ui, "Tribelles", totals.tribelles_found, totals.tribelles_total, Color32::from_rgb(0xd8, 0x84, 0xff));
-                    stat_chip(ui, "Secrets", totals.secrets_found, totals.secrets_total, Color32::from_rgb(0xff, 0x9b, 0x54));
+                    stat_chip(ui, "Stages", done_stages, total_stages, p.accent);
+                    stat_chip(ui, "Cages", totals.cages_found, totals.cages_total, p.amber);
+                    stat_chip(ui, "Matuvus", totals.matuvus_found, totals.matuvus_total, p.mint);
+                    stat_chip(ui, "Tribelles", totals.tribelles_found, totals.tribelles_total, p.violet);
+                    stat_chip(ui, "Secrets", totals.secrets_found, totals.secrets_total, p.amber);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
@@ -445,7 +446,7 @@ impl LevelSelectHub {
                                 save::format_play_time(playtime)
                             ))
                             .font(semibold(12.5))
-                            .color(LILAC),
+                            .color(p.ink_muted),
                         );
                     });
                 });
@@ -595,8 +596,8 @@ impl LevelSelectHub {
         } else {
             // Clean collapsed prompt bar
             egui::Frame::NONE
-                .fill(DUSK.gamma_multiply(0.55))
-                .stroke(Stroke::new(1.0, DUSK_HI.gamma_multiply(0.65)))
+                .fill(if p.dark { p.card.gamma_multiply(0.55) } else { p.card })
+                .stroke(Stroke::new(1.0, p.border.gamma_multiply(if p.dark { 0.65 } else { 1.0 })))
                 .corner_radius(10.0)
                 .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
@@ -605,7 +606,7 @@ impl LevelSelectHub {
                         ui.label(
                             RichText::new("Select any world above to open its chapters, collectibles, and secret tracker.")
                                 .font(body(13.5))
-                                .color(LILAC),
+                                .color(p.ink_muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button("Show Chapters").clicked() {
@@ -632,6 +633,7 @@ impl LevelSelectHub {
         activate_chapter: bool,
         actions: &mut Vec<Action>,
     ) {
+        let p = current();
         let reached = active_save.map_or(world.env == 1, |s| s.is_world_unlocked(world.env));
         let (done, total) = active_save.map_or((0, world.playable_count()), |s| s.world_progress(world.env));
         let is_revisit = active_save.is_some_and(|s| s.end_of_game || world.env < s.furthest_env());
@@ -649,16 +651,15 @@ impl LevelSelectHub {
             },
             |s| s.world_counts(world.env),
         );
-        let [ar, ag, ab] = world.accent_rgb;
         let world_accent = if reached {
-            Color32::from_rgb(ar, ag, ab)
+            p.adapt_accent(world.accent_rgb)
         } else {
-            LILAC.gamma_multiply(0.55)
+            p.ink_muted.gamma_multiply(0.62)
         };
 
         let avail_h = (ui.available_height() - 6.0).max(165.0);
         egui::Frame::NONE
-            .fill(DUSK.gamma_multiply(0.92))
+            .fill(p.card_fill())
             .stroke(Stroke::new(1.2, world_accent.gamma_multiply(if reached { 0.55 } else { 0.35 })))
             .corner_radius(12.0)
             .inner_margin(Margin::symmetric(16, 12))
@@ -677,41 +678,42 @@ impl LevelSelectHub {
                             ui.label(
                                 RichText::new(format!("World {} · {}", world.env, world.name))
                                     .font(semibold(17.5))
-                                    .color(if reached { MIST } else { LILAC.gamma_multiply(0.75) }),
+                                    .color(if reached { p.ink } else { p.ink_muted.gamma_multiply(0.8) }),
                             );
                             if !reached {
                                 ui.add_space(4.0);
-                                small_pill(ui, "Not Reached Yet", Color32::from_rgb(0x88, 0x86, 0x9c));
+                                small_pill(ui, "Not Reached Yet", p.ink_muted);
                             } else if done >= total && total > 0 && wc.remaining_sum() == 0 {
                                 ui.add_space(4.0);
-                                small_pill(ui, "★ 100% Mastered", EMERALD);
+                                small_pill(ui, "★ 100% Mastered", p.emerald);
                             } else if done >= total && total > 0 {
                                 ui.add_space(4.0);
-                                small_pill(ui, "World Cleared", EMERALD);
+                                small_pill(ui, "World Cleared", p.emerald);
                             }
                         });
                         // Detailed collected vs. missing breakdown row
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            breakdown_pill(ui, "Stages", done, total, ACCENT);
+                            breakdown_pill(ui, "Stages", done, total, p.accent);
                             if wc.cages_total > 0 {
-                                breakdown_pill(ui, "Cages", wc.cages_found, wc.cages_total, Color32::from_rgb(0xff, 0xc8, 0x45));
+                                breakdown_pill(ui, "Cages", wc.cages_found, wc.cages_total, p.amber);
                             }
                             if wc.matuvus_total > 0 {
-                                breakdown_pill(ui, "Matuvus", wc.matuvus_found, wc.matuvus_total, Color32::from_rgb(0x4c, 0xe0, 0xb3));
+                                breakdown_pill(ui, "Matuvus", wc.matuvus_found, wc.matuvus_total, p.mint);
                             }
                             if wc.tribelles_total > 0 {
-                                breakdown_pill(ui, "Tribelles", wc.tribelles_found, wc.tribelles_total, Color32::from_rgb(0xd8, 0x84, 0xff));
+                                breakdown_pill(ui, "Tribelles", wc.tribelles_found, wc.tribelles_total, p.violet);
                             }
                             if wc.secrets_total > 0 {
-                                breakdown_pill(ui, "Secrets", wc.secrets_found, wc.secrets_total, Color32::from_rgb(0xff, 0x9b, 0x54));
+                                breakdown_pill(ui, "Secrets", wc.secrets_found, wc.secrets_total, p.amber);
                             }
                         });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let col_btn = ui.add(
-                            egui::Button::new(RichText::new("Collapse").font(semibold(12.0)).color(LILAC))
-                                .fill(NIGHT_DEEP.gamma_multiply(0.8))
+                            egui::Button::new(RichText::new("Collapse").font(semibold(12.0)).color(p.ink_muted))
+                                .fill(p.surface)
+                                .stroke(if p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
                                 .corner_radius(6.0)
                                 .min_size(Vec2::new(68.0, 24.0)),
                         );
@@ -723,7 +725,7 @@ impl LevelSelectHub {
                             ui.label(
                                 RichText::new(format!("{} pts", group_digits(w_score.max(0) as usize)))
                                     .font(semibold(13.0))
-                                    .color(ACCENT),
+                                    .color(p.accent),
                             );
                         }
                     });
@@ -731,7 +733,7 @@ impl LevelSelectHub {
 
                 ui.add_space(8.0);
                 let sep_rect = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover()).0;
-                ui.painter().rect_filled(sep_rect, 0.0, DUSK_HI.gamma_multiply(0.75));
+                ui.painter().rect_filled(sep_rect, 0.0, p.divider);
                 ui.add_space(6.0);
 
                 // Vertical chapter list inside the dropdown (tight-fit height, scrolls when tall)
@@ -768,20 +770,22 @@ impl LevelSelectHub {
 
                             let row_focused = self.in_chapters && show_focus && self.chapter_focus == ch_idx;
                             let row_bg = if row_focused {
-                                DUSK_HI
+                                p.surface_hi
                             } else if st_current {
-                                Color32::from_rgb(0x30, 0x26, 0x4c)
+                                p.current_row
                             } else if st_unlocked {
-                                NIGHT_DEEP.gamma_multiply(0.76)
+                                if p.dark { p.recessed.gamma_multiply(0.76) } else { p.surface.gamma_multiply(0.65) }
+                            } else if p.dark {
+                                p.recessed.gamma_multiply(0.45)
                             } else {
-                                NIGHT_DEEP.gamma_multiply(0.45)
+                                p.locked_card
                             };
                             let row_stroke = if row_focused {
-                                Stroke::new(1.8, ACCENT)
+                                Stroke::new(1.8, p.accent)
                             } else if st_current {
-                                Stroke::new(1.0, ACCENT.gamma_multiply(0.55))
+                                Stroke::new(1.0, p.accent.gamma_multiply(0.55))
                             } else {
-                                Stroke::new(1.0, DUSK_HI.gamma_multiply(0.45))
+                                Stroke::new(1.0, p.border.gamma_multiply(if p.dark { 0.45 } else { 0.75 }))
                             };
 
                             let row_frame = egui::Frame::NONE
@@ -799,23 +803,23 @@ impl LevelSelectHub {
                                             let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                                             let dc = dot_rect.center();
                                             if st_done {
-                                                ui.painter().circle_filled(dc, 6.5, EMERALD.gamma_multiply(0.22));
-                                                ui.painter().text(dc, Align2::CENTER_CENTER, "✓", semibold(11.0), EMERALD);
+                                                ui.painter().circle_filled(dc, 6.5, p.tint_fill(p.emerald));
+                                                ui.painter().text(dc, Align2::CENTER_CENTER, "✓", semibold(11.0), p.emerald);
                                             } else if st_current {
-                                                ui.painter().circle_filled(dc, 4.5, ACCENT);
+                                                ui.painter().circle_filled(dc, 4.5, p.accent);
                                             } else if st_unlocked {
-                                                ui.painter().circle_stroke(dc, 4.0, Stroke::new(1.4, LILAC));
+                                                ui.painter().circle_stroke(dc, 4.0, Stroke::new(1.4, p.ink_muted));
                                             } else {
-                                                ui.painter().circle_filled(dc, 2.5, LILAC.gamma_multiply(0.4));
+                                                ui.painter().circle_filled(dc, 2.5, p.ink_muted.gamma_multiply(0.45));
                                             }
 
                                             // Stage number + title
                                             let name_col = if row_focused {
-                                                ACCENT
+                                                p.accent
                                             } else if st_unlocked {
-                                                MIST
+                                                p.ink
                                             } else {
-                                                LILAC.gamma_multiply(0.5)
+                                                p.ink_muted.gamma_multiply(0.6)
                                             };
                                             ui.label(
                                                 RichText::new(format!("{}. {}", ch_idx + 1, stage.title))
@@ -823,7 +827,7 @@ impl LevelSelectHub {
                                                     .color(name_col),
                                             );
                                             if st_current && !st_done {
-                                                small_pill(ui, "Current", ACCENT);
+                                                small_pill(ui, "Current", p.accent);
                                             }
 
                                             // Right-aligned Play button + per-stage collectible pills
@@ -841,9 +845,10 @@ impl LevelSelectHub {
                                                         egui::Button::new(
                                                             RichText::new(btn_label)
                                                                 .font(semibold(12.5))
-                                                                .color(if primary_style || row_focused { NIGHT } else { MIST }),
+                                                                .color(if primary_style || row_focused { p.on_accent } else { p.ink }),
                                                         )
-                                                        .fill(if primary_style || row_focused { ACCENT } else { DUSK_HI })
+                                                        .fill(if primary_style || row_focused { p.accent } else { p.surface_hi })
+                                                        .stroke(if primary_style || row_focused || p.dark { Stroke::NONE } else { Stroke::new(1.0, p.border) })
                                                         .corner_radius(6.0)
                                                         .min_size(Vec2::new(66.0, 24.0)),
                                                     );
@@ -862,7 +867,7 @@ impl LevelSelectHub {
                                                     ui.label(
                                                         RichText::new("Locked")
                                                             .font(body(12.0))
-                                                            .color(LILAC.gamma_multiply(0.45)),
+                                                            .color(p.ink_muted.gamma_multiply(0.55)),
                                                     );
                                                 }
 
@@ -895,31 +900,37 @@ fn draw_world_card(
     is_focused: bool,
     hovered: bool,
 ) {
+    let pal = current();
     let p = ui.painter();
     let [ar, ag, ab] = world.accent_rgb;
     let world_accent = if reached {
+        pal.adapt_accent(world.accent_rgb)
+    } else {
+        pal.ink_muted.gamma_multiply(0.68)
+    };
+    let cover_badge_accent = if reached {
         Color32::from_rgb(ar, ag, ab)
     } else {
-        Color32::from_rgb(0x64, 0x62, 0x76)
+        LILAC.gamma_multiply(0.65)
     };
 
     let card_fill = if !reached {
-        Color32::from_rgb(0x1a, 0x18, 0x24)
+        pal.locked_card
     } else if is_expanded {
-        DUSK_HI
+        pal.card_hi
     } else if hovered {
-        Color32::from_rgb(0x2f, 0x24, 0x4a)
+        pal.card_hover
     } else {
-        DUSK
+        pal.card
     };
     let border_stroke = if is_focused {
-        Stroke::new(2.4, ACCENT)
+        Stroke::new(2.4, pal.accent)
     } else if is_expanded {
         Stroke::new(2.0, world_accent)
     } else if hovered {
         Stroke::new(1.4, world_accent.gamma_multiply(0.75))
     } else {
-        Stroke::new(1.0, DUSK_HI.gamma_multiply(if reached { 0.85 } else { 0.45 }))
+        Stroke::new(1.0, pal.border.gamma_multiply(if reached { 0.9 } else { 0.55 }))
     };
 
     p.rect_filled(rect, 12.0, card_fill);
@@ -928,25 +939,25 @@ fn draw_world_card(
         paint_focus_ring(ui, rect, 12.0);
     }
 
-    // Top cover art area
+    // Top cover art area (jewel-toned dark art tile so original cover art emblems & badges stay crisp)
     let cover_rect = Rect::from_min_max(
         Pos2::new(rect.min.x + 6.0, rect.min.y + 6.0),
         Pos2::new(rect.max.x - 6.0, rect.min.y + 104.0),
     );
     paint_world_cover(p, cover_rect, world, tex, reached, 8.0);
 
-    // Top-left World index badge
+    // Top-left World index badge (over dark cover art tile -> dark pill + bright text)
     let w_badge = Rect::from_min_size(Pos2::new(cover_rect.min.x + 6.0, cover_rect.min.y + 6.0), Vec2::new(56.0, 18.0));
-    p.rect_filled(w_badge, 5.0, NIGHT.gamma_multiply(0.82));
+    p.rect_filled(w_badge, 5.0, NIGHT.gamma_multiply(0.84));
     p.text(
         w_badge.center(),
         Align2::CENTER_CENTER,
         format!("WORLD {}", world.env),
         semibold(10.0),
-        if reached { world_accent } else { LILAC.gamma_multiply(0.65) },
+        cover_badge_accent,
     );
 
-    // Top-right status pill (★ 100%, ✓, X/Y, or Locked)
+    // Top-right status pill (over dark cover art tile -> dark pill + bright text)
     let (status_text, status_col) = if !reached {
         ("Locked".to_owned(), Color32::from_rgb(0x9a, 0x98, 0xae))
     } else if done >= total && total > 0 && counts.remaining_sum() == 0 {
@@ -968,23 +979,23 @@ fn draw_world_card(
 
     // Thin progress bar tucked right under cover art
     let bar_rect = Rect::from_min_size(Pos2::new(cover_rect.min.x, cover_rect.max.y + 5.0), Vec2::new(cover_rect.width(), 4.0));
-    p.rect_filled(bar_rect, 2.0, NIGHT_DEEP);
+    p.rect_filled(bar_rect, 2.0, pal.recessed);
     if reached {
         let frac = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
         if frac > 0.0 {
             let fill = Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * frac.max(0.06), bar_rect.height()));
-            p.rect_filled(fill, 2.0, if done >= total { EMERALD } else { world_accent });
+            p.rect_filled(fill, 2.0, if done >= total { pal.emerald } else { world_accent });
         }
     }
 
     // World name (wraps up to 2 lines cleanly)
     let title_pos = Pos2::new(rect.min.x + 10.0, bar_rect.max.y + 6.0);
     let title_col = if !reached {
-        LILAC.gamma_multiply(0.55)
+        pal.ink_muted.gamma_multiply(0.65)
     } else if is_focused || is_expanded {
-        MIST
+        pal.ink
     } else {
-        MIST.gamma_multiply(0.94)
+        pal.ink.gamma_multiply(0.95)
     };
     let title_galley = p.layout(world.name.to_owned(), semibold(13.0), title_col, rect.width() - 20.0);
     p.galley(title_pos, title_galley, title_col);
@@ -1014,7 +1025,7 @@ fn draw_world_card(
         Align2::LEFT_CENTER,
         summary,
         body(11.0),
-        if reached { LILAC } else { LILAC.gamma_multiply(0.48) },
+        if reached { pal.ink_muted } else { pal.ink_muted.gamma_multiply(0.62) },
     );
 
     // Bottom dropdown pill bar with vector chevron (`Chapters (N)`)
@@ -1023,17 +1034,19 @@ fn draw_world_card(
         Pos2::new(rect.max.x - 6.0, rect.max.y - 6.0),
     );
     let dd_bg = if is_expanded {
-        world_accent.gamma_multiply(0.24)
+        pal.tint_fill(world_accent)
+    } else if pal.dark {
+        pal.recessed.gamma_multiply(0.75)
     } else {
-        NIGHT_DEEP.gamma_multiply(0.75)
+        pal.surface
     };
     p.rect_filled(dd_rect, 6.0, dd_bg);
     let dd_col = if is_expanded {
         world_accent
     } else if reached {
-        LILAC
+        pal.ink_muted
     } else {
-        LILAC.gamma_multiply(0.55)
+        pal.ink_muted.gamma_multiply(0.62)
     };
     let dd_label = format!("Chapters ({})", world.playable_count());
     let dd_galley = p.layout_no_wrap(dd_label, semibold(11.5), dd_col);
@@ -1055,26 +1068,29 @@ fn draw_world_card(
 }
 
 fn paint_scroll_chevron_btn(painter: &egui::Painter, rect: Rect, left: bool, enabled: bool, hovered: bool) {
+    let p = current();
     let fill = if !enabled {
-        NIGHT_DEEP.gamma_multiply(0.35)
+        p.recessed.gamma_multiply(if p.dark { 0.35 } else { 0.65 })
     } else if hovered {
-        DUSK_HI
+        p.surface_hi
+    } else if p.dark {
+        p.surface.gamma_multiply(0.85)
     } else {
-        DUSK.gamma_multiply(0.85)
+        p.card
     };
     let stroke = if enabled && hovered {
-        Stroke::new(1.4, ACCENT)
+        Stroke::new(1.4, p.accent)
     } else {
-        Stroke::new(1.0, DUSK_HI.gamma_multiply(if enabled { 0.7 } else { 0.3 }))
+        Stroke::new(1.0, p.border.gamma_multiply(if enabled { 0.9 } else { 0.45 }))
     };
     painter.rect_filled(rect, 8.0, fill);
     painter.rect_stroke(rect, 8.0, stroke, StrokeKind::Inside);
     let col = if !enabled {
-        LILAC.gamma_multiply(0.3)
+        p.ink_muted.gamma_multiply(0.35)
     } else if hovered {
-        ACCENT
+        p.accent
     } else {
-        MIST
+        p.ink
     };
     let c = rect.center();
     let pts = if left {
@@ -1086,20 +1102,22 @@ fn paint_scroll_chevron_btn(painter: &egui::Painter, rect: Rect, left: bool, ena
 }
 
 fn stat_chip(ui: &mut egui::Ui, label: &str, found: usize, total: usize, color: Color32) {
+    let p = current();
     let complete = total > 0 && found >= total;
-    let val_col = if complete { EMERALD } else if found > 0 { color } else { LILAC };
+    let val_col = if complete { p.emerald } else if found > 0 { color } else { p.ink_muted };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-        ui.painter().circle_filled(dot_r.center(), 3.2, if complete { EMERALD } else { color });
-        ui.label(RichText::new(label).font(body(12.5)).color(LILAC));
+        ui.painter().circle_filled(dot_r.center(), 3.2, if complete { p.emerald } else { color });
+        ui.label(RichText::new(label).font(body(12.5)).color(p.ink_muted));
         ui.label(RichText::new(format!("{found}/{total}")).font(semibold(13.0)).color(val_col));
     });
 }
 
 fn small_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
+    let p = current();
     egui::Frame::NONE
-        .fill(color.gamma_multiply(0.16))
+        .fill(p.tint_fill(color))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.5)))
         .corner_radius(6.0)
         .inner_margin(Margin::symmetric(7, 1))
@@ -1109,17 +1127,18 @@ fn small_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
 }
 
 fn breakdown_pill(ui: &mut egui::Ui, label: &str, found: usize, total: usize, accent: Color32) {
+    let p = current();
     let missing = total.saturating_sub(found);
     let (text, col) = if missing == 0 {
-        (format!("{label} {found}/{total} ✓"), EMERALD)
+        (format!("{label} {found}/{total} ✓"), p.emerald)
     } else if found > 0 {
         (format!("{label} {found}/{total} ({missing} left)"), accent)
     } else {
-        (format!("{label} 0/{total} ({missing} missing)"), LILAC.gamma_multiply(0.75))
+        (format!("{label} 0/{total} ({missing} missing)"), p.ink_muted.gamma_multiply(0.85))
     };
     egui::Frame::NONE
-        .fill(col.gamma_multiply(0.12))
-        .stroke(Stroke::new(1.0, col.gamma_multiply(0.36)))
+        .fill(p.tint_fill(col))
+        .stroke(Stroke::new(1.0, col.gamma_multiply(0.38)))
         .corner_radius(6.0)
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
@@ -1133,13 +1152,14 @@ fn draw_stage_collectible_pills(
     sc: CollectibleCounts,
     unlocked: bool,
 ) {
+    let p = current();
     // Remember: drawn inside a right_to_left layout, so emit in reverse order (Secrets, Tribelles, Matuvus, Cages).
     let mut drew_any = false;
     let categories: [(&str, usize, usize, Color32); 4] = [
-        ("Secret", sc.secrets_found, sc.secrets_total, Color32::from_rgb(0xff, 0x9b, 0x54)),
-        ("Tribelle", sc.tribelles_found, sc.tribelles_total, Color32::from_rgb(0xd8, 0x84, 0xff)),
-        ("Matuvu", sc.matuvus_found, sc.matuvus_total, Color32::from_rgb(0x4c, 0xe0, 0xb3)),
-        ("Cage", sc.cages_found, sc.cages_total, Color32::from_rgb(0xff, 0xc8, 0x45)),
+        ("Secret", sc.secrets_found, sc.secrets_total, p.amber),
+        ("Tribelle", sc.tribelles_found, sc.tribelles_total, p.violet),
+        ("Matuvu", sc.matuvus_found, sc.matuvus_total, p.mint),
+        ("Cage", sc.cages_found, sc.cages_total, p.amber),
     ];
     for (name, found, total, accent) in categories {
         if total == 0 {
@@ -1148,13 +1168,13 @@ fn draw_stage_collectible_pills(
         drew_any = true;
         let missing = total.saturating_sub(found);
         let col = if !unlocked {
-            LILAC.gamma_multiply(0.42)
+            p.ink_muted.gamma_multiply(0.5)
         } else if missing == 0 {
-            EMERALD
+            p.emerald
         } else if found > 0 {
             accent
         } else {
-            LILAC.gamma_multiply(0.72)
+            p.ink_muted.gamma_multiply(0.82)
         };
         let plural = if total == 1 { name } else {
             match name {
@@ -1176,8 +1196,8 @@ fn draw_stage_collectible_pills(
             format!("{found} of {total} {plural} found ({missing} still missing in {})", stage.title)
         };
         let frame = egui::Frame::NONE
-            .fill(col.gamma_multiply(if unlocked { 0.13 } else { 0.06 }))
-            .stroke(Stroke::new(1.0, col.gamma_multiply(if unlocked { 0.38 } else { 0.18 })))
+            .fill(if unlocked { p.tint_fill(col) } else { col.gamma_multiply(0.06) })
+            .stroke(Stroke::new(1.0, col.gamma_multiply(if unlocked { 0.38 } else { 0.2 })))
             .corner_radius(5.0)
             .inner_margin(Margin::symmetric(6, 2))
             .show(ui, |ui| {
@@ -1196,6 +1216,6 @@ fn draw_stage_collectible_pills(
         } else {
             "Story Stage"
         };
-        ui.label(RichText::new(tag).font(body(11.5)).color(LILAC.gamma_multiply(0.6)));
+        ui.label(RichText::new(tag).font(body(11.5)).color(p.ink_muted.gamma_multiply(0.7)));
     }
 }

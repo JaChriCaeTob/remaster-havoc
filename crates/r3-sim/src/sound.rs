@@ -194,16 +194,20 @@ impl Default for SoundState {
 
 impl SoundState {
     /// Resets transient sound channels after a quicksave restore and re-emits
-    /// the saved music & ambiance tracks and category volumes cleanly.
+    /// the saved music & ambiance tracks, category volumes, stereo/fade config,
+    /// and paused states cleanly.
     pub(crate) fn reemit_restored_audio(&mut self) {
         self.pending.clear();
         self.active_events.clear();
         self.active_handles.clear();
         self.last_voice_event = None;
         self.voice_playing = false;
+        self.music_playing = false;
         self.voice_fallback_timer = 0.0;
         self.pending_initial_sound = None;
         self.pending.push(SoundCommand::StopAll);
+        self.pending.push(SoundCommand::SetStereo(self.stereo));
+        self.pending.push(SoundCommand::SetPrevMusicFadeOut(self.prev_music_fade_out));
         let cats = [
             (0, SoundCategory::Sound),
             (1, SoundCategory::Voice),
@@ -223,6 +227,14 @@ impl SoundState {
         }
         if let Some(ev) = self.current_ambiance {
             self.emit_play(SoundCategory::Ambiance, ev, None, None);
+        }
+        for (i, cat) in cats {
+            if self.paused[i] {
+                self.pending.push(SoundCommand::SetPaused {
+                    category: Some(cat),
+                    paused: true,
+                });
+            }
         }
     }
 
@@ -776,7 +788,7 @@ impl World {
 
             // --- Stops ---
             "SND_StopSound" => self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Sound)),
-            "SND_StopVoice" | "SND_StopLipsChannel" | "SND_StopLipsChannelAuto" => {
+            "SND_StopVoice" => {
                 self.sound.voice_playing = false;
                 self.sound.voice_fallback_timer = 0.0;
                 if let Some(ev) = self.sound.last_voice_event.take() {
@@ -784,6 +796,9 @@ impl World {
                 }
                 self.sound.pending.push(SoundCommand::StopCategory(SoundCategory::Voice));
             }
+            // Lip-sync channel animation only (`Rayman3.exe` `0x4b9900..0x4b99b2`):
+            // never stops active voice audio!
+            "SND_StopLipsChannel" | "SND_StopLipsChannelAuto" => {}
             "SND_StopMusic" => {
                 self.sound.music_playing = false;
                 self.sound.music_marker_active = false;
@@ -887,11 +902,21 @@ impl World {
                 }
             }
             "SND_SaveSoundEventInSlotMemory" => {
-                self.sound.event_slots.insert(arg_i(0), arg_ev(1));
+                // `Rayman3.exe` `0x4b98e1` takes 1 arg (`slot`) and saves the
+                // current music track; also accept a 2nd explicit event arg if given.
+                let ev = if args.len() >= 2 {
+                    arg_ev(1)
+                } else {
+                    self.sound.current_music.unwrap_or(u32::MAX)
+                };
+                if is_valid_event_id(ev) {
+                    self.sound.event_slots.insert(arg_i(0), ev);
+                }
             }
             "SND_RestoreSoundEventInSlotMemory" => {
+                // `Rayman3.exe` `0x4b98b9` restores the saved music theme on the Music bus.
                 if let Some(&ev) = self.sound.event_slots.get(&arg_i(0)) {
-                    self.sound.emit_play(SoundCategory::Sound, ev, Some(me), pos);
+                    self.sound.emit_theme_event(ev);
                 }
             }
             "SND_ResetMusicMarkerSlot" => {
@@ -901,5 +926,101 @@ impl World {
             _ => return false,
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use glam::Mat4;
+    use r3_data::level::ai::Ai;
+    use r3_data::level::memory::{FileId, Ptr};
+    use crate::world::{ActorInit, GameInit, Parts};
+
+    fn test_world() -> World {
+        let ai = Arc::new(Ai::from_parts(vec![], vec![], HashMap::new()));
+        let actor = ActorInit {
+            node: 0,
+            spo_at: None,
+            data: Ptr::new(FileId::Lvl, 0x1000),
+            name: "actor0".into(),
+            model: None,
+            family: None,
+            transform: Mat4::IDENTITY,
+            state: None,
+            active: true,
+            template: false,
+            game: GameInit::default(),
+        };
+        World::from_parts(Parts {
+            ai,
+            actors: vec![actor],
+            states: HashMap::new(),
+            waypoints: HashMap::new(),
+            graphs: HashMap::new(),
+            spos: vec![],
+            texts: vec![],
+            seed: 7,
+        })
+    }
+
+    #[test]
+    fn stop_lips_channel_does_not_stop_active_voice_audio() {
+        let mut world = test_world();
+        world.sound.emit_play(SoundCategory::Voice, 0x0047_0051, None, None);
+        let _ = world.take_sound_commands();
+        assert!(world.sound.is_voice_playing());
+
+        assert!(world.sound_procedure("SND_StopLipsChannelAuto", &[], 0));
+        assert!(world.sound_procedure("SND_StopLipsChannel", &[Value::Int(0)], 0));
+        assert!(world.sound.is_voice_playing(), "lip-sync stop must not kill voice audio");
+        assert!(world.take_sound_commands().is_empty(), "lip-sync stop must not emit StopCategory(Voice)");
+
+        assert!(world.sound_procedure("SND_StopVoice", &[], 0));
+        assert!(!world.sound.is_voice_playing());
+        let cmds = world.take_sound_commands();
+        assert!(matches!(cmds.as_slice(), [SoundCommand::StopCategory(SoundCategory::Voice)]));
+    }
+
+    #[test]
+    fn save_and_restore_sound_event_slot_uses_current_music() {
+        let mut world = test_world();
+        world.sound.emit_play(SoundCategory::Music, 0x0035_000b, None, None);
+        let _ = world.take_sound_commands();
+
+        assert!(world.sound_procedure("SND_SaveSoundEventInSlotMemory", &[Value::Int(2)], 0));
+        assert_eq!(world.sound.event_slots.get(&2), Some(&0x0035_000b));
+
+        assert!(world.sound_procedure("SND_StopMusic", &[], 0));
+        let _ = world.take_sound_commands();
+        assert_eq!(world.sound.current_music, None);
+
+        assert!(world.sound_procedure("SND_RestoreSoundEventInSlotMemory", &[Value::Int(2)], 0));
+        assert_eq!(world.sound.current_music, Some(0x0035_000b));
+        let cmds = world.take_sound_commands();
+        assert!(matches!(
+            cmds.as_slice(),
+            [SoundCommand::Play { category: SoundCategory::Music, event_id: 0x0035_000b, .. }]
+        ));
+    }
+
+    #[test]
+    fn reemit_restored_audio_syncs_stereo_fade_paused_and_clears_music_flag() {
+        let mut state = SoundState::default();
+        state.stereo = false;
+        state.prev_music_fade_out = 2.5;
+        state.music_playing = true;
+        state.current_music = None;
+        state.current_ambiance = Some(0x0000_0100);
+        state.paused[SoundCategory::Ambiance.vol_index()] = true;
+
+        state.reemit_restored_audio();
+        assert!(!state.music_playing, "music_playing must clear when current_music is None");
+        let cmds = state.take_commands();
+        assert!(cmds.iter().any(|c| matches!(c, SoundCommand::SetStereo(false))));
+        assert!(cmds.iter().any(|c| matches!(c, SoundCommand::SetPrevMusicFadeOut(s) if (*s - 2.5).abs() < 1e-4)));
+        assert!(cmds.iter().any(|c| matches!(c, SoundCommand::Play { category: SoundCategory::Ambiance, event_id: 0x0000_0100, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, SoundCommand::SetPaused { category: Some(SoundCategory::Ambiance), paused: true })));
     }
 }

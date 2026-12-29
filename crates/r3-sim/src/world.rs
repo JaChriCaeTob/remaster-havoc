@@ -877,6 +877,14 @@ pub struct World {
     pub(crate) ladder_mantle_assist: f32,
     pub(crate) ladder_mantle_dir: Vec3,
     pub(crate) ladder_mantle_ledge_z: f32,
+    /// Last confirmed outward normal of the `CLIMBABLE_WALL` Rayman is currently
+    /// climbing (`rule[48]` / `rule[69]`), plus a short same-wall jump-off
+    /// cooldown so jumping off one wall in a narrow two-sided shaft (like
+    /// `Knaar_30`) never re-grabs that same wall while allowing immediate clean
+    /// latching onto an opposing wall.
+    pub(crate) climb_wall_normal: Option<Vec3>,
+    pub(crate) climb_jump_cooldown: f32,
+    pub(crate) climb_jump_wall_normal: Option<Vec3>,
     /// Active gameplay cheats (Pause -> Cheats).
     pub cheats: Cheats,
 }
@@ -1583,6 +1591,9 @@ impl World {
             ladder_mantle_assist: 0.0,
             ladder_mantle_dir: Vec3::ZERO,
             ladder_mantle_ledge_z: 0.0,
+            climb_wall_normal: None,
+            climb_jump_cooldown: 0.0,
+            climb_jump_wall_normal: None,
             cheats: Cheats::default(),
         }
     }
@@ -2201,6 +2212,7 @@ impl World {
             }
         }
         if frozen_by.is_none() {
+            self.assist_airborne_climb_grab();
             self.intercept_director_shake();
             self.apply_cheats_after_minds();
             self.keep_tree_plums_upright();
@@ -2796,6 +2808,7 @@ impl World {
                 self.ladder_mantle_dir = Vec3::ZERO;
             }
         }
+        self.prepare_climbing_before_minds(dt);
         self.promote_climb_wall_top_vault();
         self.pad = PadReading { global, horizontal: x * 100.0, vertical: y * 100.0, force, true_force: force, rotation: 0.0, sector };
         self.pad.rotation = self.pad_rotation();
@@ -2891,6 +2904,233 @@ impl World {
                 *slot = Value::Bool(true);
             }
         }
+    }
+
+    /// Whether `a` is the main player actor (`YLT_RaymanModel`) currently running
+    /// one of the wall/ladder climbing rules (`rule[48]` or `rule[69]`).
+    pub(crate) fn is_rayman_climbing(&self, a: ActorId) -> bool {
+        if Some(a) != self.main_actor {
+            return false;
+        }
+        let act = &self.actors[a];
+        act.model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("YLT_RaymanModel"))
+            && act
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 48 | 69))
+    }
+
+    /// Best live camera `(position, forward)` for screen-consistent controls.
+    pub(crate) fn active_view_camera(&self) -> Option<(Vec3, Vec3)> {
+        self.view_camera.or_else(|| {
+            self.camera.updated.then(|| {
+                let fwd = (self.camera.target - self.camera.position).normalize_or(Vec3::Y);
+                (self.camera.position, fwd)
+            })
+        })
+    }
+
+    /// Maintains climbing orientation stability, same-wall jump-off cooldown, and
+    /// oblique-angle approach facing right before actor minds execute.
+    fn prepare_climbing_before_minds(&mut self, dt: f32) {
+        use r3_data::level::collision::flags as surface;
+        if self.climb_jump_cooldown > 0.0 {
+            self.climb_jump_cooldown = (self.climb_jump_cooldown - dt).max(0.0);
+        }
+        let Some(main) = self.main_actor else { return };
+        if !self.actors[main].active {
+            return;
+        }
+        if self.actors[main].motion.on_ground {
+            self.climb_jump_cooldown = 0.0;
+            self.climb_jump_wall_normal = None;
+        }
+        if self.is_rayman_climbing(main) {
+            if let Some(w) = self.actors[main]
+                .motion
+                .report
+                .wall
+                .filter(|w| w.flags & surface::CLIMBABLE_WALL != 0 && w.normal.z.abs() < 0.92)
+            {
+                let n = w.normal.normalize_or_zero();
+                if n.length_squared() > 0.5 {
+                    self.climb_wall_normal = Some(n);
+                }
+            }
+            // Protect Rayman's wall-facing orientation against stray camera-aim turns
+            // (e.g. holding RMB/Strafe `orient_player_to`) while actively climbing.
+            if let Some(n) = self.climb_wall_normal {
+                let cur = self.actors[main].sighting().normalize_or_zero();
+                if cur.dot(-n) < 0.90 {
+                    let tf = self.actors[main].transform;
+                    self.actors[main].transform = crate::spatial::oriented(&tf, -n, Vec3::Z);
+                }
+            }
+            return;
+        }
+        self.climb_wall_normal = None;
+        if self.actors[main].motion.on_ground {
+            return;
+        }
+        let in_air_rule = self.actors[main]
+            .model
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("YLT_RaymanModel"))
+            && self.actors[main]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| self.ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 3 | 4 | 18));
+        if !in_air_rule {
+            return;
+        }
+        let Some(w) = self.actors[main]
+            .motion
+            .report
+            .wall
+            .filter(|w| w.flags & surface::CLIMBABLE_WALL != 0 && w.normal.z.abs() < 0.92)
+        else {
+            return;
+        };
+        let wn = w.normal.normalize_or_zero();
+        if wn.length_squared() < 0.5 {
+            return;
+        }
+        // Suppress immediate re-grab of the SAME wall we just jumped off of,
+        // while allowing immediate clean grabbing of any opposing wall!
+        if self.climb_jump_cooldown > 0.0
+            && self.climb_jump_wall_normal.is_some_and(|pn| wn.dot(pn) > 0.5)
+        {
+            self.actors[main].motion.report.wall = None;
+            return;
+        }
+        // When jumping sideways/obliquely into a climbable wall (e.g. facing down
+        // `Knaar_30`'s corridor or leaping across between opposing bone walls),
+        // align Rayman's facing horizontally into `-wn` before `macro@fix:0x1116ec`
+        // casts its local `AbsoluteVector(vec(±1, 2, ...))` probes so they originate
+        // on the front side of the wall instead of behind it.
+        if self.ladder_mantle_assist <= 0.0
+            && self.input.world_stick.dot(wn) < 0.55
+            && self.actors[main].sighting().dot(-wn) < 0.70
+            && self.has_climb_chest_coverage(self.actors[main].position(), wn, w.flags & surface::WALL != 0)
+        {
+            self.actors[main].face(-wn);
+        }
+    }
+
+    /// Confirms that a genuine front-facing `CLIMBABLE_WALL` spans Rayman's torso
+    /// along `-wn` right in front of `pos` (within actual body reach, never 2–3m away).
+    fn has_climb_chest_coverage(&self, pos: Vec3, wn: Vec3, narrow_ladder: bool) -> bool {
+        use r3_data::level::collision::flags as surface;
+        let hit_at = |z_off: f32| {
+            let from = pos + Vec3::Z * z_off + wn * 0.6;
+            let to = from - wn * 2.1;
+            self.collision
+                .ray_where(from, to, true, |f| f & surface::CLIMBABLE_WALL != 0 && f & surface::NO_COLLISION == 0)
+                .is_some_and(|h| h.normal.z.abs() < 0.92 && h.normal.dot(wn) > 0.25)
+        };
+        if !hit_at(0.9) {
+            return false;
+        }
+        if narrow_ladder {
+            return true;
+        }
+        hit_at(0.4) || hit_at(1.4)
+    }
+
+    /// Rescues legitimate body-first airborne climbable wall grabs that
+    /// `YLT_RaymanModel`'s native `macro@fix:0x1113cc` missed due to:
+    /// - `rule[18] -> rule[2]` resetting `Int_25 = 0` at every jump apex (`Int_25 > 200f`),
+    /// - immediate wall-to-wall jumps across narrow shafts (opposing wall hit within 200ms), or
+    /// - landing squarely on the upper/lower/side margin of a climbable strip where
+    ///   `macro@fix:0x1116ec`'s 3.0m-tall `[-0.5..+2.5]` probe extends past the border.
+    ///
+    /// Only fires when Rayman's actual body sphere (`zdm[0]`) is already touching
+    /// the `CLIMBABLE_WALL` (never in mid-air away from the wall) and invokes
+    /// `YLT_RaymanModel`'s own native climb-entry macro (`macro@fix:0x1113ac`).
+    fn assist_airborne_climb_grab(&mut self) {
+        use r3_data::level::ai::NodeKind;
+        use r3_data::level::collision::flags as surface;
+        let Some(main) = self.main_actor else { return };
+        if !self.actors[main].active || self.actors[main].motion.on_ground || self.ladder_mantle_assist > 0.0 {
+            return;
+        }
+        if !self.actors[main]
+            .model
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("YLT_RaymanModel"))
+        {
+            return;
+        }
+        let Some((model_ptr, in_air_rule, locked)) = self.actors[main].mind.as_ref().map(|m| {
+            let air = m
+                .rule
+                .and_then(|r| self.ai.behavior_ref(r))
+                .is_some_and(|b| !b.reflex && matches!(b.index, 2 | 3 | 4 | 18));
+            let u4 = m.vars.get(4).is_some_and(|v| v.int() > 0);
+            (m.model, air, u4)
+        }) else {
+            return;
+        };
+        if !in_air_rule || locked {
+            return;
+        }
+        let Some(w) = self.actors[main]
+            .motion
+            .report
+            .wall
+            .filter(|w| w.flags & surface::CLIMBABLE_WALL != 0 && w.normal.z.abs() < 0.92 && w.zdm_flags & 0x0008 == 0)
+        else {
+            return;
+        };
+        let wn = w.normal.normalize_or_zero();
+        if wn.length_squared() < 0.5 {
+            return;
+        }
+        // Respect same-wall jump-off cooldown and upward wall-vault jumps off the same wall.
+        let same_jumped_wall = self.climb_jump_wall_normal.is_some_and(|pn| wn.dot(pn) > 0.5);
+        if same_jumped_wall && (self.climb_jump_cooldown > 0.0 || self.actors[main].speed.z > 2.0) {
+            return;
+        }
+        // Never grab if player is actively steering strongly away from the wall.
+        if self.input.world_stick.dot(wn) >= 0.55 {
+            return;
+        }
+        let pos = self.actors[main].position();
+        if (pos - w.point).dot(wn) > 1.05 {
+            return;
+        }
+        if !self.has_climb_chest_coverage(pos, wn, w.flags & surface::WALL != 0) {
+            return;
+        }
+        // Locate `YLT_RaymanModel`'s native climb-entry macro (`macro@fix:0x1113ac`,
+        // the macro referencing both `rule[48]` and `rule[69]`) and execute it so all
+        // DSG variables, state17, narrow-ladder centering, and reflex[6] stay 100% authentic.
+        let ai = self.ai.clone();
+        let climb_entry_macro = ai.model(model_ptr).and_then(|m| {
+            let r48 = m.rules.get(48)?.at;
+            let r69 = m.rules.get(69)?.at;
+            m.macros.iter().find_map(|mc| {
+                let has_48 = mc.script.nodes.iter().any(|n| n.kind == NodeKind::ComportRef && n.ptr == Some(r48));
+                let has_69 = mc.script.nodes.iter().any(|n| n.kind == NodeKind::ComportRef && n.ptr == Some(r69));
+                (has_48 && has_69).then_some(mc.at)
+            })
+        });
+        let Some(entry_macro) = climb_entry_macro else { return };
+        let Ok(trees) = ai.macro_at(entry_macro).map_or(Ok(Vec::new()), |m| m.script.trees()) else { return };
+        if trees.is_empty() {
+            return;
+        }
+        self.actors[main].face(-wn);
+        self.actors[main].speed = Vec3::ZERO;
+        if let Some(slot) = self.actors[main].mind.as_mut().and_then(|m| m.vars.get_mut(60)) {
+            *slot = Value::Bool(false);
+        }
+        let _ = self.exec_list(&ai, &trees, crate::interp::Cx::of(main), None, 0);
+        self.climb_wall_normal = Some(wn);
     }
 
     /// Guard against `Wood_50` `LAU_mMastercagSnipe.rule[17]` leaving `Rayman`
@@ -4458,7 +4698,8 @@ impl World {
                 in_speed.z = in_speed.z.max(target_z);
             }
         }
-        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a), allowed_sectors, horiz_speed_scale };
+        let climbing = self.is_rayman_climbing(a);
+        let mv = Move { collision: &self.collision, mechanics, dt, exclude_actor: Some(a), allowed_sectors, horiz_speed_scale, climbing };
         let (mut transform, mut speed) = mv.run(start_transform, actor.scale, in_speed, body, active_zdm, primary_off, &mut motion);
         motion.clear_requests();
 
@@ -4736,20 +4977,22 @@ impl World {
             let wrapped = to >= info.frames && info.next == Some(state);
             for e in events.iter() {
                 let f = e.frame as f32;
-                let passed = (from <= f && f < to.min(info.frames)) || (wrapped && f < to - info.frames);
-                if passed {
+                let passed_cur = from <= f && f < to.min(info.frames);
+                let passed_wrap = wrapped && f < to - info.frames;
+                if passed_cur || passed_wrap {
                     if let Some(n) = e.user_event() {
                         actor.user_events |= 1 << n;
                         actor.user_event_channels[n as usize] = e.channel;
                     }
-                    // State-enter (`0xFF......`) and state-exit (`0x..FF....`) sound
-                    // events fire on state transitions, not per-frame / on wrap.
-                    if !e.is_on_exit() && !e.is_on_enter() {
-                        if let Some(code) = e.sound_event() {
-                            let interval = e.repeat_interval();
-                            if interval <= 1 || cycle % interval == 0 {
-                                anim_sounds.push((code, e.channel));
-                            }
+                    if let Some(code) = e.sound_event() {
+                        // `b3 == 0xFF, b2 == 0, frame == 0` enter sounds already fired
+                        // immediately on state transition in `emit_state_enter_sounds`.
+                        let fired_on_enter = e.is_on_enter() && e.frame == 0 && ((e.kind >> 16) & 0xFF) == 0;
+                        if passed_cur && !fired_on_enter && e.should_fire_on_cycle(cycle) {
+                            anim_sounds.push((code, e.channel));
+                        }
+                        if passed_wrap && e.should_fire_on_cycle(cycle.wrapping_add(1)) {
+                            anim_sounds.push((code, e.channel));
                         }
                     }
                 }
@@ -4985,10 +5228,13 @@ impl World {
     }
 
     fn emit_state_enter_sounds(&mut self, a: ActorId, state: Ptr) {
+        // Fire frame-0 cycle-0 one-shot enter sounds (`b3 == 0xFF, b2 == 0, frame == 0`,
+        // e.g. `Play_RSb_Helico01`) immediately on state transition; `frame > 0` or
+        // `b2 > 0` events fire at their authored frame/cycle inside `advance_animation`.
         let Some(events) = self.state_events.get(&state) else { return };
         let sounds: Vec<(u32, i16)> = events
             .iter()
-            .filter(|e| e.is_on_enter())
+            .filter(|e| e.is_on_enter() && e.frame == 0 && e.should_fire_on_cycle(0))
             .filter_map(|e| Some((e.sound_event()?, e.channel)))
             .collect();
         for (ev, ch) in sounds {

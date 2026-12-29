@@ -140,15 +140,40 @@ pub struct SoundEvent {
     pub params: [f32; 4],
 }
 
+impl SoundEvent {
+    /// Built-in DARE global semaphore ID (`CEventResData.params[1]`, verified
+    /// against `Rayman3.exe` `0x40bb6f..0x40bc31`). When `Some(id)`, DARE limits
+    /// concurrent playback across all events sharing `id` to 1 voice (e.g.
+    /// `7` = vocalization/dialogue exclusivity across 732 events, `2/3/4` =
+    /// countdown timers, `5` = Murfy's wings, `8/11/12` = Helico/Chain).
+    pub fn semaphore_id(&self) -> Option<u32> {
+        let v = self.params[1];
+        (v.is_finite() && v > 0.0).then_some(v.round() as u32)
+    }
+
+    /// DARE per-trigger pitch randomization range (`CEventResData.params[0]`,
+    /// e.g. `0.05..=0.20` on footsteps, impacts, and creature foley).
+    pub fn pitch_jitter(&self) -> f32 {
+        let v = self.params[0];
+        if v.is_finite() && v > 0.0 {
+            v.clamp(0.0, 0.35)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Weighted random selector (`CRandomResData`).
 ///
+/// `gain_db` is Ubisoft DARE's container-level gain adjustment in dB
+/// (`Rayman3.exe` `0x41d940..0x41da29`; 83 records carry `-3.03 dB`).
 /// `empty_weight` is Ubisoft DARE's "play nothing / silence" weight (e.g.
 /// `0.85` on `Play_VOr_PWoHelp01` cage cries and `0.60` on `Play_PVr_Turtle01`,
 /// so those lines only trigger 15% and 40% of the time respectively).
 #[derive(Debug, Clone)]
 pub struct RandomRes {
     pub uuid: Uuid,
-    pub flags: u32,
+    pub gain_db: f32,
     pub empty_weight: f32,
     pub entries: Vec<(f32, Uuid)>,
 }
@@ -185,6 +210,13 @@ pub struct ResolvedSound {
     pub event_name: String,
     pub target_uuid: Uuid,
     pub is_program: bool,
+    /// True when a `CProgramResData` ends in DARE's `Silence_Stereo` sentinel
+    /// (cutscene cues like `Play_MVt_Wd50_Cine01`, `Play_MVt_RXKn_01Cine`,
+    /// `Play_MVt_Con_01ExploInBC`) and must play once rather than loop forever.
+    pub one_shot: bool,
+    /// First segment index to jump back to when looping a multi-segment music
+    /// playlist, skipping past leading `*_In` intro segments after the first pass.
+    pub loop_start_idx: usize,
     pub segments: Vec<ResolvedSegment>,
 }
 
@@ -202,8 +234,9 @@ pub struct SoundBank {
 }
 
 impl SoundBank {
-    /// Load `FIXE.HXC` and `<level_name>.HXC` from `<data_dir>/World/Sound/`
-    /// (case-insensitive, checking `trans/` if not found directly).
+    /// Load `FIXE.HXC` and `<level_name>.HXC` (plus `trans/<level_name>.HXC`
+    /// when a transition bank exists, e.g. `SWAMP_60` and `SWAMP_83`) from
+    /// `<data_dir>/World/Sound/` (case-insensitive).
     pub fn load_for_level(data_dir: &Path, level_name: &str) -> Result<Self> {
         let mut bank = Self::default();
         let sound_dir = find_sound_dir(data_dir)
@@ -213,26 +246,27 @@ impl SoundBank {
             bank.merge_hxc_file(&fixe)?;
         }
         if !level_name.eq_ignore_ascii_case("fix") && !level_name.eq_ignore_ascii_case("fixe") {
-            if let Some(lvl) = find_hxc(&sound_dir, level_name) {
-                bank.merge_hxc_file(&lvl)?;
+            for path in find_all_hxc(&sound_dir, level_name) {
+                bank.merge_hxc_file(&path)?;
             }
         }
         Ok(bank)
     }
 
-    /// Merge a single named `.HXC` bank (without re-parsing `FIXE.HXC`).
+    /// Merge a single named `.HXC` bank (plus any matching `trans/` companion
+    /// bank, without re-parsing `FIXE.HXC`).
     pub fn merge_named_bank(&mut self, data_dir: &Path, bank_name: &str) -> Result<usize> {
         let sound_dir = find_sound_dir(data_dir)
             .ok_or_else(|| Error::Format(format!("World/Sound directory not found under {}", data_dir.display())))?;
-        let Some(path) = find_hxc(&sound_dir, bank_name) else {
-            return Ok(0);
-        };
-        if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
-            if self.loaded_files.iter().any(|f| f.eq_ignore_ascii_case(fname)) {
-                return Ok(0);
+        let mut total = 0usize;
+        for path in find_all_hxc(&sound_dir, bank_name) {
+            let label = hxc_label(&sound_dir, &path);
+            if self.loaded_files.iter().any(|f| f.eq_ignore_ascii_case(&label)) {
+                continue;
             }
+            total += self.merge_hxc_file_labeled(&path, label)?;
         }
-        self.merge_hxc_file(&path)
+        Ok(total)
     }
 
     /// All `Stop_*` event IDs in this bank.
@@ -265,7 +299,7 @@ impl SoundBank {
     /// on entering the Gong room). Keeping these off the looping `Music` bus
     /// prevents them from looping infinitely or overwriting `current_music`.
     pub fn jingle_event_ids(&self) -> std::collections::HashSet<u32> {
-        let lang = *b"en\0\0";
+        let lang = LANG_EN;
         self.events
             .iter()
             .filter_map(|(&id, ev)| {
@@ -273,13 +307,19 @@ impl SoundBank {
                     return None;
                 }
                 let lower = ev.name.to_ascii_lowercase();
-                if lower.starts_with("play_mj_") || lower.starts_with("play_mvt_rm_") {
+                if lower.starts_with("play_mj_")
+                    || lower.starts_with("play_mjt_")
+                    || lower.starts_with("play_mgr_")
+                    || lower.starts_with("play_mvt_rm_")
+                    || lower.ends_with("_01out")
+                {
                     return Some(id);
                 }
                 if lower.starts_with("play_m") {
                     if let Some(res) = self.resolve(id, lang, 1) {
                         let single_non_loop = res.segments.len() == 1 && !res.segments[0].looping;
                         if single_non_loop
+                            && !res.one_shot
                             && (res.segments[0].wave.duration_secs() < 8.0
                                 || is_outro_segment(&lower))
                         {
@@ -315,10 +355,30 @@ impl SoundBank {
     /// Parse and merge an `.HXC` file into this bank. Returns the number of
     /// directory records parsed.
     pub fn merge_hxc_file(&mut self, path: &Path) -> Result<usize> {
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|fname| {
+                if path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|d| d.eq_ignore_ascii_case("trans"))
+                {
+                    format!("trans/{fname}")
+                } else {
+                    fname.to_string()
+                }
+            })
+            .unwrap_or_default();
+        self.merge_hxc_file_labeled(path, label)
+    }
+
+    fn merge_hxc_file_labeled(&mut self, path: &Path, label: String) -> Result<usize> {
         let data = std::fs::read(path)?;
         let n = self.merge_hxc_bytes(&data)?;
-        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-            self.loaded_files.push(name.to_string());
+        if !label.is_empty() && !self.loaded_files.iter().any(|f| f.eq_ignore_ascii_case(&label)) {
+            self.loaded_files.push(label);
         }
         Ok(n)
     }
@@ -433,6 +493,39 @@ impl SoundBank {
         self.resolve_with_switch(event_id, Some(switch_key), lang, rng_seed)
     }
 
+    /// Returns true if `event_id` is a `Play_*` event whose target graph contains
+    /// any looping wave (`CPCWavResData.looping == true`). Used so 3D looping
+    /// world emitters (`NIK_mGenSound` waterfalls, rivers, fires, cauldrons, acid)
+    /// are never permanently discarded on tick 1 when the player spawns far away.
+    pub fn is_looping_event(&self, event_id: u32) -> bool {
+        let Some(ev) = self.events.get(&event_id) else {
+            return false;
+        };
+        if ev.action != EventAction::Play {
+            return false;
+        }
+        self.target_has_loop(ev.target, 0)
+    }
+
+    fn target_has_loop(&self, target: Uuid, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if let Some(wav) = self.wavs.get(&target) {
+            return wav.looping;
+        }
+        if let Some(rnd) = self.randoms.get(&target) {
+            return rnd.entries.iter().any(|&(_, child)| self.target_has_loop(child, depth + 1));
+        }
+        if let Some(sw) = self.switches.get(&target) {
+            return sw.entries.iter().any(|&(_, child)| self.target_has_loop(child, depth + 1));
+        }
+        if let Some(prog) = self.programs.get(&target) {
+            return prog.deps.iter().any(|&dep| self.target_has_loop(dep, depth + 1));
+        }
+        false
+    }
+
     fn resolve_with_switch(&self, event_id: u32, switch_key: Option<u32>, lang: LangTag, rng_seed: u64) -> Option<ResolvedSound> {
         let ev = self.events.get(&event_id)?;
         if ev.action != EventAction::Play {
@@ -440,7 +533,19 @@ impl SoundBank {
         }
         let is_program = self.programs.contains_key(&ev.target);
         let mut segments = Vec::new();
-        self.collect_target(ev.target, switch_key, lang, rng_seed, 0, &mut segments);
+        let mut one_shot = false;
+        let mut loop_start_idx = 0usize;
+        self.collect_target(
+            ev.target,
+            switch_key,
+            lang,
+            rng_seed,
+            0.0,
+            0,
+            &mut segments,
+            &mut one_shot,
+            &mut loop_start_idx,
+        );
         if segments.is_empty() {
             return None;
         }
@@ -449,11 +554,25 @@ impl SoundBank {
             event_name: ev.name.clone(),
             target_uuid: ev.target,
             is_program,
+            one_shot,
+            loop_start_idx,
             segments,
         })
     }
 
-    fn collect_target(&self, target: Uuid, switch_key: Option<u32>, lang: LangTag, rng_seed: u64, depth: u8, out: &mut Vec<ResolvedSegment>) {
+    #[allow(clippy::too_many_arguments)]
+    fn collect_target(
+        &self,
+        target: Uuid,
+        switch_key: Option<u32>,
+        lang: LangTag,
+        rng_seed: u64,
+        extra_gain_db: f32,
+        depth: u8,
+        out: &mut Vec<ResolvedSegment>,
+        one_shot: &mut bool,
+        loop_start_idx: &mut usize,
+    ) {
         if depth > 8 {
             return;
         }
@@ -465,7 +584,7 @@ impl SoundBank {
                 .or_else(|| self.waves.get(&wav.default_wave))
                 .or_else(|| wav.localized_waves.iter().find_map(|(_, k)| self.waves.get(k)));
             if let Some(wave) = wave {
-                let gain_db = wav.gain_db + wave.gain_db;
+                let gain_db = wav.gain_db + wave.gain_db + extra_gain_db;
                 let gain_linear = db_to_linear(gain_db);
                 out.push(ResolvedSegment {
                     wav_uuid: wav.uuid,
@@ -505,7 +624,18 @@ impl SoundBank {
             } else {
                 rnd.entries[(rng_seed as usize) % rnd.entries.len()].1
             };
-            self.collect_target(chosen, switch_key, lang, rng_seed.wrapping_add(1), depth + 1, out);
+            let rnd_gain = if rnd.gain_db.is_finite() { rnd.gain_db } else { 0.0 };
+            self.collect_target(
+                chosen,
+                switch_key,
+                lang,
+                rng_seed.wrapping_add(1),
+                extra_gain_db + rnd_gain,
+                depth + 1,
+                out,
+                one_shot,
+                loop_start_idx,
+            );
             return;
         }
         if let Some(sw) = self.switches.get(&target) {
@@ -517,18 +647,56 @@ impl SoundBank {
                 .or_else(|| sw.entries.iter().find(|&&(k, _)| k == 0))
                 .or_else(|| sw.entries.first());
             if let Some(&(_, child)) = chosen {
-                self.collect_target(child, switch_key, lang, rng_seed.wrapping_add(1), depth + 1, out);
+                self.collect_target(
+                    child,
+                    switch_key,
+                    lang,
+                    rng_seed.wrapping_add(1),
+                    extra_gain_db,
+                    depth + 1,
+                    out,
+                    one_shot,
+                    loop_start_idx,
+                );
             }
             return;
         }
         if let Some(prog) = self.programs.get(&target) {
             let start = out.len();
             for (i, &dep) in prog.deps.iter().enumerate() {
-                self.collect_target(dep, switch_key, lang, rng_seed.wrapping_add(i as u64 + 1), depth + 1, out);
+                self.collect_target(
+                    dep,
+                    switch_key,
+                    lang,
+                    rng_seed.wrapping_add(i as u64 + 1),
+                    extra_gain_db,
+                    depth + 1,
+                    out,
+                    one_shot,
+                    loop_start_idx,
+                );
             }
-            // DARE music programs list outro segments (`*_Ou`, `*_Outro`) alongside
-            // loop segments in directory order; drop outros from continuous playback
-            // whenever non-outro segments are present so loops don't abruptly end mid-cycle.
+            // 1. Cutscene cues (`Play_MVt_Wd50_Cine01/02`, `Play_MVt_RXKn_01..04Cine`,
+            //    `Play_MVt_Con_01ExploInBC/CD/D`, `Play_MVt_Rm_01PowerGlove`) use DARE's
+            //    2.51s `Silence_Stereo` wave as a one-shot end sentinel. Strip it when real
+            //    audio segments are present and flag `one_shot` so the cue plays once cleanly
+            //    without leading/trailing silence gaps or infinite looping.
+            if out[start..].iter().any(|s| is_silence_sentinel(&s.wav_name)) {
+                *one_shot = true;
+                if out[start..].iter().any(|s| !is_silence_sentinel(&s.wav_name)) {
+                    let mut idx = start;
+                    while idx < out.len() {
+                        if is_silence_sentinel(&out[idx].wav_name) {
+                            out.remove(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+            // 2. DARE music programs list outro segments (`*_Ou`, `*_Outro`, `*_Ou2`) alongside
+            //    loop segments in directory order; drop outros from continuous playback
+            //    whenever non-outro segments are present so loops don't abruptly end mid-cycle.
             if out.len() > start + 1 {
                 let has_non_outro = out[start..].iter().any(|s| !is_outro_segment(&s.wav_name));
                 if has_non_outro {
@@ -542,13 +710,50 @@ impl SoundBank {
                     }
                 }
             }
+            // 3. Several DARE music programs store their `*_In` intro segment at the end of
+            //    the directory dependency list (`Play_MLt_Sea10`, `Play_MSt_SwRz_01Explo`,
+            //    `Play_MSt_SwBg_01Explo_In`, `Play_MKt_LepKn_01Statue`, `Play_MCt_Phi_02Meet`,
+            //    `Play_MIt_Con_*`). Move intros to the front (stable partition) and record
+            //    `loop_start_idx` so the intro plays once and subsequent loop cycles wrap
+            //    straight into the main body.
+            if out.len() > start + 1 {
+                let intro_count = out[start..].iter().filter(|s| is_intro_segment(&s.wav_name)).count();
+                if intro_count > 0 && intro_count < out.len() - start {
+                    let mut intros = Vec::with_capacity(intro_count);
+                    let mut body = Vec::with_capacity(out.len() - start - intro_count);
+                    for seg in out.drain(start..) {
+                        if is_intro_segment(&seg.wav_name) {
+                            intros.push(seg);
+                        } else {
+                            body.push(seg);
+                        }
+                    }
+                    out.extend(intros);
+                    out.extend(body);
+                    if start == 0 {
+                        *loop_start_idx = intro_count;
+                    }
+                }
+            }
         }
     }
 }
 
+fn is_silence_sentinel(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Silence_Stereo")
+}
+
+fn is_intro_segment(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("_in") || lower.contains("_in_")
+}
+
 fn is_outro_segment(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with("_ou") || lower.ends_with("_outro") || lower.contains("_ou_")
+    lower.ends_with("_ou")
+        || lower.ends_with("_ou2")
+        || lower.ends_with("_outro")
+        || lower.contains("_ou_")
 }
 
 fn db_to_linear(db: f32) -> f32 {
@@ -714,7 +919,8 @@ fn parse_random_res(rec: &[u8]) -> Result<RandomRes> {
     skip_class_header(&mut r)?;
     let uuid = (r.u32()?, r.u32()?);
     let _ver = r.u32()?;
-    let flags = r.u32()?;
+    let raw_gain_db = read_f32(&mut r)?;
+    let gain_db = if raw_gain_db.is_finite() { raw_gain_db } else { 0.0 };
     let empty_weight = read_f32(&mut r)?;
     let count = r.u32()? as usize;
     let mut entries = Vec::with_capacity(count);
@@ -723,7 +929,7 @@ fn parse_random_res(rec: &[u8]) -> Result<RandomRes> {
         let target = (r.u32()?, r.u32()?);
         entries.push((weight, target));
     }
-    Ok(RandomRes { uuid, flags, empty_weight, entries })
+    Ok(RandomRes { uuid, gain_db, empty_weight, entries })
 }
 
 fn parse_switch_res(rec: &[u8]) -> Result<SwitchRes> {
@@ -1080,16 +1286,28 @@ fn find_sound_dir(data_dir: &Path) -> Option<PathBuf> {
 }
 
 fn find_hxc(sound_dir: &Path, stem: &str) -> Option<PathBuf> {
+    find_all_hxc(sound_dir, stem).into_iter().next()
+}
+
+fn find_all_hxc(sound_dir: &Path, stem: &str) -> Vec<PathBuf> {
     let target = format!("{stem}.HXC");
+    let mut out = Vec::new();
     if let Some(p) = find_ci_file(sound_dir, &target) {
-        return Some(p);
+        out.push(p);
     }
     if let Some(trans) = find_ci_entry(sound_dir, "trans").filter(|p| p.is_dir()) {
         if let Some(p) = find_ci_file(&trans, &target) {
-            return Some(p);
+            out.push(p);
         }
     }
-    None
+    out
+}
+
+fn hxc_label(sound_dir: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(sound_dir) {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string()
 }
 
 #[cfg(test)]
@@ -1276,5 +1494,72 @@ mod tests {
         assert!(walk_w.segments[0].wav_name.contains("Water"), "got {}", walk_w.segments[0].wav_name);
         assert!(run_w.segments[0].wav_name.contains("Water"), "got {}", run_w.segments[0].wav_name);
         assert!(land_w.segments[0].wav_name.contains("Water"), "got {}", land_w.segments[0].wav_name);
+    }
+
+    #[test]
+    fn trans_banks_program_intros_silence_sentinels_random_gain_and_semaphores() {
+        let Some(data_dir) = crate::install::guess() else { return };
+
+        // 1. Transition companion banks (`trans/SWAMP_60.HXC`, `trans/SWAMP_83.HXC`) load alongside main banks.
+        let swamp60 = SoundBank::load_for_level(&data_dir, "swamp_60").expect("load swamp_60");
+        assert!(swamp60.events.contains_key(&0x000a_0086), "trans/SWAMP_60 Play_MSt_Bg_01Speech_Ou2 must load");
+        assert!(swamp60.jingle_event_ids().contains(&0x000a_0086), "_Ou2 outro must classify as one-shot jingle");
+
+        let swamp83 = SoundBank::load_for_level(&data_dir, "swamp_83").expect("load swamp_83");
+        for id in [0x000a_0040u32, 0x000a_0041, 0x000a_007c] {
+            assert!(swamp83.events.contains_key(&id), "trans/SWAMP_83 event {id:#x} must load");
+        }
+
+        // 2. `CProgramResData` with `Silence_Stereo` sentinel strips silence and flags `one_shot`.
+        let intro20 = SoundBank::load_for_level(&data_dir, "intro_20").expect("load intro_20");
+        let explo_bc = intro20.resolve(0x005b_001a, LANG_EN, 1).expect("Play_MVt_Con_01ExploInBC");
+        assert!(explo_bc.one_shot, "Silence_Stereo cutscene cue must be one_shot");
+        assert!(!explo_bc.segments.iter().any(|s| s.wav_name.eq_ignore_ascii_case("Silence_Stereo")));
+        assert!(!intro20.jingle_event_ids().contains(&0x005b_001a), "cutscene cues replace music rather than ducking as jingles");
+
+        let wood50 = SoundBank::load_for_level(&data_dir, "wood_50").expect("load wood_50");
+        let cine01 = wood50.resolve(0x004b_0017, LANG_EN, 1).expect("Play_MVt_Wd50_Cine01");
+        assert!(cine01.one_shot);
+        assert_eq!(cine01.segments.len(), 1);
+        assert_eq!(cine01.segments[0].wav_name, "MV_Wd50_Cine01");
+
+        // 3. `CProgramResData` with out-of-order `*_In` intro reorders intro first and sets `loop_start_idx`.
+        let sea10 = SoundBank::load_for_level(&data_dir, "sea_10").expect("load sea_10");
+        let sea_theme = sea10.resolve(0x0045_0000, LANG_EN, 1).expect("Play_MLt_Sea10");
+        assert!(!sea_theme.one_shot);
+        assert!(sea_theme.segments[0].wav_name.ends_with("_In"), "intro must play first, got {:?}", sea_theme.segments[0].wav_name);
+        assert_eq!(sea_theme.loop_start_idx, 1, "loop must skip intro on repeat");
+
+        // 4. `Play_MJt_Plum_01Win/Lose` classify as jingles rather than looping music.
+        let fixe = SoundBank::load_for_level(&data_dir, "wood_10").expect("load wood_10");
+        let jingles = fixe.jingle_event_ids();
+        for id in [0x003b_0029u32, 0x003b_002a, 0x003b_0047, 0x003b_0048] {
+            if fixe.events.contains_key(&id) {
+                assert!(jingles.contains(&id), "Play_MJt_* event {id:#x} must be a jingle");
+            }
+        }
+
+        // 5. `CRandomResData` container `gain_db` (-3.03 dB) attenuates resolved segments.
+        let has_attenuated_rnd = fixe.randoms.values().any(|r| r.gain_db < -2.5 && r.gain_db > -3.5);
+        assert!(has_attenuated_rnd, "expected -3.03 dB CRandomResData records in FIXE/wood_10");
+        for ev in fixe.events.values() {
+            if let Some(rnd) = fixe.randoms.get(&ev.target) {
+                if rnd.gain_db < -2.5 {
+                    if let Some(res) = fixe.resolve(ev.uuid.1, LANG_EN, 7) {
+                        let wav = &fixe.wavs[&res.segments[0].wav_uuid];
+                        let base = db_to_linear(wav.gain_db + res.segments[0].wave.gain_db);
+                        assert!(res.segments[0].gain_linear < base * 0.75, "expected -3 dB gain reduction on {}", ev.name);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 6. `is_looping_event` and `semaphore_id` reflect real DARE metadata.
+        assert!(fixe.is_looping_event(0x000b_0000), "Play_RSb_Helico01 is looping");
+        assert!(!fixe.is_looping_event(0x0055_0015), "Play_OI_Diamond01 is one-shot");
+        assert_eq!(fixe.event(0x000b_0000).and_then(|e| e.semaphore_id()), Some(8));
+        assert_eq!(fixe.event(0x000d_0006).and_then(|e| e.semaphore_id()), Some(7));
+        assert_eq!(fixe.event(0x000d_0009).and_then(|e| e.semaphore_id()), Some(7));
     }
 }

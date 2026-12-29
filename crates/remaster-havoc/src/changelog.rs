@@ -47,6 +47,43 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.12.0",
+        title: "Optical Heat Haze, Climbing & Audio Overhauls, Fire Jets & Adaptive Theme",
+        date: "2026-12-29",
+        summary: "Adds physical 3D depth-tested optical heat haze for factory molten lava & pours, directional fire jets, and Shock Rocket exhaust (flying & held); overhauls gamewide climbing physics, the audio engine, and full-res cinematic lens flares; fixes directional LaunchAGO(10010) fire/steam angles, false dry-stone water/acid splashes, and Razoff wrecking-ball shadows; and adds adaptive System/Light/Dark UI themes plus AppImageUpdate .zsync delta metadata.",
+        highlights: &[
+            "3D optical heat haze across factory molten lava & pours, directional flamethrowers, and Shock Rocket exhaust (both held/docked and flying).",
+            "Gamewide climbing physics overhaul (surface-tangent steering & flush attachment), complete audio engine overhaul (missing SFX & spam fixes), and full-res cinematic lens flares.",
+            "Fixed directional wall-mouth fire/steam angles, false dry-stone acid/water splashes (Knaar_30 & gamewide), Razoff wrecking-ball shadows, plus adaptive Light/Dark UI theme & AppImage .zsync updates.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Physical 3D Optical Heat Haze (heat_haze.rs, crystal.wgsl Mode 8): Seamless, depth-tested convective air refraction for all factory molten lava pools & pour streams (including SPO rising lava in Fact_22), active directional LaunchAGO(10010) fire jets (excluding white steam & dark smoke), and Shock Rocket exhaust plumes both docked on Rayman's hand and streaming a boosted afterburner wake in flight.",
+                    "Adaptive System / Light / Dark UI Theme (ui/theme.rs, settings.rs, recomplauncher.json): Follows OS theme preference and defaults to Light mode when unspecified, with an instant switcher in Display Settings.",
+                    "AppImageUpdate Delta Updates (packaging/package-appimage.sh): Embeds gh-releases-zsync update info via appimagetool -u and publishes matching .AppImage.zsync files with every release.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Full-Resolution Cinematic Lens Flares (flame.wgsl, flame.rs): Crisp optical star bursts, subtle anamorphic streaks, and chromatic aperture ghosts replacing chunky low-res flare artifacts.",
+                    "Gamewide Climbing Physics Overhaul (r3-sim): Flush attachment, convex corner hugging, and surface-tangent left/right steering across every climbable wall in the campaign.",
+                    "Complete Audio Engine Overhaul (audio.rs, r3-data, r3-sim): Restores missing gem & suit-expiration SFX, eliminates runaway Teensie cage & Knaaren banter spam, honors RandRes empty-weight silence & semaphores, and protects 2D HUD SFX from voice eviction.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Fixed LaunchAGO(10010) directional fire, steam, and smoke emitter angles to match Rayman3.exe so wall-mouth flamethrowers (Knaar_30) and factory jets shoot straight out of their nozzles.",
+                    "Fixed false water/acid splashes when landing on dry stone over buried liquid sheets (Knaar_30 & gamewide) while keeping open pools, shallow ponds (Intro_10), and deadly swamp/acid hazards splashing cleanly.",
+                    "Fixed missing shadows on Count Razoff's wrecking ball and moving dungeon SPOs (light_pass.rs, shadow_map.rs, razoff_ball.rs).",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.11.0",
         title: "25 Remastered Gear, Gunships, Machines & VFX + Async Startup",
         date: "2026-12-29",

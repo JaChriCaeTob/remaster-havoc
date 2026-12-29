@@ -63,6 +63,26 @@ pub struct SubAnim {
     pub cycle: u32,
 }
 
+/// Exact `Rayman3.exe` (`0x46e3c0..0x46e6d3`) per-cycle trigger check for an
+/// [`AnimEvent`] sound:
+/// - byte 2 (`b2`): initial skip count (`0xFF` = fire on exit only;
+///   `0..=254` = skip first `b2` cycles before first trigger).
+/// - byte 3 (`b3`): post-fire reload (`0xFF` = fire once at `ev.frame` on
+///   cycle `b2` and never again; `0..=254` = fire every `b3 + 1` cycles).
+#[inline]
+fn should_fire_anim_sound_on_cycle(kind: u32, cycle: u32) -> bool {
+    let b2 = (kind >> 16) & 0xFF;
+    let b3 = (kind >> 24) & 0xFF;
+    if b2 == 0xFF {
+        return false;
+    }
+    if b3 == 0xFF {
+        cycle == b2
+    } else {
+        cycle >= b2 && (cycle - b2) % (b3 + 1) == 0
+    }
+}
+
 impl World {
     /// The sub-animations of an actor's family.
     pub(crate) fn sub_infos(&self, a: ActorId) -> Option<&Arc<[SubAnimInfo]>> {
@@ -73,17 +93,29 @@ impl World {
         self.sub_infos(a)?.get(index as usize)
     }
 
-    /// Fires on-enter (`enter = true`) or on-exit (`enter = false`) sound events
-    /// attached to sub-animation `index` of actor `a`'s family (e.g.
-    /// `Play_RFb_FistLoaded01` looping charge hum on enter, and
-    /// `Stop_RFr_FistLoading01` / `Stop_RFb_FistLoaded01` on exit).
+    /// Fires on-enter (`enter = true`, only for 0-speed static sub-animations
+    /// whose frames never advance) or on-exit (`enter = false`, `b2 == 0xFF`)
+    /// sound events attached to sub-animation `index` of actor `a`'s family
+    /// (e.g. `Stop_RFr_FistLoading01` / `Stop_RFb_FistLoaded01` on exit).
+    /// Moving sub-animations fire all non-exit sound events (including
+    /// `b3 == 0xFF` one-shots) when their authored `ev.frame` is crossed in
+    /// [`Self::advance_sub_animations`], matching `Rayman3.exe` `0x46e420..0x46e6d3`.
     pub(crate) fn emit_sub_anim_edge_sounds(&mut self, a: ActorId, index: u32, enter: bool) {
         let events: Vec<(u32, i16)> = self
             .sub_info(a, index)
             .map(|info| {
+                if enter && info.speed > 0.0 {
+                    return Vec::new();
+                }
                 info.events
                     .iter()
-                    .filter(|e| if enter { e.is_on_enter() } else { e.is_on_exit() })
+                    .filter(|e| {
+                        if enter {
+                            e.frame == 0 && should_fire_anim_sound_on_cycle(e.kind, 0)
+                        } else {
+                            e.is_on_exit()
+                        }
+                    })
                     .filter_map(|e| e.sound_event().map(|code| (code, e.channel)))
                     .collect()
             })
@@ -123,18 +155,19 @@ impl World {
                 let cycle = s.cycle;
                 for e in info.events.iter() {
                     let f = e.frame as f32;
-                    let passed = (from <= f && f < to.min(info.frames)) || (wrapped && f < to - info.frames);
-                    if passed {
+                    let passed_cur = from <= f && f < to.min(info.frames);
+                    let passed_wrap = wrapped && f < to - info.frames;
+                    if passed_cur || passed_wrap {
                         if let Some(n) = e.user_event() {
                             actor.user_events |= 1 << n;
                             actor.user_event_channels[n as usize] = e.channel;
                         }
-                        if !e.is_on_exit() && !e.is_on_enter() {
-                            if let Some(code) = e.sound_event() {
-                                let interval = e.repeat_interval();
-                                if interval <= 1 || cycle % interval == 0 {
-                                    sub_sounds.push((code, e.channel));
-                                }
+                        if let Some(code) = e.sound_event() {
+                            if passed_cur && should_fire_anim_sound_on_cycle(e.kind, cycle) {
+                                sub_sounds.push((code, e.channel));
+                            }
+                            if passed_wrap && should_fire_anim_sound_on_cycle(e.kind, cycle.wrapping_add(1)) {
+                                sub_sounds.push((code, e.channel));
                             }
                         }
                     }
@@ -266,5 +299,47 @@ impl World {
         }
         self.emit_sub_anim_edge_sounds(me, index, true);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anim_sound_cycle_semantics_match_rayman3_exe() {
+        // b2=0, b3=0 -> every cycle
+        assert!(should_fire_anim_sound_on_cycle(0x0000_0000, 0));
+        assert!(should_fire_anim_sound_on_cycle(0x0000_0000, 1));
+        assert!(should_fire_anim_sound_on_cycle(0x0000_0000, 2));
+
+        // b2=0, b3=1 -> every 2 cycles (period = b3 + 1 = 2)
+        assert!(should_fire_anim_sound_on_cycle(0x0100_0000, 0));
+        assert!(!should_fire_anim_sound_on_cycle(0x0100_0000, 1));
+        assert!(should_fire_anim_sound_on_cycle(0x0100_0000, 2));
+        assert!(!should_fire_anim_sound_on_cycle(0x0100_0000, 3));
+
+        // b2=0, b3=3 -> every 4 cycles (e.g. Hrolk.sub0/1, Play_PVr_Mouse01)
+        assert!(should_fire_anim_sound_on_cycle(0x0300_0000, 0));
+        assert!(!should_fire_anim_sound_on_cycle(0x0300_0000, 3));
+        assert!(should_fire_anim_sound_on_cycle(0x0300_0000, 4));
+
+        // b2=2, b3=7 -> skip cycles 0..1, fire on 2, 10, 18
+        assert!(!should_fire_anim_sound_on_cycle(0x0702_0200, 0));
+        assert!(!should_fire_anim_sound_on_cycle(0x0702_0200, 1));
+        assert!(should_fire_anim_sound_on_cycle(0x0702_0200, 2));
+        assert!(!should_fire_anim_sound_on_cycle(0x0702_0200, 9));
+        assert!(should_fire_anim_sound_on_cycle(0x0702_0200, 10));
+
+        // b3=0xFF -> fire ONCE on cycle b2 only
+        assert!(should_fire_anim_sound_on_cycle(0xFF00_0000, 0));
+        assert!(!should_fire_anim_sound_on_cycle(0xFF00_0000, 1));
+        assert!(!should_fire_anim_sound_on_cycle(0xFF07_0000, 6));
+        assert!(should_fire_anim_sound_on_cycle(0xFF07_0000, 7));
+        assert!(!should_fire_anim_sound_on_cycle(0xFF07_0000, 8));
+
+        // b2=0xFF -> exit only, never during frame playback
+        assert!(!should_fire_anim_sound_on_cycle(0x00FF_0000, 0));
+        assert!(!should_fire_anim_sound_on_cycle(0xFFFF_0000, 0));
     }
 }

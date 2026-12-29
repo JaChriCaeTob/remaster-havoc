@@ -199,6 +199,10 @@ struct App {
     next_frame_deadline: Option<std::time::Instant>,
     /// Recomp Achievements IPC channel + standalone local tracker & toasts.
     achievements: achievements::Achievements,
+    /// Last OS theme reported by `winit::window::Window::theme()` / `WindowEvent::ThemeChanged`.
+    winit_theme: Option<winit::window::Theme>,
+    /// Last resolved dark/light UI theme applied to `egui::Context`.
+    applied_dark_theme: Option<bool>,
 }
 
 impl App {
@@ -381,6 +385,13 @@ impl App {
                 }
                 "--fps" => settings.display.show_fps = true,
                 "--no-fps" => settings.display.show_fps = false,
+                "--theme" => {
+                    if let Some(m) = args.next().as_deref().and_then(settings::ThemeMode::from_cli) {
+                        settings.display.theme = m;
+                    } else {
+                        log::warn!("--theme wants system|light|dark");
+                    }
+                }
                 "--era-transition" => {
                     dev.era_transition = args.next().and_then(|s| s.parse::<f32>().ok()).map(|t| t.clamp(0.0, 1.0));
                 }
@@ -420,10 +431,24 @@ impl App {
             fps: fps::FpsCounter::new(),
             next_frame_deadline: None,
             achievements,
+            winit_theme: None,
+            applied_dark_theme: None,
+        }
+    }
+
+    fn sync_ui_theme(&mut self) {
+        let dark = ui::theme::resolve_dark_mode(self.settings.display.theme, self.winit_theme);
+        if self.applied_dark_theme != Some(dark) {
+            if let Some(r) = &self.running {
+                ui::theme::apply_theme(&r.egui, dark);
+                r.window.request_redraw();
+            }
+            self.applied_dark_theme = Some(dark);
         }
     }
 
     fn apply_display(&mut self) {
+        self.sync_ui_theme();
         let Some(r) = &mut self.running else { return };
         r.gpu.set_vsync(self.settings.display.vsync);
         let want_fullscreen = self.settings.display.fullscreen;
@@ -630,6 +655,12 @@ impl App {
         }
         if view_settings_changed {
             self.settings.save();
+            let dark = ui::theme::resolve_dark_mode(self.settings.display.theme, self.winit_theme);
+            if self.applied_dark_theme != Some(dark) {
+                ui::theme::apply_theme(&r.egui, dark);
+                r.window.request_redraw();
+                self.applied_dark_theme = Some(dark);
+            }
             r.gpu.set_vsync(self.settings.display.vsync);
             let want_fullscreen = self.settings.display.fullscreen;
             if r.window.fullscreen().is_some() != want_fullscreen {
@@ -798,7 +829,9 @@ impl App {
                 None
             };
             // the UI goes over the level, when one was drawn
-            let load = if scene.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
+            let dark_ui = self.applied_dark_theme.unwrap_or_else(ui::theme::is_dark);
+            let clear = ui::theme::clear_color(dark_ui, r.gpu.config.format.is_srgb());
+            let load = if scene.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(clear) };
             {
                 let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ui"),
@@ -1239,7 +1272,16 @@ impl ApplicationHandler for App {
             }
         };
         let egui = egui::Context::default();
-        ui::theme::install_style(&egui);
+        self.winit_theme = window.theme();
+        let dark_ui = ui::theme::resolve_dark_mode(self.settings.display.theme, self.winit_theme);
+        ui::theme::apply_theme(&egui, dark_ui);
+        self.applied_dark_theme = Some(dark_ui);
+        log::info!(
+            "UI theme: {} (setting={:?}, os={:?})",
+            if dark_ui { "dark" } else { "light" },
+            self.settings.display.theme,
+            self.winit_theme
+        );
         egui.set_zoom_factor(self.settings.display.ui_scale);
         let egui_input = egui_winit::State::new(
             egui.clone(),
@@ -1275,6 +1317,15 @@ impl ApplicationHandler for App {
             WindowEvent::Resized(size) => {
                 r.gpu.resize(size.width, size.height);
                 r.window.request_redraw();
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                self.winit_theme = Some(theme);
+                let dark = ui::theme::resolve_dark_mode(self.settings.display.theme, self.winit_theme);
+                if self.applied_dark_theme != Some(dark) {
+                    ui::theme::apply_theme(&r.egui, dark);
+                    r.window.request_redraw();
+                    self.applied_dark_theme = Some(dark);
+                }
             }
             WindowEvent::Focused(false) => {
                 // Release cursor lock cleanly on Alt+Tab so refocus re-acquires it reliably across OSes.

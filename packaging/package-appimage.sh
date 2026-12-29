@@ -6,6 +6,7 @@
 #   - Bundles non-base XKB/X11 runtime fallback libraries (loaded only when missing on host)
 #   - Ships freedesktop .desktop, 256x256 icon, and validated AppStream metainfo
 #   - Built on ubuntu-22.04 (glibc 2.35) in CI; zero proprietary game files included
+#   - Embeds AppImageUpdate zsync metadata (-u) and emits a matching .zsync sidecar
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,6 +15,8 @@ ARCH="$(uname -m)"
 SKIP_BUILD=0
 TARGET_TRIPLE=""
 CUSTOM_BIN=""
+EMBED_UPDATE_INFO=1
+REQUIRE_UPDATE_INFO=0
 
 usage() {
     cat <<'EOF'
@@ -23,6 +26,8 @@ Options:
   --skip-build             Use existing compiled release binary
   --target <TRIPLE>        Build/stage a specific Rust target triple (e.g. x86_64-unknown-linux-gnu)
   --binary <PATH>          Stage a prebuilt remaster-havoc binary from PATH (implies --skip-build)
+  --no-update-info         Skip embedding AppImageUpdate metadata and generating a .zsync file
+  --require-update-info    Fail if zsyncmake is missing or update info / .zsync cannot be created (used in CI)
   --help, -h               Show this help message
 EOF
 }
@@ -41,6 +46,15 @@ while [[ $# -gt 0 ]]; do
             CUSTOM_BIN="${2:-}"
             SKIP_BUILD=1
             shift 2
+            ;;
+        --no-update-info)
+            EMBED_UPDATE_INFO=0
+            shift
+            ;;
+        --require-update-info)
+            EMBED_UPDATE_INFO=1
+            REQUIRE_UPDATE_INFO=1
+            shift
             ;;
         --help|-h)
             usage
@@ -128,9 +142,27 @@ resolve_host_lib() {
 DIST_DIR="$REPO_ROOT/dist"
 APPDIR="$DIST_DIR/RemasterHavoc.AppDir"
 # AppImageHub naming convention: omit "linux" since all AppImages target Linux.
-OUT_APPIMAGE="$DIST_DIR/Remaster_Havoc-${VERSION}-${ARCH}.AppImage"
+OUT_BASENAME="Remaster_Havoc-${VERSION}-${ARCH}.AppImage"
+OUT_APPIMAGE="$DIST_DIR/$OUT_BASENAME"
+OUT_ZSYNC="${OUT_APPIMAGE}.zsync"
+# AppImageUpdate GitHub Releases zsync descriptor:
+# https://docs.appimage.org/packaging-guide/optional/updates.html#using-gh-releases-zsync
+UPDATE_INFO="gh-releases-zsync|JaChriCaeTob|remaster-havoc|latest|Remaster_Havoc-*-${ARCH}.AppImage.zsync"
 
-rm -rf "$APPDIR" "$OUT_APPIMAGE"
+if [[ "$EMBED_UPDATE_INFO" -eq 1 ]]; then
+    if ! command -v zsyncmake >/dev/null 2>&1; then
+        if [[ "$REQUIRE_UPDATE_INFO" -eq 1 ]]; then
+            echo "Error: zsyncmake is required for --require-update-info but was not found in PATH." >&2
+            echo "Install on Debian/Ubuntu: sudo apt-get install -y zsync" >&2
+            exit 1
+        fi
+        echo "Warning: zsyncmake not found; skipping AppImageUpdate metadata & .zsync generation." >&2
+        echo "Install zsync (e.g. 'sudo apt-get install -y zsync') or pass --no-update-info to silence." >&2
+        EMBED_UPDATE_INFO=0
+    fi
+fi
+
+rm -rf "$APPDIR" "$OUT_APPIMAGE" "$OUT_ZSYNC" "$REPO_ROOT/${OUT_BASENAME}.zsync"
 mkdir -p \
     "$APPDIR/usr/bin" \
     "$APPDIR/usr/lib/fallback" \
@@ -320,10 +352,56 @@ else
 fi
 
 echo "==> Packing $OUT_APPIMAGE..."
-ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream "$APPDIR" "$OUT_APPIMAGE"
+APPIMAGETOOL_ARGS=(--no-appstream)
+if [[ "$EMBED_UPDATE_INFO" -eq 1 ]]; then
+    echo "    Embedding AppImageUpdate info: $UPDATE_INFO"
+    APPIMAGETOOL_ARGS+=(-u "$UPDATE_INFO")
+fi
+# Run inside $DIST_DIR with a relative output filename so appimagetool always writes
+# the .zsync sidecar beside the AppImage with a clean relative URL (and never leaves
+# a stray .zsync in the repository root).
+(
+    cd "$DIST_DIR"
+    ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" "${APPIMAGETOOL_ARGS[@]}" "$APPDIR" "$OUT_BASENAME"
+)
 chmod 0755 "$OUT_APPIMAGE"
 rm -rf "$APPDIR"
+
+# Move or clean up any stray .zsync if an older appimagetool wrote it to repo root.
+if [[ -f "$REPO_ROOT/${OUT_BASENAME}.zsync" ]]; then
+    if [[ ! -f "$OUT_ZSYNC" ]]; then
+        mv "$REPO_ROOT/${OUT_BASENAME}.zsync" "$OUT_ZSYNC"
+    else
+        rm -f "$REPO_ROOT/${OUT_BASENAME}.zsync"
+    fi
+fi
+
+EMBEDDED_UPD_INFO=""
+if [[ "$EMBED_UPDATE_INFO" -eq 1 ]]; then
+    if [[ ! -s "$OUT_ZSYNC" ]]; then
+        echo "Error: expected non-empty zsync file at $OUT_ZSYNC after appimagetool -u." >&2
+        exit 1
+    fi
+    if command -v readelf >/dev/null 2>&1; then
+        EMBEDDED_UPD_INFO="$(readelf -p .upd_info "$OUT_APPIMAGE" 2>/dev/null | grep -F "$UPDATE_INFO" | sed 's/^[[:space:]]*\[[[:space:]]*[0-9a-fA-F]*\][[:space:]]*//' | head -n 1 || true)"
+    elif command -v objdump >/dev/null 2>&1; then
+        if objdump -s -j .upd_info "$OUT_APPIMAGE" 2>/dev/null | tr -d '\n' | grep -q "gh-releases-zsync"; then
+            EMBEDDED_UPD_INFO="$UPDATE_INFO"
+        fi
+    elif grep -a -q -F "$UPDATE_INFO" "$OUT_APPIMAGE" 2>/dev/null; then
+        EMBEDDED_UPD_INFO="$UPDATE_INFO"
+    fi
+
+    if [[ -z "$EMBEDDED_UPD_INFO" ]]; then
+        echo "Error: failed to verify embedded .upd_info section in $OUT_APPIMAGE." >&2
+        exit 1
+    fi
+fi
 
 echo ""
 echo "AppImage built successfully:"
 echo "  AppImage: $OUT_APPIMAGE ($(du -h "$OUT_APPIMAGE" | cut -f1))"
+if [[ "$EMBED_UPDATE_INFO" -eq 1 ]]; then
+    echo "  Zsync:    $OUT_ZSYNC ($(du -h "$OUT_ZSYNC" | cut -f1))"
+    echo "  UpdInfo:  $EMBEDDED_UPD_INFO"
+fi

@@ -1056,51 +1056,80 @@ fn fs_beam(in: BeamVertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(accum, front_reverse_z(ro, rd, t_near, t_far));
 }
 
-// ---- Subtle Colored Depth-Occluded Lens Flares -----------------------------
+// ---- Cinematic Full-Resolution Depth-Occluded Optical Lens Flares ----------
 // Replaces legacy flat glare/halo billboards (`wood_eclat`, `sfx/lens_ad`,
-// `lep_glow`, `eclat*_spritegen`) with subtle, light-source-colored optical
-// flares snapped cleanly to the actual lamp/flame/point-light and smoothly
-// occluded against scene geometry via 5-tap `half_depth` sampling.
+// `lep_glow`, `eclat*_spritegen`, `lan_light00/01`, `mar_lucarn_light`) with
+// native-resolution physically motivated optical glare:
+//   - Quad 0: Inverse-power Mie atmospheric veil + delicate chromatically
+//     dispersed 6-blade iris diffraction shimmer + refined thin anamorphic sheen
+//   - Quads 1..3 (strong on-screen off-axis lights only, NEVER small candles):
+//     3 soft-focus, feathered cinema bokeh reflections (rounded hexagonal iris
+//     bokeh, anti-reflective coating crescent wash, near-axis chromatic micro-glint)
+//     — zero hard wireframe soap-bubble rings!
+//   - Smooth 9-tap Gaussian `half_depth` occlusion (never clamps off-screen edges).
 
 struct FlareVertexIn {
     // xyz = world light center, w = world radius scale
     @location(0) pos_radius: vec4<f32>,
     // rgb = linear light source tint, a = intensity multiplier
     @location(1) color_intensity: vec4<f32>,
+    // x = ghost strength (0 for candles), y = anamorphic streak strength, z = deterministic seed, w = unused
+    @location(2) optical_params: vec4<f32>,
 };
 
 struct FlareVertexOut {
     @builtin(position) clip: vec4<f32>,
-    // local quad coords in [-1, 1]^2 (stretched horizontally for anamorphic streak)
+    // local quad coords in [-1, 1]^2
     @location(0) uv: vec2<f32>,
-    // xy = projected light center in half-res pixel coords, z = light reverse-Z depth, w = quad kind (0 = core/streak, 1 = ghost)
+    // xy = projected light center in half-res pixel coords, z = light reverse-Z depth, w = quad kind (0=main, 1..3=bokeh ghosts)
     @location(1) center_depth_kind: vec4<f32>,
-    // rgb = light color, a = effective intensity (attenuated by distance & screen edge)
+    // rgb = light color, a = effective intensity (distance + edge + fog attenuated)
     @location(2) color_alpha: vec4<f32>,
+    // xy = normalized optical axis direction (from screen center toward light), z = anamorphic strength, w = seed
+    @location(3) axis_anam_seed: vec4<f32>,
 };
+
+fn flare_hex_dist(p: vec2<f32>) -> f32 {
+    let q = abs(p);
+    // Smoothly rounded 6-blade cinema aperture iris distance
+    let h = max(q.x * 0.8660254 + q.y * 0.5, q.y);
+    return mix(length(p), h, 0.58);
+}
 
 @vertex
 fn vs_flare(in: FlareVertexIn, @builtin(vertex_index) vid: u32) -> FlareVertexOut {
     var out: FlareVertexOut;
+    out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(0.0);
+    out.center_depth_kind = vec4<f32>(0.0);
+    out.color_alpha = vec4<f32>(0.0);
+    out.axis_anam_seed = vec4<f32>(0.0);
+
     let clip_c = camera.view_proj * vec4<f32>(in.pos_radius.xyz, 1.0);
-    if (clip_c.w <= 0.15) {
-        out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-        out.uv = vec2<f32>(0.0);
-        out.center_depth_kind = vec4<f32>(0.0);
-        out.color_alpha = vec4<f32>(0.0);
+    if (clip_c.w <= 0.20) {
         return out;
     }
     let ndc = clip_c.xyz / clip_c.w;
-    if (abs(ndc.x) > 1.25 || abs(ndc.y) > 1.25 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        out.clip = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-        out.uv = vec2<f32>(0.0);
-        out.center_depth_kind = vec4<f32>(0.0);
-        out.color_alpha = vec4<f32>(0.0);
+    // Strict screen-bounds reject so off-screen lights NEVER clamp edge depth or leak artifacts!
+    if (abs(ndc.x) > 1.04 || abs(ndc.y) > 1.04 || ndc.z <= 0.0 || ndc.z >= 1.0) {
         return out;
     }
 
-    let is_ghost = vid >= 6u;
+    let quad_idx = vid / 6u;
     let qid = vid % 6u;
+    let ghost_strength = in.optical_params.x;
+    let anamorphic = in.optical_params.y;
+    let seed = in.optical_params.z;
+
+    let edge_max = max(abs(ndc.x), abs(ndc.y));
+    let axis_len = length(ndc.xy);
+    if (quad_idx > 0u) {
+        // Collapse ghost quads to zero-area immediately for candles, near-center lights, or near-edge lights!
+        if (ghost_strength <= 0.005 || edge_max >= 0.94 || axis_len <= 0.06) {
+            return out;
+        }
+    }
+
     var corner = vec2<f32>(-1.0, -1.0);
     if (qid == 1u) { corner = vec2<f32>(1.0, -1.0); }
     else if (qid == 2u) { corner = vec2<f32>(1.0, 1.0); }
@@ -1108,121 +1137,198 @@ fn vs_flare(in: FlareVertexIn, @builtin(vertex_index) vid: u32) -> FlareVertexOu
     else if (qid == 4u) { corner = vec2<f32>(1.0, 1.0); }
     else if (qid == 5u) { corner = vec2<f32>(-1.0, 1.0); }
 
-    // Pull the depth-occlusion test point slightly toward the camera (onto the front
-    // glass surface of a lantern/lamp) so a lens flare centered inside a lantern never
-    // self-occludes against its own fixture, while branches, walls, and Rayman in front
-    // still smoothly occlude it!
+    // Scale occlusion probe to clear the fixture's own housing/globe while still
+    // smoothly occluding behind walls, statues, cliffs, branches, and Rayman:
+    //   candles (r~1.1) -> ~0.62m, chain lamps (r~1.65) -> ~0.92m, giant lanterns (r~3.2) -> ~1.80m.
     let to_eye = camera.eye.xyz - in.pos_radius.xyz;
     let dist = length(to_eye);
     let view_dir = to_eye / max(dist, 1e-4);
-    let pull = min(dist * 0.35, max(in.pos_radius.w * 0.58, 1.45));
+    let pull = min(dist * 0.30, clamp(in.pos_radius.w * 0.56, 0.42, 1.85));
     let probe_clip = camera.view_proj * vec4<f32>(in.pos_radius.xyz + view_dir * pull, 1.0);
     let probe_z = clamp(probe_clip.z / max(probe_clip.w, 0.05), 0.0, 1.0);
 
     let aspect = max(flame_scene.screen.x / max(flame_scene.screen.y, 1.0), 0.5);
-    // Perspective-aware subtle screen size clamped so flares stay delicate at every range.
-    let base_ndc = clamp((in.pos_radius.w * 0.46) / max(dist, 2.5), 0.055, 0.27);
-    let edge_fade = smoothstep(1.22, 0.78, max(abs(ndc.x), abs(ndc.y)));
-    let dist_fade = smoothstep(140.0, 22.0, dist) * smoothstep(0.9, 3.0, dist);
+    // Perspective-accurate delicate scale (shrinks naturally at distance — never a giant far-off sticker).
+    let base_ndc = clamp((in.pos_radius.w * 0.42) / max(dist, 2.2), 0.022, 0.24);
+    let edge_fade = smoothstep(1.04, 0.78, edge_max);
+    let dist_fade = smoothstep(130.0, 18.0, dist) * smoothstep(0.85, 2.6, dist);
     let fog = fog_amount(dist);
-    let alpha = in.color_intensity.a * edge_fade * dist_fade * (1.0 - fog * 0.80);
+    var alpha = in.color_intensity.a * edge_fade * dist_fade * (1.0 - fog * 0.82);
 
     var center_ndc = ndc.xy;
-    var half_ext = vec2<f32>(base_ndc * 2.85 / aspect, base_ndc * 1.25);
-    if (is_ghost) {
-        // Subtle optical ghost mirrored gently along the camera optical axis
-        center_ndc = -ndc.xy * 0.44;
-        half_ext = vec2<f32>(base_ndc * 0.96 / aspect, base_ndc * 0.96);
+    // Main quad stretches smoothly horizontally only when anamorphic sheen is active.
+    let stretch_x = mix(1.22, 2.45, clamp(anamorphic, 0.0, 1.0));
+    var half_ext = vec2<f32>(base_ndc * stretch_x / aspect, base_ndc * 1.15);
+
+    if (quad_idx > 0u) {
+        // Ghosts fade smoothly to zero near screen edges AND near optical center (natural lens physics).
+        let ghost_env = ghost_strength
+            * smoothstep(0.94, 0.56, edge_max)
+            * smoothstep(0.06, 0.38, axis_len);
+        alpha *= ghost_env;
+        if (quad_idx == 1u) {
+            // Soft warm rounded-hex iris bokeh on opposite side of optical axis
+            center_ndc = -ndc.xy * 0.34;
+            let r_g = base_ndc * 0.58;
+            half_ext = vec2<f32>(r_g / aspect, r_g);
+        } else if (quad_idx == 2u) {
+            // Broad, deeply defocused complementary anti-reflective coating wash
+            center_ndc = -ndc.xy * 0.74;
+            let r_g = base_ndc * 0.92;
+            half_ext = vec2<f32>(r_g / aspect, r_g);
+        } else {
+            // Delicate tight near-axis chromatic micro-glint
+            center_ndc = ndc.xy * 0.44;
+            let r_g = base_ndc * 0.36;
+            half_ext = vec2<f32>(r_g / aspect, r_g);
+        }
     }
 
     let half_px = vec2<f32>(
         (ndc.x * 0.5 + 0.5) * flame_scene.screen.z,
         (0.5 - ndc.y * 0.5) * flame_scene.screen.w,
     );
-    out.clip = vec4<f32>(center_ndc + corner * half_ext, ndc.z, 1.0);
+    let axis_dir = select(vec2<f32>(1.0, 0.0), ndc.xy / axis_len, axis_len > 1e-4);
+
+    out.clip = vec4<f32>(center_ndc + corner * half_ext, 0.5, 1.0);
     out.uv = corner;
-    out.center_depth_kind = vec4<f32>(half_px.x, half_px.y, probe_z, select(0.0, 1.0, is_ghost));
+    out.center_depth_kind = vec4<f32>(half_px.x, half_px.y, probe_z, f32(quad_idx));
     out.color_alpha = vec4<f32>(in.color_intensity.rgb, alpha);
+    out.axis_anam_seed = vec4<f32>(axis_dir.x, axis_dir.y, anamorphic, seed);
     return out;
 }
 
 @fragment
 fn fs_flare(in: FlareVertexOut) -> @location(0) vec4<f32> {
     let alpha = in.color_alpha.a;
-    if (alpha < 0.004) {
+    if (alpha < 0.002) {
         discard;
     }
     let dims = vec2<i32>(flame_scene.screen.zw);
     let cpx = vec2<i32>(in.center_depth_kind.xy);
     let light_z = in.center_depth_kind.z;
-    // Soft 5-tap reverse-Z occlusion test around the front surface of the light source:
-    // branches, walls, or Rayman passing in front smoothly dim the lens flare.
-    let z_tol = max(light_z * 0.06, 0.0004);
+
+    // Smooth 3x3 Gaussian-weighted reverse-Z occlusion test around the actual light source.
+    // Out-of-bounds taps count as occluded (never clamp to unrelated screen-edge pixels).
+    let z_tol = max(light_z * 0.045, 0.00028);
     var vis = 0.0;
-    let offs = array<vec2<i32>, 5>(
-        vec2<i32>(0, 0),
-        vec2<i32>(2, 0),
-        vec2<i32>(-2, 0),
-        vec2<i32>(0, 2),
-        vec2<i32>(0, -2),
+    let offs = array<vec2<i32>, 9>(
+        vec2<i32>( 0,  0),
+        vec2<i32>( 2,  0), vec2<i32>(-2,  0), vec2<i32>( 0,  2), vec2<i32>( 0, -2),
+        vec2<i32>( 2,  2), vec2<i32>(-2,  2), vec2<i32>( 2, -2), vec2<i32>(-2, -2),
     );
-    for (var i = 0; i < 5; i++) {
-        let p = clamp(cpx + offs[i], vec2<i32>(0), dims - vec2<i32>(1));
-        let d = textureLoad(half_depth, p, 0).r;
-        // Reverse-Z: larger depth = closer to camera; visible if scene depth <= light_z + tol.
-        vis += select(0.0, 0.2, d <= light_z + z_tol);
+    let wts = array<f32, 9>(0.24, 0.12, 0.12, 0.12, 0.12, 0.07, 0.07, 0.07, 0.07);
+    for (var i = 0; i < 9; i++) {
+        let p = cpx + offs[i];
+        if (p.x >= 0 && p.x < dims.x && p.y >= 0 && p.y < dims.y) {
+            let d = textureLoad(half_depth, p, 0).r;
+            if (d <= light_z + z_tol) {
+                vis += wts[i];
+            }
+        }
     }
     if (vis <= 0.02) {
         discard;
     }
+    // Smooth optical iris fade curve so passing silhouettes dim glare organically
+    vis = vis * vis * (3.0 - 2.0 * vis);
 
     let col = in.color_alpha.rgb;
-    let is_ghost = in.center_depth_kind.w > 0.5;
+    let kind = i32(round(in.center_depth_kind.w));
     let uv = in.uv;
+    let axis = in.axis_anam_seed.xy;
+    let anamorphic = clamp(in.axis_anam_seed.z, 0.0, 1.0);
+    let seed = in.axis_anam_seed.w;
     var rgb = vec3<f32>(0.0);
 
-    if (!is_ghost) {
-        // Aspect-corrected radial distance (`uv.x` is stretched horizontally for anamorphic streak)
-        let p_rad = vec2<f32>(uv.x * 2.28, uv.y);
-        let r = length(p_rad);
-        let edge_box = smoothstep(1.0, 0.72, max(abs(uv.x), abs(uv.y)));
+    if (kind == 0) {
+        // Aspect-corrected radial space matching `stretch_x` in `vs_flare`
+        let stretch_x = mix(1.22, 2.45, anamorphic);
+        let p_rad = vec2<f32>(uv.x * (stretch_x / 1.15), uv.y);
+        let r2 = dot(p_rad, p_rad);
+        let r = sqrt(r2);
+        // Smooth C2 radial window guarantees zero visible quad boundary anywhere
+        let rad_win = smoothstep(1.0, 0.18, r);
+        let box_win = smoothstep(1.0, 0.78, max(abs(uv.x), abs(uv.y)));
 
-        // 1. Delicate luminous core & tight atmospheric halo tinted to the light source
-        let core = exp(-r * r * 11.5) * 0.52;
-        let halo = exp(-r * 2.75) * 0.24 * smoothstep(1.18, 0.0, r);
+        // 1. Physically based inverse-power Mie atmospheric glare veil (velvety smooth!)
+        let core = pow(1.0 / (1.0 + r2 * 28.0), 2.0) * 0.56;
+        let mid_veil = (1.0 / (1.0 + r2 * 6.5)) * 0.30 * rad_win * rad_win;
+        let soft_bloom = (1.0 / (1.0 + r2 * 2.4)) * 0.12 * rad_win * rad_win * rad_win;
 
-        // 2. Subtle horizontal anamorphic optical shimmer with delicate chromatic wing tint
-        let streak_y = exp(-abs(uv.y) * 16.0);
-        let streak_x = exp(-abs(uv.x) * 2.35) * smoothstep(1.0, 0.10, abs(uv.x));
-        let streak = streak_y * streak_x * 0.44;
-        let wing_tint = mix(col, vec3<f32>(col.r * 1.12, col.g * 1.04, col.b * 1.24), clamp(abs(uv.x) * 0.7, 0.0, 0.55));
-
-        // 3. Delicate 6-ray aperture diffraction shimmer (gentle breathe over time)
+        // 2. Delicate, fine 6+12 blade iris diffraction shimmer with subtle RGB spectral dispersion
         let ang = atan2(p_rad.y, p_rad.x);
-        let star_rays = pow(abs(cos(ang * 3.0 + 0.14)), 16.0) * exp(-r * 3.3) * 0.16;
-        let shimmer = 0.92 + 0.08 * sin(camera.time.x * 3.2 + in.center_depth_kind.x * 0.07);
+        let rot = 0.22 + seed * 0.15;
+        let ray6 = pow(abs(cos(ang * 3.0 + rot)), 24.0);
+        let ray12 = pow(abs(cos(ang * 6.0 + rot + 0.52)), 38.0) * 0.45;
+        let rays = (ray6 + ray12) * rad_win;
+        // Subtle radial spectral fringes along the diffraction needles (red outer, blue tighter)
+        let ray_spec = vec3<f32>(
+            exp(-r * 2.90) * 1.08,
+            exp(-r * 3.25),
+            exp(-r * 3.70) * 0.96,
+        );
+        let ray_gain = 0.08 + 0.15 * anamorphic;
 
-        let warm_center = mix(col, vec3<f32>(1.0, 0.99, 0.96), 0.35);
-        rgb = (warm_center * core + col * (halo + star_rays) + wing_tint * streak) * (edge_box * shimmer);
-    } else {
-        // Subtle translucent optical ghost ring + soft chromatic disc mirrored across screen center
-        let r = length(uv);
-        if (r >= 0.98) {
+        // 3. Refined ultra-thin anamorphic glass sheen (whisper-soft on candles, sleek on bright lamps!)
+        let st_core = exp(-abs(uv.y) * 28.0);
+        let st_soft = exp(-abs(uv.y) * 9.5) * 0.24;
+        let st_x = (1.0 / (1.0 + uv.x * uv.x * 6.5)) * smoothstep(1.0, 0.12, abs(uv.x));
+        let streak = (st_core + st_soft) * st_x * (0.36 * anamorphic);
+        let st_tint = mix(col, vec3<f32>(col.r * 0.94, col.g * 1.02, col.b * 1.24), clamp(abs(uv.x) * 0.85, 0.0, 0.55));
+
+        // Subtle organic atmospheric scintillation (gentle, never strobe-like)
+        let breathe = 0.95 + 0.05 * sin(camera.time.x * 2.4 + seed * 5.7);
+        let hot_core = mix(col, vec3<f32>(1.0, 0.99, 0.96), 0.42);
+
+        rgb = (
+            hot_core * core
+            + col * (mid_veil + soft_bloom)
+            + col * ray_spec * (rays * ray_gain)
+            + st_tint * streak
+        ) * (box_win * breathe);
+    } else if (kind == 1) {
+        // Quad 1: Soft-focus rounded hexagonal cinema iris bokeh with chromatic axis shift
+        let shift = axis * 0.055;
+        let hr = flare_hex_dist(uv - shift);
+        let hg = flare_hex_dist(uv);
+        let hb = flare_hex_dist(uv + shift);
+        let bokeh = vec3<f32>(
+            smoothstep(0.95, 0.22, hr) * (0.55 + 0.45 * smoothstep(0.42, 0.82, hr)),
+            smoothstep(0.95, 0.22, hg) * (0.55 + 0.45 * smoothstep(0.42, 0.82, hg)),
+            smoothstep(0.95, 0.22, hb) * (0.55 + 0.45 * smoothstep(0.42, 0.82, hb)),
+        );
+        // Subtle warm-gold to violet cinema lens coating tint
+        let coat = mix(col, vec3<f32>(col.r * 1.05, col.g * 0.96, col.b * 1.15), 0.28);
+        rgb = coat * bokeh * 0.068;
+    } else if (kind == 2) {
+        // Quad 2: Broad, deeply defocused complementary anti-reflective lens coating wash
+        let r2 = dot(uv, uv);
+        if (r2 >= 0.98) {
             discard;
         }
-        let ring = exp(-pow((r - 0.64) * 11.5, 2.0)) * 0.090;
-        let disc = smoothstep(0.46, 0.0, r) * 0.048;
-        let chroma = vec3<f32>(
-            exp(-pow((r - 0.66) * 12.0, 2.0)),
-            exp(-pow((r - 0.64) * 12.0, 2.0)),
-            exp(-pow((r - 0.62) * 12.0, 2.0)),
-        );
-        rgb = (col * (ring + disc) + col * chroma * 0.048) * smoothstep(0.98, 0.72, r);
+        let r = sqrt(r2);
+        let wash = exp(-r2 * 3.8) * smoothstep(0.98, 0.25, r);
+        // Gentle directional crescent facing back toward the light source (like real curved lens glass)
+        let dir_u = uv / max(r, 1e-4);
+        let crescent = 0.62 + 0.38 * clamp(dot(dir_u, -axis), -1.0, 1.0);
+        // Subtle anti-reflective lens coating tint (soft cool teal-indigo tint on warm lights)
+        let ar_tint = mix(col, vec3<f32>(0.55, 0.78, 1.00), 0.34);
+        rgb = ar_tint * (wash * crescent * 0.052);
+    } else {
+        // Quad 3: Tight near-axis soft chromatic micro-glint
+        let shift = axis * 0.075;
+        let dr = dot(uv - shift, uv - shift);
+        let dg = dot(uv, uv);
+        let db = dot(uv + shift, uv + shift);
+        let dot_rgb = vec3<f32>(exp(-dr * 6.8), exp(-dg * 6.8), exp(-db * 6.8));
+        let win = smoothstep(0.96, 0.35, length(uv));
+        rgb = mix(col, vec3<f32>(1.0, 0.96, 0.90), 0.25) * (dot_rgb * win * 0.065);
     }
 
     rgb *= alpha * vis;
-    if (dot(rgb, vec3<f32>(1.0)) < 0.001) {
+    if (dot(rgb, vec3<f32>(1.0)) < 0.0004) {
         discard;
     }
-    return vec4<f32>(rgb, light_z);
+    return vec4<f32>(rgb, 0.0);
 }

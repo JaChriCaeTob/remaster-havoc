@@ -66,6 +66,27 @@ pub struct WaterActivity {
     sound_events: Vec<WaterSoundEvent>,
 }
 
+/// Ground / liquid contact classification from `r3_sim` at the player's feet,
+/// used to distinguish genuine liquid/hazard wading from dry stone ledges,
+/// sloping banks, and moving platforms / boats / dynamic actors above water.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WaterContact {
+    /// Physics collision directly reports `WATER` or a liquid hazard floor
+    /// (`LAVA_DEATH | DEATH | HURT_TRIGGER`, e.g. `Wood_10`, `Swamp_60/81/82/83`,
+    /// `Knaar_10/30/45` acid pools).
+    LiquidOrHazard,
+    /// Standing on a dry moving platform or dynamic actor (boat deck, crate,
+    /// floating raft, mushroom) with no liquid/hazard collision flags.
+    DryDynamic,
+    /// Standing on dry static terrain (`flags` has no `WATER` or hazard bits)
+    /// with ground contact at `ground_z`.
+    DryStatic { ground_z: f32 },
+    /// Airborne with no ground or liquid contact report.
+    Airborne,
+    /// No matching physics actor at `feet` (e.g. offline/synthetic test harness).
+    Unknown,
+}
+
 /// Horizontal speed threshold (game units / second) separating gentle walking
 /// footsteps from brisk running footsteps in water.
 pub const RUN_STEP_SPEED_THRESHOLD: f32 = 6.2;
@@ -75,10 +96,56 @@ pub const RUN_STEP_SPEED_THRESHOLD: f32 = 6.2;
 const HELI_RIPPLE_MAX_HEIGHT: f32 = 4.5;
 
 /// Feet vertical band relative to the water surface (`feet.z - water_h`) that
-/// generates footstep ripples (from deep waist wading `-1.35u` up to shallow
-/// ankle-deep puddles / sloping shoreline `+0.30u`).
+/// generates footstep ripples and wading sounds:
+/// - `FOOTSTEP_DZ_MIN` (`-1.35u`): deep waist-high wading.
+/// - `SHALLOW_PUDDLE_DZ_MAX` (`+0.085u`): shallow ankle-deep puddles & flush
+///   twilight ponds (`Intro_10` `dz ≈ 0.00..+0.01`, sloping wet rims up to
+///   `+0.08u`) where collision carries no `WATER` flag, while rejecting dry
+///   stone banks/ledges (`+0.09..+0.30u`) above water.
+/// - `LIQUID_COLLISION_DZ_MAX` (`+0.45u`): surfaces explicitly flagged `WATER`,
+///   `LAVA_DEATH`, `DEATH`, or `HURT_TRIGGER` (e.g. `Wood_10`, `Swamp_60/81/82/83`,
+///   `Knaar_10/30/45` acid pools, including `Swamp_82`'s `+0.40u` hazard plane).
+/// - `AIRBORNE_SURFACE_DZ_MAX` (`+0.02u`): airborne plunges without liquid
+///   collision must actually reach the water plane so jumping onto a dry boat
+///   deck or low stone ledge just above water never pre-fires in mid-air.
 const FOOTSTEP_DZ_MIN: f32 = -1.35;
-const FOOTSTEP_DZ_MAX: f32 = 0.30;
+const SHALLOW_PUDDLE_DZ_MAX: f32 = 0.085;
+const LIQUID_COLLISION_DZ_MAX: f32 = 0.45;
+const AIRBORNE_SURFACE_DZ_MAX: f32 = 0.02;
+
+/// Classifies the live player's physics ground/liquid contact when `feet`
+/// matches `scene.world()`'s `main_actor`.
+fn player_water_contact(scene: &LevelScene, feet: Vec3) -> WaterContact {
+    const LIQUID_OR_HAZARD: u16 = r3_data::level::collision::flags::WATER
+        | r3_data::level::collision::flags::LAVA_DEATH
+        | r3_data::level::collision::flags::DEATH
+        | r3_data::level::collision::flags::HURT_TRIGGER;
+    let Some(world) = scene.world() else {
+        return WaterContact::Unknown;
+    };
+    let Some(actor) = world.main_actor else {
+        return WaterContact::Unknown;
+    };
+    // Only trust `main_actor`'s collision report when `feet` actually matches
+    // the live player actor (synthetic test harnesses may sweep virtual feet far from spawn).
+    if world.actors[actor].position().distance_squared(feet) > 0.25 {
+        return WaterContact::Unknown;
+    }
+    let m = &world.actors[actor].motion;
+    if m.report.water.is_some()
+        || m.report.ground.is_some_and(|g| g.flags & LIQUID_OR_HAZARD != 0)
+    {
+        WaterContact::LiquidOrHazard
+    } else if let Some(g) = m.report.ground {
+        if g.mover.is_some() || g.actor.is_some() {
+            WaterContact::DryDynamic
+        } else {
+            WaterContact::DryStatic { ground_z: g.point.z }
+        }
+    } else {
+        WaterContact::Airborne
+    }
+}
 
 /// A splash bobs the surface a few times, each weaker and the other way,
 /// so it throws several rings: (seconds after the start, share of the depth).
@@ -122,7 +189,8 @@ impl WaterActivity {
 
         if let Some(p) = player {
             let water_h = height_at(p.feet.truncate(), p.feet.z);
-            self.step_player_water(p, water_h, dt);
+            let contact = player_water_contact(scene, p.feet);
+            self.step_player_water(p, water_h, contact, dt);
         } else {
             // Free camera skimming through or just above the surface.
             self.prev_feet_in_water = false;
@@ -182,8 +250,8 @@ impl WaterActivity {
 
     /// Generates footstep rings, landing splashes, wading wakes, and helicopter
     /// downdraft ripples for Rayman given the water surface height `water_h`
-    /// directly beneath `p.feet`.
-    fn step_player_water(&mut self, p: PlayerWaterState, water_h: Option<f32>, dt: f32) {
+    /// directly beneath `p.feet` and his current physics `contact` classification.
+    fn step_player_water(&mut self, p: PlayerWaterState, water_h: Option<f32>, contact: WaterContact, dt: f32) {
         let Some(h) = water_h else {
             self.prev_feet_in_water = false;
             self.prev_above_water = true;
@@ -193,8 +261,29 @@ impl WaterActivity {
         };
 
         let dz_feet = p.feet.z - h;
-        let above_water = dz_feet > FOOTSTEP_DZ_MAX;
-        let feet_in_water = (FOOTSTEP_DZ_MIN..=FOOTSTEP_DZ_MAX).contains(&dz_feet);
+        let dz_max = match contact {
+            WaterContact::LiquidOrHazard => LIQUID_COLLISION_DZ_MAX,
+            WaterContact::DryDynamic | WaterContact::DryStatic { .. } => SHALLOW_PUDDLE_DZ_MAX,
+            WaterContact::Airborne => AIRBORNE_SURFACE_DZ_MAX,
+            WaterContact::Unknown => {
+                if p.grounded {
+                    SHALLOW_PUDDLE_DZ_MAX
+                } else {
+                    AIRBORNE_SURFACE_DZ_MAX
+                }
+            }
+        };
+        let on_dry_surface = match contact {
+            WaterContact::LiquidOrHazard => false,
+            WaterContact::DryDynamic => dz_feet >= -0.15,
+            WaterContact::DryStatic { ground_z } => {
+                p.grounded && (dz_feet > dz_max || (ground_z - h) > dz_max)
+            }
+            WaterContact::Airborne => false,
+            WaterContact::Unknown => p.grounded && dz_feet > dz_max,
+        };
+        let above_water = on_dry_surface || dz_feet > dz_max;
+        let feet_in_water = !on_dry_surface && (FOOTSTEP_DZ_MIN..=dz_max).contains(&dz_feet);
         let horiz_vel = p.velocity.truncate();
         let horiz_speed = horiz_vel.length();
         let splash_pos = Vec3::new(p.feet.x, p.feet.y, h);
@@ -271,7 +360,7 @@ impl WaterActivity {
 
         // 3. Continuous trailing wake & CS2-style slush/froth parting path while
         //    walking, wading, or swimming through water (even slow wading parts floating froth!).
-        if self.wake_in <= 0.0 && dz_feet >= -1.35 && dz_feet <= 0.22 && horiz_speed > 0.35 {
+        if self.wake_in <= 0.0 && feet_in_water && dz_feet <= 0.22 && horiz_speed > 0.35 {
             self.wake_in = 0.055;
             self.push(Drop {
                 position: p.feet.truncate(),
@@ -366,7 +455,7 @@ mod tests {
                 grounded: true,
                 helicoptering: false,
             };
-            act.step_player_water(p, Some(water_z), dt);
+            act.step_player_water(p, Some(water_z), WaterContact::Unknown, dt);
             drops.extend(act.take().drops);
         }
         let left_steps = drops.iter().filter(|d| d.position.y > 0.15).count();
@@ -383,6 +472,7 @@ mod tests {
                 helicoptering: false,
             },
             Some(water_z),
+            WaterContact::DryStatic { ground_z: water_z + 1.2 },
             dt,
         );
         assert!(act.take().drops.is_empty(), "dry ground above water must not ripple");
@@ -397,6 +487,7 @@ mod tests {
                 helicoptering: false,
             },
             Some(water_z),
+            WaterContact::LiquidOrHazard,
             dt,
         );
         let land = act.take().drops;
@@ -424,6 +515,7 @@ mod tests {
                     helicoptering: false,
                 },
                 Some(water_z),
+                WaterContact::LiquidOrHazard,
                 dt,
             );
             for ev in act.take_sounds() {
@@ -450,6 +542,7 @@ mod tests {
                     helicoptering: false,
                 },
                 Some(water_z),
+                WaterContact::LiquidOrHazard,
                 dt,
             );
             for ev in act.take_sounds() {
@@ -473,6 +566,7 @@ mod tests {
                 helicoptering: false,
             },
             Some(water_z),
+            WaterContact::Airborne,
             dt,
         );
         let _ = act.take_sounds();
@@ -485,12 +579,190 @@ mod tests {
                 helicoptering: false,
             },
             Some(water_z),
+            WaterContact::Airborne,
             dt,
         );
         let sounds = act.take_sounds();
         assert!(
             sounds.iter().any(|e| matches!(e, WaterSoundEvent::JumpSplash { intensity, .. } if *intensity > 0.9)),
             "diving into deep water must emit high-intensity JumpSplash (got {sounds:?})"
+        );
+    }
+
+    #[test]
+    fn dry_ledge_and_dynamic_platform_above_water_never_splash_or_ripple() {
+        let mut act = WaterActivity::default();
+        let water_z = 5.55f32;
+        let dt = 1.0 / 60.0;
+
+        // 1. Jumping & landing on a dry static stone bank (`dz = +0.14`, previously inside `0.30`)
+        //    must emit zero ripples and zero water sounds.
+        act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(0.0, 0.0, water_z + 1.5),
+                facing: Vec3::X,
+                velocity: Vec3::new(4.0, 0.0, -4.0),
+                grounded: false,
+                helicoptering: false,
+            },
+            Some(water_z),
+            WaterContact::Airborne,
+            dt,
+        );
+        let _ = act.take();
+        let _ = act.take_sounds();
+        act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(0.2, 0.0, water_z + 0.14),
+                facing: Vec3::X,
+                velocity: Vec3::new(4.0, 0.0, -5.5),
+                grounded: true,
+                helicoptering: false,
+            },
+            Some(water_z),
+            WaterContact::DryStatic { ground_z: water_z + 0.14 },
+            dt,
+        );
+        assert!(act.take().drops.is_empty(), "landing on dry stone bank (+0.14u) must not ripple");
+        assert!(act.take_sounds().is_empty(), "landing on dry stone bank (+0.14u) must not splash audio");
+
+        // Running along that dry bank emits zero footsteps and zero trailing wake.
+        for step in 1..=60 {
+            act.step_player_water(
+                PlayerWaterState {
+                    feet: Vec3::new(0.2 + step as f32 * 7.5 * dt, 0.0, water_z + 0.14),
+                    facing: Vec3::X,
+                    velocity: Vec3::new(7.5, 0.0, 0.0),
+                    grounded: true,
+                    helicoptering: false,
+                },
+                Some(water_z),
+                WaterContact::DryStatic { ground_z: water_z + 0.14 },
+                dt,
+            );
+            assert!(act.take().drops.is_empty(), "running on dry bank must emit no wake/footstep drops");
+            assert!(act.take_sounds().is_empty(), "running on dry bank must emit no water sounds");
+        }
+
+        // 2. Descending onto a dry moving platform / boat deck just above water (`dz = +0.03`)
+        //    must neither pre-fire at `+0.05` in mid-air nor splash on landing/running.
+        act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(10.0, 0.0, water_z + 0.05),
+                facing: Vec3::X,
+                velocity: Vec3::new(2.0, 0.0, -4.5),
+                grounded: false,
+                helicoptering: false,
+            },
+            Some(water_z),
+            WaterContact::Airborne,
+            dt,
+        );
+        assert!(act.take().drops.is_empty(), "airborne at +0.05u above water must not pre-fire splash");
+        assert!(act.take_sounds().is_empty(), "airborne at +0.05u above water must not pre-fire audio");
+
+        act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(10.1, 0.0, water_z + 0.03),
+                facing: Vec3::X,
+                velocity: Vec3::new(6.0, 0.0, -4.5),
+                grounded: true,
+                helicoptering: false,
+            },
+            Some(water_z),
+            WaterContact::DryDynamic,
+            dt,
+        );
+        assert!(act.take().drops.is_empty(), "landing on dry boat/platform must not ripple");
+        assert!(act.take_sounds().is_empty(), "landing on dry boat/platform must not splash audio");
+
+        // 3. Landing on solid-occluded buried water (`water_h = None`, e.g. `Knaar_30` dry stone
+        //    walkway covering `draw=25`) must emit zero drops and zero sounds.
+        act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(-190.0, 131.0, 5.557),
+                facing: Vec3::X,
+                velocity: Vec3::new(3.0, 0.0, -5.0),
+                grounded: true,
+                helicoptering: false,
+            },
+            None,
+            WaterContact::DryStatic { ground_z: 5.557 },
+            dt,
+        );
+        assert!(act.take().drops.is_empty(), "occluded water under dry stone must not ripple");
+        assert!(act.take_sounds().is_empty(), "occluded water under dry stone must not emit sounds");
+
+        // 4. Jumping into real deadly swamp water (`Swamp_82` `+0.35u` hazard collision) or
+        //    `Knaar_30` real acid pool (`HURT_TRIGGER` `+0.01u`) STILL emits a crisp JumpSplash!
+        act.jump_sound_cooldown = 0.0;
+        act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(-192.0, 128.0, water_z + 1.5),
+                facing: Vec3::X,
+                velocity: Vec3::new(2.0, 0.0, -4.0),
+                grounded: false,
+                helicoptering: false,
+            },
+            Some(water_z),
+            WaterContact::Airborne,
+            dt,
+        );
+        let _ = act.take();
+        let _ = act.take_sounds();
+        act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(-192.0, 128.0, water_z + 0.01),
+                facing: Vec3::X,
+                velocity: Vec3::new(2.0, 0.0, -5.5),
+                grounded: true,
+                helicoptering: false,
+            },
+            Some(water_z),
+            WaterContact::LiquidOrHazard,
+            dt,
+        );
+        let haz_drops = act.take().drops;
+        let haz_sounds = act.take_sounds();
+        assert!(!haz_drops.is_empty(), "plunging into real acid/swamp hazard pool must emit ripple drops");
+        assert!(
+            haz_sounds.iter().any(|e| matches!(e, WaterSoundEvent::JumpSplash { .. })),
+            "plunging into real acid/swamp hazard pool must emit JumpSplash (got {haz_sounds:?})"
+        );
+
+        // 5. Flush shallow twilight pond (`Intro_10`: `ground_z = water_z + 0.01`, `DryStatic`)
+        //    still splashes on landing and generates alternating wading footsteps.
+        let mut pond_act = WaterActivity::default();
+        pond_act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(421.5, -420.7, -61.5),
+                facing: Vec3::X,
+                velocity: Vec3::new(2.0, 0.0, -3.5),
+                grounded: false,
+                helicoptering: false,
+            },
+            Some(-63.03),
+            WaterContact::Airborne,
+            dt,
+        );
+        let _ = pond_act.take();
+        let _ = pond_act.take_sounds();
+        pond_act.step_player_water(
+            PlayerWaterState {
+                feet: Vec3::new(421.5, -420.7, -63.02),
+                facing: Vec3::X,
+                velocity: Vec3::new(4.0, 0.0, -5.0),
+                grounded: true,
+                helicoptering: false,
+            },
+            Some(-63.03),
+            WaterContact::DryStatic { ground_z: -63.02 },
+            dt,
+        );
+        assert!(!pond_act.take().drops.is_empty(), "landing in Intro_10 flush shallow pond must splash");
+        assert!(
+            pond_act.take_sounds().iter().any(|e| matches!(e, WaterSoundEvent::JumpSplash { .. })),
+            "landing in Intro_10 flush shallow pond must emit JumpSplash"
         );
     }
 }
