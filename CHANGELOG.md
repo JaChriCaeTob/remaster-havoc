@@ -2,6 +2,16 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.15.1] — 2026-12-30 — macOS `.app` Zip Packaging for RecompLauncher & Linux AppImage CI Hardening
+
+### Added
+- **macOS `.app` Zip Bundles (`packaging/package-macos-app.sh`, `.github/workflows/release.yml`, `recomplauncher.json`)**: Added self-contained, ad-hoc code-signed `Remaster Havoc.app` bundles packaged with `recomplauncher.json` directly beside the app inside `remaster-havoc-1.15.1-macos-arm64.zip` (Apple Silicon) and `remaster-havoc-1.15.1-macos-x86_64.zip` (Intel) for full RecompLauncher macOS install support and drag-to-Applications convenience, while retaining `.tar.gz` archives for standalone updater compatibility.
+
+### Fixed
+- **Linux AppImage Release Download Reliability (`packaging/package-appimage.sh`)**: Added automatic `curl --retry 5 --retry-delay 5 --retry-all-errors` when fetching `appimagetool` in CI so transient GitHub `502` responses never interrupt Linux `.AppImage` publishing.
+
+---
+
 ## [1.15.0] — 2026-12-30 — Final Boss Remaster, Unified Refractive Glass Energy Shields, 3D Knaaren Tower Grates, Boss HUD & Skinning Fixes, and Windows Installer Fix
 
 ### Added

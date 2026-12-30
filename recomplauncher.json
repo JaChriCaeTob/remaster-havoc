@@ -27,7 +27,7 @@
     }
   ],
   "start": {
-    "program": ["remaster-havoc.exe", "remaster-havoc.AppImage", "AppRun", "remaster-havoc"],
+    "program": ["remaster-havoc.exe", "Remaster Havoc.app", "remaster-havoc.AppImage", "AppRun", "remaster-havoc"],
     "args": ["--game-dir", "{input:game}", "--data-dir", "{data}"],
     "opens": "game"
   },

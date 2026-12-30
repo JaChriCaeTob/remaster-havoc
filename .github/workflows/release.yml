@@ -63,16 +63,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build & package macOS arm64 archive
-        run: ./packaging/package-release.sh --target "aarch64-apple-darwin"
+      - name: Build & package macOS arm64 archive + .app zip
+        run: |
+          ./packaging/package-release.sh --target "aarch64-apple-darwin"
+          ./packaging/package-macos-app.sh --skip-build --target "aarch64-apple-darwin"
 
-      - name: Build & package macOS x86_64 archive
-        run: ./packaging/package-release.sh --target "x86_64-apple-darwin"
+      - name: Build & package macOS x86_64 archive + .app zip
+        run: |
+          ./packaging/package-release.sh --target "x86_64-apple-darwin"
+          ./packaging/package-macos-app.sh --skip-build --target "x86_64-apple-darwin"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
-          path: dist/*.tar.gz
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
 
   build-macos-fallback:
     name: Build macos fallback (macos-15)
@@ -90,16 +96,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build & package macOS arm64 archive
-        run: ./packaging/package-release.sh --target "aarch64-apple-darwin"
+      - name: Build & package macOS arm64 archive + .app zip
+        run: |
+          ./packaging/package-release.sh --target "aarch64-apple-darwin"
+          ./packaging/package-macos-app.sh --skip-build --target "aarch64-apple-darwin"
 
-      - name: Build & package macOS x86_64 archive
-        run: ./packaging/package-release.sh --target "x86_64-apple-darwin"
+      - name: Build & package macOS x86_64 archive + .app zip
+        run: |
+          ./packaging/package-release.sh --target "x86_64-apple-darwin"
+          ./packaging/package-macos-app.sh --skip-build --target "x86_64-apple-darwin"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
-          path: dist/*.tar.gz
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
 
   build-macos-fallback-2:
     name: Build macos fallback 2 (macos-26)
@@ -117,16 +129,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build & package macOS arm64 archive
-        run: ./packaging/package-release.sh --target "aarch64-apple-darwin"
+      - name: Build & package macOS arm64 archive + .app zip
+        run: |
+          ./packaging/package-release.sh --target "aarch64-apple-darwin"
+          ./packaging/package-macos-app.sh --skip-build --target "aarch64-apple-darwin"
 
-      - name: Build & package macOS x86_64 archive
-        run: ./packaging/package-release.sh --target "x86_64-apple-darwin"
+      - name: Build & package macOS x86_64 archive + .app zip
+        run: |
+          ./packaging/package-release.sh --target "x86_64-apple-darwin"
+          ./packaging/package-macos-app.sh --skip-build --target "x86_64-apple-darwin"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
-          path: dist/*.tar.gz
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
 
   build-windows:
     name: Build windows-x86_64

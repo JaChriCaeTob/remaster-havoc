@@ -344,7 +344,7 @@ else
     TOOL_BIN="$TOOL_CACHE/appimagetool-${ARCH}.AppImage"
     if [[ ! -x "$TOOL_BIN" ]]; then
         echo "==> Downloading appimagetool (${ARCH})..."
-        curl -fSL -o "$TOOL_BIN" \
+        curl -fSL --retry 5 --retry-delay 5 --retry-all-errors -o "$TOOL_BIN" \
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
         chmod 0755 "$TOOL_BIN"
     fi

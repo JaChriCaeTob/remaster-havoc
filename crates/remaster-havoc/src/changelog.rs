@@ -48,6 +48,30 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.15.1",
+        title: "macOS .app Zip Packaging for RecompLauncher & Linux AppImage CI Hardening",
+        date: "2026-12-30",
+        summary: "Adds ad-hoc signed macOS Remaster Havoc.app .zip archives (arm64 & x86_64) with recomplauncher.json at zip root for native RecompLauncher macOS installs, and adds retry hardening for Linux AppImage builds in CI.",
+        highlights: &[
+            "macOS .app .zip Releases: Ships ad-hoc code-signed Remaster Havoc.app with recomplauncher.json directly inside remaster-havoc-1.15.1-macos-arm64.zip (Apple Silicon) and macos-x86_64.zip for native RecompLauncher macOS support.",
+            "Linux AppImage CI Hardening: Added automatic retry handling when downloading appimagetool so transient GitHub 502 errors no longer drop Linux AppImage release uploads.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "macOS .app Zip Bundles (packaging/package-macos-app.sh, .github/workflows/release.yml, recomplauncher.json): Builds self-contained ad-hoc signed Remaster Havoc.app bundles alongside recomplauncher.json inside macos-arm64.zip and macos-x86_64.zip, adding Remaster Havoc.app to start.program while keeping .tar.gz archives for existing standalone updater compatibility.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Linux AppImage CI Reliability (packaging/package-appimage.sh): Added curl --retry 5 --retry-delay 5 --retry-all-errors around appimagetool downloads so transient GitHub 5xx errors recover automatically.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.15.0",
         title: "Final Boss Remaster, Refractive Glass Energy Shields, 3D Knaaren Tower Grates, Boss HUD & Skinning Fixes, and Windows Installer Fix",
         date: "2026-12-30",

@@ -6,11 +6,12 @@ Remaster Havoc ships as a native remaster engine that installs cleanly **over an
 
 - `install.sh` (repo root) — Universal installer entrypoint that auto-detects Linux, macOS, or Windows shells and runs the matching platform script (automatically compiling from source if no prebuilt binary is present).
 - `packaging/package-release.sh` — Builds the optimized release binary, stages a clean bundle in `dist/` (including `recomplauncher.json` beside the executable for RecompLauncher support), runs an automated ship-safety audit (confirming zero proprietary Rayman 3 files exist), and creates a `.tar.gz` archive on both Linux and macOS.
+- `packaging/package-macos-app.sh` — Packages a self-contained, ad-hoc code-signed `Remaster Havoc.app` bundle with `recomplauncher.json` directly beside it inside `dist/remaster-havoc-<version>-macos-<arch>.zip` (required by RecompLauncher on macOS and directly draggable to `/Applications`).
 - `packaging/package-appimage.sh` — Builds a portable Type-2 SquashFS Linux `.AppImage` (`dist/Remaster_Havoc-<version>-<arch>.AppImage`) with embedded AppImageUpdate metadata (`appimagetool -u`) and matching `.AppImage.zsync` delta sidecar, bundled XKB/X11 fallback libraries (loaded only when missing on the host), validated AppStream metainfo, `recomplauncher.json` at the AppDir root, and an `AppRun` entrypoint that runs unpacked cleanly inside RecompLauncher without FUSE.
 - `packaging/linux/install.sh` & `uninstall.sh` — Interactive and scriptable Linux installer/uninstaller supporting Steam/Proton, Lutris, Heroic (native & Flatpak), Bottles (native & Flatpak), Wine, and custom directories.
 - `packaging/macos/install.sh` & `uninstall.sh` — Interactive and scriptable macOS installer/uninstaller supporting CrossOver, Whisky, Heroic, Wine, `/Applications`, and custom directories, creating `~/Applications/Remaster Havoc.app` and `~/.local/bin/remaster-havoc`.
 - `packaging/windows/install.ps1` & `uninstall.ps1` — Standalone Windows PowerShell installer/uninstaller supporting both portable `.zip` releases and source checkouts (via `-Build`).
-- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup-1.15.0.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, validates `Gamedatabin\fix.lvl` and core `.cnt` archives, and cleanly restores backups on uninstall).
+- `packaging/windows/remaster-havoc.iss` — Inno Setup 6 installer script for creating `RemasterHavoc-Setup-1.15.1.exe` (auto-detects GOG, Ubisoft Connect, Steam, and Retail installs, validates `Gamedatabin\fix.lvl` and core `.cnt` archives, and cleanly restores backups on uninstall).
 
 ---
 
@@ -58,7 +59,7 @@ Useful flags:
 
 ---
 
-## Building the Windows Installer (`RemasterHavoc-Setup-1.15.0.exe`)
+## Building the Windows Installer (`RemasterHavoc-Setup-1.15.1.exe`)
 
 1. Build the Windows release binary on Windows (or via an `x86_64-pc-windows-msvc` / `gnu` toolchain):
    ```powershell
@@ -75,13 +76,13 @@ Useful flags:
    ```powershell
    iscc packaging\windows\remaster-havoc.iss
    ```
-   The resulting `dist\RemasterHavoc-Setup-1.15.0.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
+   The resulting `dist\RemasterHavoc-Setup-1.15.1.exe` auto-detects existing Rayman 3 installations, refuses to install into any folder missing `Gamedatabin\fix.lvl` and core archives, and installs non-destructively alongside the original game.
 
 ---
 
 ## Automated GitHub Releases
 
-Pushing a version tag (`git tag v1.15.0 && git push origin v1.15.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and publishes verified archives for:
+Pushing a version tag (`git tag v1.15.1 && git push origin v1.15.1`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml), which builds and publishes verified archives for:
 - Linux (`x86_64` — portable `.AppImage` + `.AppImage.zsync` + `.tar.gz`)
 - macOS (`arm64` Apple Silicon & `x86_64` Intel)
 - Windows (`x86_64` — portable `.zip` + Inno Setup `.exe`)
