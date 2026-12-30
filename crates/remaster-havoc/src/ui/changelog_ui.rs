@@ -380,7 +380,8 @@ impl ChangelogView {
                             .max_height(body_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let card_w = (list_w - 8.0).max(180.0);
+                                scroll_safe_frame().show(ui, |ui| {
+                                let card_w = (list_w - 26.0).max(170.0);
                                 ui.set_width(card_w);
                                 ui.spacing_mut().item_spacing.y = 8.0;
 
@@ -431,6 +432,7 @@ impl ChangelogView {
                                         self.scroll_to_selected = false;
                                     }
                                 }
+                                });
                             });
                     },
                 );
@@ -715,7 +717,8 @@ fn draw_builtin_release_detail(
         .max_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width((inner_w - 10.0).max(200.0));
+            scroll_safe_frame().show(ui, |ui| {
+            ui.set_width((inner_w - 28.0).max(190.0));
             ui.spacing_mut().item_spacing.y = 6.0;
             for group in rel.sections {
                 let col = match group.kind {
@@ -743,6 +746,7 @@ fn draw_builtin_release_detail(
                 }
                 ui.add_space(8.0);
             }
+            });
         });
 }
 
@@ -805,7 +809,8 @@ fn draw_incoming_release_detail(
         .max_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.set_width((inner_w - 10.0).max(200.0));
+            scroll_safe_frame().show(ui, |ui| {
+            ui.set_width((inner_w - 28.0).max(190.0));
             let body_text = if info.notes.trim().is_empty() {
                 info.summary.as_str()
             } else {
@@ -831,6 +836,7 @@ fn draw_incoming_release_detail(
                     ui.add(egui::Label::new(RichText::new(line).font(body(13.8)).color(p.ink_muted)).wrap());
                 }
             }
+            });
         });
 }
 

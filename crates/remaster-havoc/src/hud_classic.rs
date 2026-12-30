@@ -355,7 +355,9 @@ pub fn draw_classic_score_popups(
     }
 }
 
-/// Draws the authentic 2003 Rayman 3 gameplay HUD:
+/// Draws the authentic 2003 Rayman 3 gameplay HUD within `frame` (either the
+/// full viewport or a centered ultrawide safe-zone rect from
+/// [`crate::hud::hud_safe_rect`]):
 /// - Top-Left: mechanical Score odometer + purple/gold Combo counter (`ago_score2.gf`)
 /// - Top-Right: compact Teensie medallion cage counter (`medaillon_sm.gf`)
 /// - Bottom-Right: Rayman extending yellow lifebar + circular rainbow superpower wheel +
@@ -363,15 +365,15 @@ pub fn draw_classic_score_popups(
 /// - Top-Center: classic minigame bonus gauge (`LaunchAGO(5606)`) when active.
 pub fn draw_classic_gameplay_hud(
     painter: &egui::Painter,
-    screen: Rect,
+    frame: Rect,
     hud: &HudSnapshot,
     anim: &ClassicHudAnim,
     tex: &ClassicHudTextures,
 ) {
-    let s = (screen.height() / 720.0).clamp(0.75, 2.15);
+    let s = (frame.height() / 720.0).clamp(0.75, 2.15);
 
     // 1. Top-Left: Score odometer & Combo meter (`sfx/ago_score2.gf`)
-    let score_pos = Pos2::new(screen.min.x + 20.0 * s, screen.min.y + 18.0 * s);
+    let score_pos = Pos2::new(frame.min.x + 20.0 * s, frame.min.y + 18.0 * s);
     let score_bottom_y = draw_classic_score_odometer(painter, &tex.score_panel, score_pos, anim.displayed_score, s);
 
     if hud.combo_active || hud.combo_points > 0 {
@@ -389,12 +391,12 @@ pub fn draw_classic_gameplay_hud(
     }
 
     // 2. Top-Right: Compact classic Teensie cage medallion (`sfx/medaillon_sm.gf`)
-    draw_classic_cages_medallion(painter, screen, hud.cages_total, tex, s);
+    draw_classic_cages_medallion(painter, frame, hud.cages_total, tex, s);
 
     // 3. Top-Center: Minigame timer/progress gauge (`LaunchAGO(5606)`), when no boss bar
     if hud.boss_name.is_none() {
         if let Some(fill) = hud.bonus_gauge {
-            draw_classic_bonus_gauge(painter, screen, &tex.lifebar, fill, s);
+            draw_classic_bonus_gauge(painter, frame, &tex.lifebar, fill, s);
         }
     }
 
@@ -405,15 +407,15 @@ pub fn draw_classic_gameplay_hud(
 
     // Boss bar sits directly below Rayman's lifebar in the bottom-right (matching Manual p.10).
     let rayman_bottom_y = if has_boss {
-        let boss_y = screen.max.y - margin_b;
-        draw_classic_boss_lifebar(painter, screen.max.x - margin_r, boss_y, hud, &tex.lifebar, s);
+        let boss_y = frame.max.y - margin_b;
+        draw_classic_boss_lifebar(painter, frame.max.x - margin_r, boss_y, hud, &tex.lifebar, s);
         boss_y - 68.0 * s
     } else {
-        screen.max.y - margin_b
+        frame.max.y - margin_b
     };
 
     if hud.hp_max > 0 {
-        draw_classic_rayman_lifebar(painter, screen.max.x - margin_r, rayman_bottom_y, hud, anim, &tex.lifebar, s);
+        draw_classic_rayman_lifebar(painter, frame.max.x - margin_r, rayman_bottom_y, hud, anim, &tex.lifebar, s);
     }
 }
 
@@ -1133,5 +1135,18 @@ mod tests {
         });
         assert!(out.shapes.len() > 20, "classic HUD should emit meshes for score drums, combo, lifebars, powerup ring, and zoom");
         out.textures_delta.clear();
+
+        // Ultrawide 32:9 display with centered 16:9 HUD safe zone renders cleanly too.
+        let ultrawide = Rect::from_min_size(Pos2::ZERO, Vec2::new(5120.0, 1440.0));
+        let safe_frame = crate::hud::hud_safe_rect(ultrawide, crate::settings::HudSafeZone::Standard16x9);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(ultrawide);
+        let mut out_uw = ctx.run_ui(input, |ui| {
+            let painter = ui.painter();
+            draw_classic_gameplay_hud(painter, safe_frame, &hud, &anim, &tex);
+            draw_classic_fp_zoom_meter(painter, safe_frame, 3.0, &tex.lifebar);
+        });
+        assert!(out_uw.shapes.len() > 20, "classic HUD must emit shapes cleanly inside ultrawide safe zone");
+        out_uw.textures_delta.clear();
     }
 }

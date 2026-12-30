@@ -87,6 +87,10 @@ pub struct Play {
     yaw: f32,
     pitch: f32,
     distance: f32,
+    /// User-configurable orbit pullback multiplier (`0.75..=1.45`, default `1.0`).
+    distance_scale: f32,
+    /// Whether the orbit camera gently recenter-tracks behind Rayman while running.
+    auto_center: bool,
     idle: f32,
     target: Option<Vec3>,
     /// True while first-person look mode (middle mouse click) is active.
@@ -132,6 +136,8 @@ impl Play {
             yaw: initial_yaw,
             pitch: -0.25,
             distance: DISTANCE.1,
+            distance_scale: 1.0,
+            auto_center: true,
             idle: 0.0,
             target: None,
             first_person: false,
@@ -201,6 +207,16 @@ impl Play {
         if !self.first_person {
             self.yaw = yaw;
         }
+    }
+
+    /// Applies user camera preferences (pullback distance scale & walk auto-center).
+    pub fn set_camera_prefs(&mut self, distance_scale: f32, auto_center: bool) {
+        self.distance_scale = if distance_scale.is_finite() {
+            distance_scale.clamp(0.75, 1.45)
+        } else {
+            1.0
+        };
+        self.auto_center = auto_center;
     }
 
     /// Current orbit camera `(yaw, pitch, distance)` for full-state quicksaves.
@@ -400,7 +416,7 @@ impl Play {
                     self.yaw += d * (1.0 - (-5.5 * dt).exp());
                 }
             }
-        } else if self.idle > RECENTER_AFTER && moving {
+        } else if self.auto_center && self.idle > RECENTER_AFTER && moving {
             let behind = facing.y.atan2(facing.x);
             let mut d = behind - self.yaw;
             d = (d + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
@@ -414,7 +430,8 @@ impl Play {
         };
         self.target = Some(target);
         let look = Vec3::new(self.pitch.cos() * self.yaw.cos(), self.pitch.cos() * self.yaw.sin(), self.pitch.sin());
-        let mut eye = target - look * self.distance;
+        let eff_dist = (self.distance * self.distance_scale).clamp(DISTANCE.0, DISTANCE.2 * 1.45);
+        let mut eye = target - look * eff_dist;
         if let Some(hit) = collision.ray(target, eye, false) {
             eye = target - look * (hit.distance - WALL_MARGIN).max(0.3);
         }

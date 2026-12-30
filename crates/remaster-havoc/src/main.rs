@@ -45,13 +45,20 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 use data::GameData;
 use settings::Settings;
 
+struct MenuVideo {
+    player: video::VideoPlayer,
+    title: String,
+    started: std::time::Instant,
+    hint_until: std::time::Instant,
+}
+
 struct Running {
     // Drop `renderer` (which shuts down NVIDIA NGX on the Vulkan device) and
     // `egui_renderer` BEFORE `gpu` drops the underlying `wgpu::Device`.
-    // Built asynchronously on a background thread so the Main Menu opens and stays
-    // 100% reactive at full FPS from Frame 1 with zero shader-compile UI freeze.
+    // Built lazily on a background thread while the Main Menu stays immediately usable.
     renderer: Option<render::Renderer>,
     renderer_init: Option<std::sync::mpsc::Receiver<render::Renderer>>,
+    renderer_progress: Option<Arc<render::InitProgress>>,
     egui_renderer: egui_wgpu::Renderer,
     egui_input: egui_winit::State,
     egui: egui::Context,
@@ -81,9 +88,9 @@ impl Running {
         renderer.set_ray_tracing(display.effective_ray_tracing());
     }
 
-    /// Starts asynchronous background pipeline/NGX initialization so the Main Menu
-    /// remains completely unblocked while shaders compile off the UI thread.
-    fn start_renderer_init(&mut self) {
+    /// Starts lazy background pipeline/NGX initialization for the active MSAA sample
+    /// count so the Main Menu opens immediately and shaders compile quietly in the background.
+    fn start_renderer_init(&mut self, preferred_samples: u32) {
         if self.renderer.is_some()
             || self.renderer_init.is_some()
             || self.gpu.adapter_info.device_type == wgpu::DeviceType::Cpu
@@ -93,11 +100,20 @@ impl Running {
         let device = self.gpu.device.clone();
         let format = self.gpu.config.format;
         let adapter_info = self.gpu.adapter_info.clone();
+        let total = render::InitProgress::total_steps_for_samples(Some(preferred_samples));
+        let progress = Arc::new(render::InitProgress::new_with_total(total));
+        let progress_bg = progress.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
             .name("renderer-init".into())
             .spawn(move || {
-                let renderer = render::Renderer::new_with_cache(&device, format, Some(&adapter_info));
+                let renderer = render::Renderer::new_with_cache_progress_for_samples(
+                    &device,
+                    format,
+                    Some(&adapter_info),
+                    Some(progress_bg.as_ref()),
+                    Some(preferred_samples),
+                );
                 let _ = tx.send(renderer);
                 // Pre-warm remastered prop caches AFTER shaders finish so CPU never
                 // competes with window creation or Vulkan PSO compilation on startup.
@@ -105,11 +121,12 @@ impl Running {
             });
         if spawned.is_ok() {
             self.renderer_init = Some(rx);
+            self.renderer_progress = Some(progress);
         }
     }
 
-    /// Non-blocking poll on Main Menu frames: installs the background-built `Renderer`
-    /// in <0.01 ms as soon as it finishes.
+    /// Non-blocking poll: installs the background-built `Renderer` in <0.01 ms
+    /// as soon as it finishes.
     fn poll_renderer(&mut self, display: &settings::Display) {
         if self.renderer.is_some() {
             return;
@@ -118,6 +135,7 @@ impl Running {
         match rx.try_recv() {
             Ok(mut renderer) => {
                 self.renderer_init = None;
+                self.renderer_progress = None;
                 Self::apply_renderer_display(&mut renderer, display);
                 self.renderer = Some(renderer);
                 self.window.request_redraw();
@@ -125,13 +143,27 @@ impl Running {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.renderer_init = None;
+                self.renderer_progress = None;
             }
         }
+    }
+
+    fn renderer_progress_snapshot(&self) -> render::InitProgressSnapshot {
+        self.renderer_progress
+            .as_ref()
+            .map(|p| p.snapshot())
+            .unwrap_or(render::InitProgressSnapshot {
+                done: 0,
+                total: render::InitProgress::TOTAL_STEPS,
+                stage: render::InitStage::OpeningCache,
+                cache_warm: false,
+            })
     }
 
     fn ensure_renderer(&mut self, display: &settings::Display) {
         if self.renderer.is_none() {
             let mut renderer = if let Some(rx) = self.renderer_init.take() {
+                self.renderer_progress = None;
                 rx.recv().unwrap_or_else(|_| {
                     render::Renderer::new_with_cache(
                         &self.gpu.device,
@@ -204,6 +236,12 @@ struct App {
     winit_theme: Option<winit::window::Theme>,
     /// Last resolved dark/light UI theme applied to `egui::Context`.
     applied_dark_theme: Option<bool>,
+    /// Tracks whether the OS window currently has input focus (drives auto-pause & background mute).
+    window_focused: bool,
+    /// Fullscreen `.bik` cutscene currently playing from Extras → Cutscene Theater.
+    menu_video: Option<MenuVideo>,
+    /// Timestamp when the player began waiting for lazy background shaders to finish.
+    shader_wait_started: Option<std::time::Instant>,
 }
 
 impl App {
@@ -278,6 +316,7 @@ impl App {
                                 sandbox_save,
                                 viewer::PlaySession::Sandbox,
                                 settings.language,
+                                settings.display.effective_ray_tracing().any(),
                             ));
                         }
                         Err(e) => log::warn!("{e}"),
@@ -298,6 +337,7 @@ impl App {
                                 sandbox_save,
                                 viewer::PlaySession::Sandbox,
                                 settings.language,
+                                settings.display.effective_ray_tracing().any(),
                             ));
                         }
                         Ok(_) => log::warn!("no level named {name}"),
@@ -445,6 +485,9 @@ impl App {
             achievements,
             winit_theme: None,
             applied_dark_theme: None,
+            window_focused: true,
+            menu_video: None,
+            shader_wait_started: None,
         }
     }
 
@@ -520,25 +563,43 @@ impl App {
             ui::theme::install_fonts(&r.egui, &assets.fonts);
             self.fonts_installed = Some(assets.fonts_version);
         }
-        if self.data.is_ok() && r.frames_presented >= 1 {
-            r.start_renderer_init();
+        let preferred_samples = if self.settings.display.dlss.is_enabled() && !self.settings.display.classic_graphics {
+            1
+        } else {
+            render::SAMPLES
+        };
+        if self.data.is_ok() && (r.frames_presented >= 1 || self.view.is_some()) {
+            r.start_renderer_init(preferred_samples);
         }
         r.poll_renderer(&self.settings.display);
-        if self.view.is_some() {
+        // Lazy non-blocking startup: the Main Menu opens immediately while shaders
+        // compile in the background. ONLY show the full-screen branded shader loading
+        // screen when the player actually launches into gameplay/3D before shaders finish!
+        let waiting_for_shaders = self.view.is_some()
+            && r.renderer.is_none()
+            && r.gpu.adapter_info.device_type != wgpu::DeviceType::Cpu;
+        if waiting_for_shaders {
+            self.shader_wait_started.get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.shader_wait_started = None;
+        }
+        if self.view.is_some() && !waiting_for_shaders {
             r.ensure_renderer(&self.settings.display);
         }
-        if let Some(view) = &mut self.view {
-            let renderer = r.renderer.as_mut().expect("renderer initialized for active 3D view");
-            view.update(&r.gpu.device, &r.gpu.queue, renderer, &assets, &self.settings.display, self.settings.audio, self.settings.language);
-            if let Some((slot, state)) = view.take_saved_sync() {
-                if slot < save::SLOT_COUNT {
-                    self.saves.slots[slot] = Some(state);
+        if !waiting_for_shaders {
+            if let Some(view) = &mut self.view {
+                let renderer = r.renderer.as_mut().expect("renderer initialized for active 3D view");
+                view.update(&r.gpu.device, &r.gpu.queue, renderer, &assets, &self.settings.display, self.settings.audio, self.settings.language);
+                if let Some((slot, state)) = view.take_saved_sync() {
+                    if slot < save::SLOT_COUNT {
+                        self.saves.slots[slot] = Some(state);
+                    }
                 }
+                if let Some(qs_meta) = view.take_quicksave_sync() {
+                    self.saves.quicksave = Some(qs_meta);
+                }
+                view.sync_quicksave_if_needed(&r.gpu.device, &r.gpu.queue);
             }
-            if let Some(qs_meta) = view.take_quicksave_sync() {
-                self.saves.quicksave = Some(qs_meta);
-            }
-            view.sync_quicksave_if_needed(&r.gpu.device, &r.gpu.queue);
         }
         self.achievements.tick();
         let cheats_unlocked = self.achievements.is_unlocked("beat_game")
@@ -553,6 +614,13 @@ impl App {
         self.fps.tick(now_frame);
         let pad_dt = self.last_pad_poll.map_or(1.0 / 60.0, |t| (now_frame - t).as_secs_f32()).min(0.1);
         self.last_pad_poll = Some(now_frame);
+        let in_main_menu = self.view.is_none()
+            && self.menu_video.is_none()
+            && !waiting_for_shaders
+            && self.dev.screenshot.is_none();
+        let bg_muted = !self.window_focused && self.settings.audio.mute_in_background;
+        self.menu
+            .sync_menu_audio(in_main_menu, &self.data, self.settings.audio, bg_muted, pad_dt);
         let pad = self.gamepad.poll(pad_dt, &self.settings.controller);
         let controller_name = self.gamepad.connected_name().map(str::to_owned);
 
@@ -561,17 +629,24 @@ impl App {
         let mut view_action = None;
         let mut view_settings_changed = false;
         let mut fps_toggled = false;
+        let mut cancel_shader_wait = false;
         let dlss_available = r.renderer.as_ref().is_some_and(|ren| ren.dlss_available());
         let active_dlss = r
             .renderer
             .as_ref()
             .and_then(|ren| ren.active_dlss_mode(self.settings.display.effective_modern()));
-        let (settings, data, saves, menu, view, fps, achievements) = (
+        let render_res = r
+            .renderer
+            .as_ref()
+            .and_then(|ren| ren.last_render_size())
+            .or(Some((r.gpu.config.width, r.gpu.config.height)));
+        let (settings, data, saves, menu, view, menu_video, fps, achievements) = (
             &mut self.settings,
             &self.data,
             &self.saves,
             &mut self.menu,
             &mut self.view,
+            &mut self.menu_video,
             &mut self.fps,
             &self.achievements,
         );
@@ -580,9 +655,33 @@ impl App {
         } else {
             achievements.active_toasts()
         };
+        let shader_wait_snap = waiting_for_shaders.then(|| r.renderer_progress_snapshot());
+        let bg_shader_snap = (!waiting_for_shaders
+            && view.is_none()
+            && data.is_ok()
+            && r.renderer.is_none()
+            && r.renderer_progress.is_some())
+            .then(|| r.renderer_progress_snapshot());
+        let wait_elapsed = self
+            .shader_wait_started
+            .map_or(0.0, |t0| t0.elapsed().as_secs_f32());
+        let gpu_name = r.gpu.adapter_info.name.clone();
         let mut output = r.egui.run_ui(raw_input, |ui| {
-            if ui.input(|i| i.key_pressed(egui::Key::F3) && !i.modifiers.shift) {
-                settings.display.show_fps = !settings.display.show_fps;
+            if let Some(snap) = shader_wait_snap {
+                if menu.show_startup_loading(ui, settings.language, &gpu_name, snap, wait_elapsed, pad) {
+                    cancel_shader_wait = true;
+                }
+                return;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::F3) && !i.modifiers.ctrl) {
+                if ui.input(|i| i.modifiers.shift) {
+                    settings.display.show_perf_graph = !settings.display.show_perf_graph;
+                    if settings.display.show_perf_graph {
+                        settings.display.show_fps = true;
+                    }
+                } else {
+                    settings.display.show_fps = !settings.display.show_fps;
+                }
                 fps_toggled = true;
             }
             match view {
@@ -590,6 +689,82 @@ impl App {
                     let (act, changed) = view.ui(ui, settings, dlss_available, pad, controller_name.as_deref());
                     view_action = act;
                     view_settings_changed = changed;
+                }
+                None if menu_video.is_some() => {
+                    let screen = ui.max_rect();
+                    let painter = ui.painter().clone();
+                    painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
+                    let (skip_key, any_input) = ui.input(|i| {
+                        let skip = i.key_pressed(egui::Key::Escape)
+                            || i.key_pressed(egui::Key::Space)
+                            || i.key_pressed(egui::Key::Enter)
+                            || i.key_pressed(egui::Key::Tab);
+                        let any = !i.keys_down.is_empty() || i.pointer.any_click();
+                        (skip, any)
+                    });
+                    let skip_pad = pad.start_pressed || pad.south_pressed || pad.east_pressed;
+                    let mut close_vid = false;
+                    if let Some(mv) = menu_video.as_mut() {
+                        if any_input || pad.active_this_frame {
+                            mv.hint_until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        }
+                        if mv.started.elapsed().as_secs_f32() > 0.35 && (skip_key || skip_pad) {
+                            close_vid = true;
+                        } else if let Some(tex) = mv.player.poll(ui.ctx()) {
+                            let target_aspect = 4.0f32 / 3.0f32;
+                            let (w, h) = if screen.width() / screen.height().max(1.0) > target_aspect {
+                                let h = screen.height();
+                                (h * target_aspect, h)
+                            } else {
+                                let w = screen.width();
+                                (w, w / target_aspect)
+                            };
+                            let dst = egui::Rect::from_center_size(screen.center(), egui::vec2(w, h));
+                            painter.image(
+                                tex.id(),
+                                dst,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                egui::Color32::WHITE,
+                            );
+                        } else if mv.player.is_finished() {
+                            close_vid = true;
+                        }
+                        let rem = mv.hint_until.saturating_duration_since(std::time::Instant::now()).as_secs_f32();
+                        if rem > 0.0 && !close_vid {
+                            let alpha = (rem / 0.6).clamp(0.0, 1.0);
+                            let hint_text = crate::i18n::t(
+                                settings.language,
+                                "Enter / Space / Esc — Close",
+                                "Entrée / Espace / Échap — Fermer",
+                                "Intro / Espacio / Esc — Cerrar",
+                                "Invio / Spazio / Esc — Chiudi",
+                                "Enter / Leertaste / Esc — Schließen",
+                            );
+                            let title_g = painter.layout_no_wrap(
+                                mv.title.clone(),
+                                ui::theme::semibold(15.0),
+                                ui::theme::MIST.gamma_multiply(alpha),
+                            );
+                            let t_pos = screen.left_top() + egui::vec2(24.0, 20.0);
+                            let t_bg = egui::Rect::from_min_size(t_pos, title_g.size()).expand2(egui::vec2(12.0, 6.0));
+                            painter.rect_filled(t_bg, 8.0, ui::theme::NIGHT.gamma_multiply(0.72 * alpha));
+                            painter.galley(t_pos, title_g, ui::theme::MIST.gamma_multiply(alpha));
+
+                            let g = painter.layout_no_wrap(
+                                hint_text.to_owned(),
+                                ui::theme::semibold(14.0),
+                                ui::theme::MIST.gamma_multiply(alpha),
+                            );
+                            let pos = screen.right_bottom() - g.size() - egui::vec2(26.0, 22.0);
+                            let bg = egui::Rect::from_min_size(pos, g.size()).expand2(egui::vec2(12.0, 7.0));
+                            painter.rect_filled(bg, 8.0, ui::theme::NIGHT.gamma_multiply(0.72 * alpha));
+                            painter.galley(pos, g, ui::theme::MIST.gamma_multiply(alpha));
+                        }
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                    if close_vid {
+                        *menu_video = None;
+                    }
                 }
                 None => {
                     actions = menu.show(
@@ -602,21 +777,34 @@ impl App {
                         dlss_available,
                         pad,
                         controller_name.as_deref(),
+                        bg_shader_snap,
                     )
                 }
             }
-            let hide_fps = view.as_ref().is_some_and(|v| v.hide_global_hud());
+            let hide_fps = view.as_ref().is_some_and(|v| v.hide_global_hud()) || menu_video.is_some();
             if settings.display.show_fps && !hide_fps {
-                fps.draw(ui.ctx(), now_frame, active_dlss);
+                fps.draw_detailed(
+                    ui.ctx(),
+                    now_frame,
+                    active_dlss,
+                    settings.display.show_perf_graph,
+                    Some(&gpu_name),
+                    render_res,
+                );
             }
             if !ach_toasts.is_empty() && !hide_fps {
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
                     egui::Id::unique("achievement_toasts"),
                 ));
-                hud::draw_achievement_toasts_in(&painter, ui.ctx().content_rect(), ach_toasts, settings.language);
+                let toast_frame = hud::hud_safe_rect(ui.ctx().content_rect(), settings.display.hud_safe_zone);
+                hud::draw_achievement_toasts_in(&painter, toast_frame, ach_toasts, settings.language);
             }
         });
+        if cancel_shader_wait {
+            self.view = None;
+            self.shader_wait_started = None;
+        }
         if fps_toggled {
             self.settings.save();
         }
@@ -711,9 +899,12 @@ impl App {
                 }
                 renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
                 view.sync_display(&r.gpu.device, &r.gpu.queue, renderer, &self.settings.display);
+                view.set_background_muted(!self.window_focused && self.settings.audio.mute_in_background);
             } else if let Some(renderer) = r.renderer.as_mut() {
                 renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
             }
+            self.menu
+                .set_gallery_background_muted(!self.window_focused && self.settings.audio.mute_in_background);
         }
         // Optional deterministic dev transition capture (`--era-transition <0..1>`): once the
         // scene finishes loading, snapshot the opposite era and lock transition progress at `t`.
@@ -799,8 +990,16 @@ impl App {
             };
             let extra = r.egui_renderer.update_buffers(&r.gpu.device, &r.gpu.queue, &mut encoder, &primitives, &screen);
             let size = (r.gpu.config.width, r.gpu.config.height);
-            let water_input = self.view.as_mut().map(|v| v.water_input()).unwrap_or_default();
-            let scene = self.view.as_ref().and_then(|v| Some((v, v.scene()?)));
+            let water_input = if waiting_for_shaders {
+                render::water::WaterInput::default()
+            } else {
+                self.view.as_mut().map(|v| v.water_input()).unwrap_or_default()
+            };
+            let scene = if waiting_for_shaders {
+                None
+            } else {
+                self.view.as_ref().and_then(|v| Some((v, v.scene()?)))
+            };
             let mut render_cmds = Vec::new();
             if let Some((view, scene)) = scene {
                 let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
@@ -952,13 +1151,24 @@ impl App {
         for id in output.textures_delta.free.drain() {
             r.egui_renderer.free_texture(&id);
         }
-        let need_bg_renderer_warm = r.renderer.is_none()
-            && r.frames_presented <= 2
-            && self.data.is_ok()
-            && r.gpu.adapter_info.device_type != wgpu::DeviceType::Cpu;
         let era_active = r.renderer.as_ref().is_some_and(|ren| ren.era_transition_active());
         let repaint = output.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.repaint_delay);
-        if repaint.is_some_and(|d| d.is_zero()) || self.dev.screenshot.is_some() || era_active || need_bg_renderer_warm {
+        if waiting_for_shaders {
+            // Paint Frame 1 immediately so background renderer-init starts without delay, then
+            // refresh smoothly at ~60 Hz for silky glowing Lums while shaders compile.
+            if r.frames_presented <= 1 {
+                r.window.request_redraw();
+            } else {
+                event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(
+                    std::time::Duration::from_millis(16),
+                ));
+            }
+        } else if bg_shader_snap.is_some() {
+            // Keep the tiny Main Menu shader-progress pill fresh without hogging CPU/GPU.
+            event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(
+                std::time::Duration::from_millis(60),
+            ));
+        } else if repaint.is_some_and(|d| d.is_zero()) || self.dev.screenshot.is_some() || era_active {
             r.window.request_redraw();
         } else if let Some(d) = repaint.filter(|d| *d < std::time::Duration::from_secs(10)) {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::wait_duration(d));
@@ -993,7 +1203,8 @@ impl App {
                             self.saves.select_slot(slot);
                         }
                     }
-                    let mut next = viewer::LevelView::open_quicksave(qs, d, assets.clone(), self.settings.language);
+                    let build_gi = self.settings.display.effective_ray_tracing().any();
+                    let mut next = viewer::LevelView::open_quicksave(qs, d, assets.clone(), self.settings.language, build_gi);
                     next.set_cheats(self.cheats);
                     self.view = Some(next);
                 }
@@ -1002,6 +1213,7 @@ impl App {
                 if let viewer::PlaySession::Campaign { slot, .. } = session {
                     self.achievements.sync_save_milestones(&next_save, true);
                     self.saves.save_slot(slot, next_save.clone());
+                    self.saves.record_stage_checkpoint(slot, &next_save);
                 }
                 if let Some(r) = &mut self.running {
                     if let Some(renderer) = r.renderer.as_mut() {
@@ -1010,7 +1222,8 @@ impl App {
                     }
                 }
                 if let Ok(d) = &self.data {
-                    let mut next = viewer::LevelView::open_session(&name, d, assets.clone(), next_save, session, self.settings.language);
+                    let build_gi = self.settings.display.effective_ray_tracing().any();
+                    let mut next = viewer::LevelView::open_session(&name, d, assets.clone(), next_save, session, self.settings.language, build_gi);
                     next.set_cheats(self.cheats);
                     if play {
                         next.request_play(false);
@@ -1037,8 +1250,14 @@ impl App {
         }
         for action in actions {
             match action {
-                ui::Action::Quit => event_loop.exit(),
+                ui::Action::Quit => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
+                    event_loop.exit();
+                }
                 ui::Action::OpenDevTestMap => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
                     if let Some(r) = &mut self.running {
                         if let Some(renderer) = r.renderer.as_mut() {
                             renderer.cancel_era_transition();
@@ -1048,6 +1267,7 @@ impl App {
                     if let Ok(d) = &self.data {
                         self.achievements.on_casual("sandbox");
                         let sandbox_save = self.saves.active().cloned().unwrap_or_default();
+                        let build_gi = self.settings.display.effective_ray_tracing().any();
                         let mut v = viewer::LevelView::open_session(
                             render::dev_playground::DEV_PLAYGROUND_LEVEL,
                             d,
@@ -1055,12 +1275,15 @@ impl App {
                             sandbox_save,
                             viewer::PlaySession::Sandbox,
                             self.settings.language,
+                            build_gi,
                         );
                         v.set_cheats(self.cheats);
                         self.view = Some(v);
                     }
                 }
                 ui::Action::ViewLevel(name) => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
                     if let Some(r) = &mut self.running {
                         if let Some(renderer) = r.renderer.as_mut() {
                             renderer.cancel_era_transition();
@@ -1070,6 +1293,7 @@ impl App {
                     if let Ok(d) = &self.data {
                         self.achievements.on_casual("sandbox");
                         let sandbox_save = self.saves.active().cloned().unwrap_or_default();
+                        let build_gi = self.settings.display.effective_ray_tracing().any();
                         let mut v = viewer::LevelView::open_session(
                             &name,
                             d,
@@ -1077,6 +1301,7 @@ impl App {
                             sandbox_save,
                             viewer::PlaySession::Sandbox,
                             self.settings.language,
+                            build_gi,
                         );
                         v.set_cheats(self.cheats);
                         self.view = Some(v);
@@ -1089,6 +1314,8 @@ impl App {
                     self.saves.delete_slot(slot);
                 }
                 ui::Action::NewCampaign { slot } => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
                     if let Some(r) = &mut self.running {
                         if let Some(renderer) = r.renderer.as_mut() {
                             renderer.cancel_era_transition();
@@ -1102,6 +1329,7 @@ impl App {
                         } else {
                             d.levels.first().map(String::as_str).unwrap_or("wood_11")
                         };
+                        let build_gi = self.settings.display.effective_ray_tracing().any();
                         let mut v = viewer::LevelView::open_session(
                             start,
                             d,
@@ -1109,6 +1337,7 @@ impl App {
                             fresh,
                             viewer::PlaySession::Campaign { slot, revisit_env: 0 },
                             self.settings.language,
+                            build_gi,
                         );
                         v.set_cheats(self.cheats);
                         v.request_play(false);
@@ -1116,6 +1345,8 @@ impl App {
                     }
                 }
                 ui::Action::LoadQuicksave => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
                     if let Some(r) = &mut self.running {
                         if let Some(renderer) = r.renderer.as_mut() {
                             renderer.cancel_era_transition();
@@ -1129,12 +1360,15 @@ impl App {
                                 self.saves.select_slot(slot);
                             }
                         }
-                        let mut v = viewer::LevelView::open_quicksave(qs, d, assets.clone(), self.settings.language);
+                        let build_gi = self.settings.display.effective_ray_tracing().any();
+                        let mut v = viewer::LevelView::open_quicksave(qs, d, assets.clone(), self.settings.language, build_gi);
                         v.set_cheats(self.cheats);
                         self.view = Some(v);
                     }
                 }
                 ui::Action::ContinueCampaign { slot } => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
                     if let Some(r) = &mut self.running {
                         if let Some(renderer) = r.renderer.as_mut() {
                             renderer.cancel_era_transition();
@@ -1148,6 +1382,9 @@ impl App {
                             .slot(slot)
                             .cloned()
                             .unwrap_or_else(|| self.saves.start_new_campaign(slot));
+                        if self.saves.checkpoints(slot).is_empty() {
+                            self.saves.record_stage_checkpoint(slot, &state);
+                        }
                         self.achievements.on_save_loaded(&state);
                         let cont = state.continue_level();
                         let target = d
@@ -1156,6 +1393,7 @@ impl App {
                             .find(|l| l.eq_ignore_ascii_case(&cont))
                             .cloned()
                             .unwrap_or_else(|| r3_sim::campaign::CAMPAIGN_START_LEVEL.to_owned());
+                        let build_gi = self.settings.display.effective_ray_tracing().any();
                         let mut v = viewer::LevelView::open_session(
                             &target,
                             d,
@@ -1163,6 +1401,7 @@ impl App {
                             state,
                             viewer::PlaySession::Campaign { slot, revisit_env: 0 },
                             self.settings.language,
+                            build_gi,
                         );
                         v.set_cheats(self.cheats);
                         v.request_play(false);
@@ -1170,6 +1409,8 @@ impl App {
                     }
                 }
                 ui::Action::PlayCampaignStage { slot, level, revisit } => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
                     if let Some(r) = &mut self.running {
                         if let Some(renderer) = r.renderer.as_mut() {
                             renderer.cancel_era_transition();
@@ -1184,12 +1425,16 @@ impl App {
                                 .slot(slot)
                                 .cloned()
                                 .unwrap_or_else(|| self.saves.start_new_campaign(slot));
+                            if self.saves.checkpoints(slot).is_empty() {
+                                self.saves.record_stage_checkpoint(slot, &state);
+                            }
                             self.achievements.on_save_loaded(&state);
                             let revisit_env = if revisit {
                                 r3_sim::campaign::find_stage(&real).map_or(0, |(_, w, _)| i32::from(w.env))
                             } else {
                                 0
                             };
+                            let build_gi = self.settings.display.effective_ray_tracing().any();
                             let mut v = viewer::LevelView::open_session(
                                 &real,
                                 d,
@@ -1197,6 +1442,7 @@ impl App {
                                 state,
                                 viewer::PlaySession::Campaign { slot, revisit_env },
                                 self.settings.language,
+                                build_gi,
                             );
                             v.set_cheats(self.cheats);
                             v.request_play(false);
@@ -1204,9 +1450,73 @@ impl App {
                         }
                     }
                 }
+                ui::Action::RestoreCheckpoint { slot, index } => {
+                    self.menu.stop_gallery_playback();
+                    self.menu_video = None;
+                    if let Some(r) = &mut self.running {
+                        if let Some(renderer) = r.renderer.as_mut() {
+                            renderer.cancel_era_transition();
+                            renderer.reset_dlss();
+                        }
+                    }
+                    if let (Ok(d), Some(restored)) = (&self.data, self.saves.load_checkpoint(slot, index)) {
+                        self.saves.select_slot(slot);
+                        self.saves.save_slot(slot, restored.clone());
+                        self.achievements.on_save_loaded(&restored);
+                        let cont = restored.continue_level();
+                        let target = d
+                            .levels
+                            .iter()
+                            .find(|l| l.eq_ignore_ascii_case(&cont))
+                            .cloned()
+                            .unwrap_or_else(|| r3_sim::campaign::CAMPAIGN_START_LEVEL.to_owned());
+                        let build_gi = self.settings.display.effective_ray_tracing().any();
+                        let mut v = viewer::LevelView::open_session(
+                            &target,
+                            d,
+                            assets.clone(),
+                            restored,
+                            viewer::PlaySession::Campaign { slot, revisit_env: 0 },
+                            self.settings.language,
+                            build_gi,
+                        );
+                        v.set_cheats(self.cheats);
+                        v.request_play(false);
+                        self.view = Some(v);
+                    }
+                }
+                ui::Action::PlayCutscene { path, title } => {
+                    self.menu.stop_gallery_playback();
+                    let lang_idx = match self.settings.language {
+                        settings::Language::English => 0,
+                        settings::Language::French => 1,
+                        settings::Language::Spanish => 2,
+                        settings::Language::Italian => 3,
+                        settings::Language::German => 4,
+                    };
+                    let vol = if self.settings.audio.muted {
+                        0.0
+                    } else {
+                        self.settings.audio.master
+                    };
+                    if let Some(player) = video::VideoPlayer::open_file(&path, &title, lang_idx, vol) {
+                        let now = std::time::Instant::now();
+                        self.menu_video = Some(MenuVideo {
+                            player,
+                            title,
+                            started: now,
+                            hint_until: now + std::time::Duration::from_secs(4),
+                        });
+                    }
+                }
                 ui::Action::SettingsChanged => {
                     self.settings.save();
                     self.apply_display();
+                    let bg_mute = !self.window_focused && self.settings.audio.mute_in_background;
+                    self.menu.set_gallery_background_muted(bg_mute);
+                    if let Some(v) = &mut self.view {
+                        v.set_background_muted(bg_mute);
+                    }
                 }
                 ui::Action::ReloadData => {
                     self.settings.save();
@@ -1321,6 +1631,7 @@ impl ApplicationHandler for App {
         self.running = Some(Running {
             renderer: None,
             renderer_init: None,
+            renderer_progress: None,
             egui_renderer,
             egui_input,
             egui,
@@ -1335,6 +1646,8 @@ impl ApplicationHandler for App {
         let response = r.egui_input.on_window_event(&r.window, &event);
         match event {
             WindowEvent::CloseRequested => {
+                self.menu.stop_gallery_playback();
+                self.menu_video = None;
                 if let Some((slot, state)) = self.view.as_mut().and_then(|v| v.flush_campaign_save()) {
                     self.saves.save_slot(slot, state);
                 }
@@ -1353,13 +1666,33 @@ impl ApplicationHandler for App {
                     self.applied_dark_theme = Some(dark);
                 }
             }
-            WindowEvent::Focused(false) => {
-                // Release cursor lock cleanly on Alt+Tab so refocus re-acquires it reliably across OSes.
-                if self.mouse_locked {
-                    let _ = r.window.set_cursor_grab(CursorGrabMode::None);
-                    r.window.set_cursor_visible(true);
-                    self.mouse_locked = false;
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    // Release cursor lock cleanly on Alt+Tab so refocus re-acquires it reliably across OSes.
+                    if self.mouse_locked {
+                        let _ = r.window.set_cursor_grab(CursorGrabMode::None);
+                        r.window.set_cursor_visible(true);
+                        self.mouse_locked = false;
+                    }
+                    if self.settings.display.pause_on_focus_loss {
+                        if let Some(view) = &mut self.view {
+                            view.pause_on_focus_loss();
+                        }
+                    }
+                    if self.settings.audio.mute_in_background {
+                        if let Some(view) = &mut self.view {
+                            view.set_background_muted(true);
+                        }
+                        self.menu.set_gallery_background_muted(true);
+                    }
+                } else {
+                    if let Some(view) = &mut self.view {
+                        view.set_background_muted(false);
+                    }
+                    self.menu.set_gallery_background_muted(false);
                 }
+                r.window.request_redraw();
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
                 if key_ev.state == winit::event::ElementState::Pressed && !key_ev.repeat {

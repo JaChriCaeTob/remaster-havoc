@@ -15,6 +15,57 @@ use serde::{Deserialize, Serialize};
 
 /// Number of campaign save slots available to the player.
 pub const SLOT_COUNT: usize = 3;
+/// Maximum number of automatic stage-entry checkpoints retained per save slot.
+pub const MAX_CHECKPOINTS: usize = 3;
+
+/// Summary metadata for one automatic stage-entry checkpoint in a save slot's
+/// rolling history (`index == 0` is the most recent checkpoint).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageCheckpointMeta {
+    pub index: usize,
+    pub level: String,
+    pub score: i32,
+    pub cages: i32,
+    pub updated_epoch_secs: u64,
+}
+
+impl StageCheckpointMeta {
+    #[allow(dead_code)]
+    pub fn stage_title(&self) -> String {
+        r3_sim::campaign::find_stage(&self.level)
+            .map(|(_, _, st)| st.title.to_owned())
+            .unwrap_or_else(|| self.level.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn world_and_stage(&self) -> String {
+        r3_sim::campaign::display_stage_label(&self.level)
+    }
+
+    #[allow(dead_code)]
+    pub fn time_label(&self) -> String {
+        if self.updated_epoch_secs == 0 {
+            return String::new();
+        }
+        let dt = format_local_datetime(self.updated_epoch_secs);
+        let age = format_saved_age(self.updated_epoch_secs);
+        if age.is_empty() { dt } else { format!("{dt} ({age})") }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StageCheckpointEntry {
+    level: String,
+    updated_epoch_secs: u64,
+    state: SaveFile,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct CheckpointHistoryFile {
+    checkpoints: Vec<StageCheckpointEntry>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,11 +190,21 @@ pub struct SaveBank {
     pub active_slot: usize,
     /// Metadata for the most recent full-state quicksave (`F5`), if present on disk.
     pub quicksave: Option<QuicksaveMeta>,
+    /// Rolling stage-entry auto-checkpoint history per slot (newest first, capped at `MAX_CHECKPOINTS`).
+    checkpoints: [Vec<SaveState>; SLOT_COUNT],
+    /// Optional explicit slot paths used for isolated unit tests.
+    custom_slot_paths: Option<[Option<PathBuf>; SLOT_COUNT]>,
 }
 
 impl Default for SaveBank {
     fn default() -> Self {
-        Self { slots: [None, None, None], active_slot: 0, quicksave: None }
+        Self {
+            slots: [None, None, None],
+            active_slot: 0,
+            quicksave: None,
+            checkpoints: [Vec::new(), Vec::new(), Vec::new()],
+            custom_slot_paths: None,
+        }
     }
 }
 
@@ -151,7 +212,7 @@ impl SaveBank {
     /// Loads all 3 save slots from disk, automatically migrating any legacy
     /// `save.toml` into Slot 1 if `slot_1.toml` does not exist yet.
     pub fn load() -> Self {
-        let mut bank = Self::load_from_paths(slot_paths(), active_slot_path(), legacy_save_path());
+        let mut bank = Self::load_from_paths_inner(slot_paths(), active_slot_path(), legacy_save_path(), false);
         bank.quicksave = load_quicksave_meta();
         bank
     }
@@ -160,10 +221,20 @@ impl SaveBank {
         self.quicksave = load_quicksave_meta();
     }
 
+    #[cfg(test)]
     fn load_from_paths(
         paths: [Option<PathBuf>; SLOT_COUNT],
         active_path: Option<PathBuf>,
         legacy_path: Option<PathBuf>,
+    ) -> Self {
+        Self::load_from_paths_inner(paths, active_path, legacy_path, true)
+    }
+
+    fn load_from_paths_inner(
+        paths: [Option<PathBuf>; SLOT_COUNT],
+        active_path: Option<PathBuf>,
+        legacy_path: Option<PathBuf>,
+        keep_custom_paths: bool,
     ) -> Self {
         // Migrate legacy single-file `save.toml` into Slot 1 once if Slot 1 is empty.
         if let (Some(slot1), Some(legacy)) = (&paths[0], &legacy_path) {
@@ -181,6 +252,7 @@ impl SaveBank {
         }
 
         let mut slots: [Option<SaveState>; SLOT_COUNT] = [None, None, None];
+        let mut checkpoints: [Vec<SaveState>; SLOT_COUNT] = [Vec::new(), Vec::new(), Vec::new()];
         for (i, path) in paths.iter().enumerate() {
             if let Some(p) = path {
                 if let Some(state) = read_save_file(p) {
@@ -188,6 +260,8 @@ impl SaveBank {
                         slots[i] = Some(state);
                     }
                 }
+                let cp_path = checkpoint_path_for_slot_path(p);
+                checkpoints[i] = read_checkpoints_file(&cp_path);
             }
         }
 
@@ -206,7 +280,98 @@ impl SaveBank {
             }
         }
 
-        Self { slots, active_slot, quicksave: None }
+        Self {
+            slots,
+            active_slot,
+            quicksave: None,
+            checkpoints,
+            custom_slot_paths: keep_custom_paths.then_some(paths),
+        }
+    }
+
+    fn resolved_slot_path(&self, slot: usize) -> Option<PathBuf> {
+        if slot >= SLOT_COUNT {
+            return None;
+        }
+        if let Some(custom) = self.custom_slot_paths.as_ref() {
+            return custom[slot].clone();
+        }
+        slot_path(slot)
+    }
+
+    fn resolved_checkpoint_path(&self, slot: usize) -> Option<PathBuf> {
+        self.resolved_slot_path(slot).map(|p| checkpoint_path_for_slot_path(&p))
+    }
+
+    fn clear_checkpoints_for_slot(&mut self, slot: usize) {
+        if slot >= SLOT_COUNT {
+            return;
+        }
+        self.checkpoints[slot].clear();
+        if let Some(cp_path) = self.resolved_checkpoint_path(slot) {
+            let _ = std::fs::remove_file(backup_path(&cp_path));
+            if cp_path.exists() {
+                if let Err(e) = std::fs::remove_file(&cp_path) {
+                    log::warn!("save: could not delete checkpoints {}: {e}", cp_path.display());
+                }
+            }
+        }
+    }
+
+    /// Records a rolling stage-entry checkpoint for `slot` (up to [`MAX_CHECKPOINTS`]
+    /// newest entries, stored atomically in `slot_{slot+1}_checkpoints.toml`).
+    /// Deduplicates when the newest entry already matches the same `last_level`,
+    /// score, and cage count.
+    pub fn record_stage_checkpoint(&mut self, slot: usize, state: &SaveState) {
+        if slot >= SLOT_COUNT {
+            return;
+        }
+        let mut snapshot = state.clone();
+        snapshot.normalize_progression();
+        snapshot.touch_timestamp();
+        snapshot.dirty = false;
+
+        let level = checkpoint_level(&snapshot);
+        let score = snapshot.total_score();
+        let cages = snapshot.total_cages();
+        if let Some(newest) = self.checkpoints[slot].first() {
+            if checkpoint_level(newest).eq_ignore_ascii_case(&level)
+                && newest.total_score() == score
+                && newest.total_cages() == cages
+            {
+                return;
+            }
+        }
+
+        let list = &mut self.checkpoints[slot];
+        list.insert(0, snapshot);
+        list.truncate(MAX_CHECKPOINTS);
+        if let Some(cp_path) = self.resolved_checkpoint_path(slot) {
+            let _ = write_checkpoints_file(&cp_path, &self.checkpoints[slot]);
+        }
+    }
+
+    /// Returns metadata for all saved rolling stage-entry checkpoints in `slot`
+    /// (`index == 0` is the newest).
+    pub fn checkpoints(&self, slot: usize) -> Vec<StageCheckpointMeta> {
+        let Some(list) = self.checkpoints.get(slot) else {
+            return Vec::new();
+        };
+        list.iter()
+            .enumerate()
+            .map(|(index, state)| StageCheckpointMeta {
+                index,
+                level: checkpoint_level(state),
+                score: state.total_score(),
+                cages: state.total_cages(),
+                updated_epoch_secs: state.updated_epoch_secs,
+            })
+            .collect()
+    }
+
+    /// Loads the full [`SaveState`] for checkpoint `index` (`0` = newest) in `slot`.
+    pub fn load_checkpoint(&self, slot: usize, index: usize) -> Option<SaveState> {
+        self.checkpoints.get(slot)?.get(index).cloned()
     }
 
     pub fn active(&self) -> Option<&SaveState> {
@@ -254,23 +419,26 @@ impl SaveBank {
             fresh.normalize_progression();
             fresh.touch_timestamp();
             fresh.dirty = false;
-            if let Some(path) = slot_path(slot) {
+            if let Some(path) = self.resolved_slot_path(slot) {
                 let _ = std::fs::remove_file(backup_path(&path));
                 let _ = write_save_file(&path, &fresh);
             }
+            self.clear_checkpoints_for_slot(slot);
             self.slots[slot] = Some(fresh.clone());
             self.select_slot(slot);
         }
         fresh
     }
 
-    /// Deletes a save slot both in memory and on disk (including its `.bak` backup).
+    /// Deletes a save slot both in memory and on disk (including its `.bak` backup
+    /// and rolling stage-entry checkpoint history file).
     pub fn delete_slot(&mut self, slot: usize) -> bool {
         if slot >= SLOT_COUNT {
             return false;
         }
         self.slots[slot] = None;
-        if let Some(path) = slot_path(slot) {
+        self.clear_checkpoints_for_slot(slot);
+        if let Some(path) = self.resolved_slot_path(slot) {
             let _ = std::fs::remove_file(backup_path(&path));
             if path.exists() {
                 if let Err(e) = std::fs::remove_file(&path) {
@@ -324,6 +492,90 @@ pub fn slot_path(slot: usize) -> Option<PathBuf> {
 
 fn slot_paths() -> [Option<PathBuf>; SLOT_COUNT] {
     [slot_path(0), slot_path(1), slot_path(2)]
+}
+
+fn checkpoint_path_for_slot_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("slot");
+    path.with_file_name(format!("{stem}_checkpoints.toml"))
+}
+
+/// Disk path for rolling stage-entry checkpoints of save slot `0..SLOT_COUNT`.
+#[allow(dead_code)]
+pub fn checkpoint_path(slot: usize) -> Option<PathBuf> {
+    slot_path(slot).map(|p| checkpoint_path_for_slot_path(&p))
+}
+
+fn checkpoint_level(state: &SaveState) -> String {
+    state
+        .last_level
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| state.continue_level())
+}
+
+fn parse_checkpoints_file(path: &Path) -> Option<Vec<SaveState>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    match toml::from_str::<CheckpointHistoryFile>(&text) {
+        Ok(file) => {
+            let mut out = Vec::with_capacity(file.checkpoints.len().min(MAX_CHECKPOINTS));
+            for entry in file.checkpoints.into_iter().take(MAX_CHECKPOINTS) {
+                let mut state = SaveState::from(entry.state);
+                if state.last_level.is_none() && !entry.level.is_empty() {
+                    state.last_level = Some(entry.level);
+                }
+                if state.updated_epoch_secs == 0 && entry.updated_epoch_secs > 0 {
+                    state.updated_epoch_secs = entry.updated_epoch_secs;
+                }
+                state.normalize_progression();
+                out.push(state);
+            }
+            Some(out)
+        }
+        Err(e) => {
+            log::warn!("save: failed to parse checkpoints {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+fn read_checkpoints_file(path: &Path) -> Vec<SaveState> {
+    if let Some(list) = parse_checkpoints_file(path) {
+        return list;
+    }
+    let bak = backup_path(path);
+    if bak.exists() {
+        if let Some(list) = parse_checkpoints_file(&bak) {
+            log::warn!(
+                "save: recovered checkpoints {} from backup {}",
+                path.display(),
+                bak.display()
+            );
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+fn write_checkpoints_file(path: &Path, states: &[SaveState]) -> bool {
+    let checkpoints = states
+        .iter()
+        .take(MAX_CHECKPOINTS)
+        .map(|s| StageCheckpointEntry {
+            level: checkpoint_level(s),
+            updated_epoch_secs: s.updated_epoch_secs,
+            state: SaveFile::from(s),
+        })
+        .collect();
+    let file = CheckpointHistoryFile { checkpoints };
+    let Ok(toml_str) = toml::to_string_pretty(&file) else { return false };
+    match write_atomic(path, &toml_str) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("save: could not write checkpoints {}: {e}", path.display());
+            false
+        }
+    }
 }
 
 fn active_slot_path() -> Option<PathBuf> {
@@ -1048,6 +1300,100 @@ cages = [5, 3, 2]
         let recovered = read_save_file(&path).expect("should recover from .bak when primary is corrupt");
         assert_eq!(recovered.stage_counts("wood_11").cages_found, 1);
         assert_eq!(recovered.stage_counts("wood_11").matuvus_found, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn rolling_stage_checkpoints_deduplicate_cap_at_three_round_trip_and_delete_with_slot() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("rh_checkpoint_test_{unique}"));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let s1 = tmp_dir.join("slot_1.toml");
+        let s2 = tmp_dir.join("slot_2.toml");
+        let s3 = tmp_dir.join("slot_3.toml");
+        let active = tmp_dir.join("active.txt");
+        let cp1 = tmp_dir.join("slot_1_checkpoints.toml");
+
+        let mut bank = SaveBank::load_from_paths(
+            [Some(s1.clone()), Some(s2.clone()), Some(s3.clone())],
+            Some(active.clone()),
+            None,
+        );
+        assert!(bank.checkpoints(0).is_empty());
+        assert!(bank.load_checkpoint(0, 0).is_none());
+
+        let make_state = |level: &str, score: i32, cages: i32, cage_name: &str| {
+            let mut st = SaveState::new_campaign();
+            st.record_stage_entered(level, false);
+            st.last_level = Some(level.to_owned());
+            st.scores[2] = score;
+            st.cages[2] = cages;
+            st.record_stage_cage(level, cage_name);
+            st
+        };
+
+        // 1. Record first checkpoint and verify deduplication on identical level/score/cages.
+        let cp_a = make_state("intro_10", 1200, 1, "Cage_A");
+        bank.record_stage_checkpoint(0, &cp_a);
+        assert_eq!(bank.checkpoints(0).len(), 1);
+        bank.record_stage_checkpoint(0, &cp_a);
+        assert_eq!(bank.checkpoints(0).len(), 1, "identical newest checkpoint must deduplicate");
+
+        // 2. Same level with updated score records a new checkpoint; adding 2 more stages caps at 3.
+        let cp_a2 = make_state("intro_10", 1800, 2, "Cage_A2");
+        let cp_b = make_state("wood_11", 4200, 3, "Cage_B");
+        let cp_c = make_state("wood_19", 6900, 5, "Cage_C");
+        bank.record_stage_checkpoint(0, &cp_a2);
+        bank.record_stage_checkpoint(0, &cp_b);
+        bank.record_stage_checkpoint(0, &cp_c);
+
+        let metas = bank.checkpoints(0);
+        assert_eq!(metas.len(), MAX_CHECKPOINTS);
+        assert_eq!(metas[0].index, 0);
+        assert_eq!(metas[0].level, "wood_19");
+        assert_eq!(metas[0].score, 6900);
+        assert_eq!(metas[0].cages, 5);
+        assert_eq!(metas[1].index, 1);
+        assert_eq!(metas[1].level, "wood_11");
+        assert_eq!(metas[1].score, 4200);
+        assert_eq!(metas[2].index, 2);
+        assert_eq!(metas[2].level, "intro_10");
+        assert_eq!(metas[2].score, 1800);
+        assert!(cp1.exists(), "slot_1_checkpoints.toml should be written atomically");
+
+        // 3. Reload a brand-new SaveBank from disk and verify full checkpoint round-trip.
+        let reloaded = SaveBank::load_from_paths(
+            [Some(s1.clone()), Some(s2.clone()), Some(s3.clone())],
+            Some(active.clone()),
+            None,
+        );
+        let reloaded_metas = reloaded.checkpoints(0);
+        assert_eq!(reloaded_metas.len(), MAX_CHECKPOINTS);
+        assert_eq!(reloaded_metas[0].level, "wood_19");
+        assert_eq!(reloaded_metas[1].level, "wood_11");
+        assert_eq!(reloaded_metas[2].level, "intro_10");
+
+        let loaded_mid = reloaded.load_checkpoint(0, 1).expect("checkpoint index 1 loads");
+        assert_eq!(loaded_mid.last_level.as_deref(), Some("wood_11"));
+        assert_eq!(loaded_mid.total_score(), 4200);
+        assert_eq!(loaded_mid.total_cages(), 3);
+        assert_eq!(loaded_mid.stage_counts("wood_11").cages_found, 1);
+        assert!(reloaded.load_checkpoint(0, MAX_CHECKPOINTS).is_none());
+        assert!(reloaded.checkpoints(1).is_empty());
+
+        // 4. Deleting slot 0 removes both the save slot and its checkpoint file (+ `.bak`).
+        assert!(write_save_file(&s1, &cp_c));
+        assert!(bank.delete_slot(0));
+        assert!(bank.checkpoints(0).is_empty());
+        assert!(bank.load_checkpoint(0, 0).is_none());
+        assert!(!s1.exists());
+        assert!(!cp1.exists());
+        assert!(!backup_path(&cp1).exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

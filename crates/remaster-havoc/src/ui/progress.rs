@@ -482,9 +482,11 @@ impl LevelSelectHub {
         let card_h = 212.0;
         let card_gap = 10.0;
         let arrow_w = 28.0;
-        let strip_h = card_h + 18.0; // reserves room for the horizontal scrollbar without overlapping cards
+        let safe_pad = f32::from(SCROLL_SAFE_PAD);
+        let strip_h = card_h + safe_pad * 2.0 + 18.0; // reserves safe padding for focus rings + scrollbar
         let strip_w = (panel_w - arrow_w * 2.0 - 12.0).max(260.0);
-        let content_total_w = CAMPAIGN_WORLDS.len() as f32 * card_w + (CAMPAIGN_WORLDS.len() - 1) as f32 * card_gap;
+        let content_total_w =
+            CAMPAIGN_WORLDS.len() as f32 * card_w + (CAMPAIGN_WORLDS.len() - 1) as f32 * card_gap + safe_pad * 2.0;
         let max_scroll_x = (content_total_w - strip_w).max(0.0);
 
         ui.allocate_ui_with_layout(
@@ -493,9 +495,11 @@ impl LevelSelectHub {
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Left scroll arrow button
+                // Left scroll arrow button (vertically aligned with the cards inside safe_pad)
                 let can_left = self.scroll_x > 2.0;
-                let (l_rect, l_resp) = ui.allocate_exact_size(Vec2::new(arrow_w, card_h), Sense::click());
+                let (l_col_rect, _) = ui.allocate_exact_size(Vec2::new(arrow_w, card_h + safe_pad * 2.0), Sense::hover());
+                let l_rect = Rect::from_min_size(Pos2::new(l_col_rect.min.x, l_col_rect.min.y + safe_pad), Vec2::new(arrow_w, card_h));
+                let l_resp = ui.interact(l_rect, ui.scope_id().with("worlds_scroll_left"), Sense::click());
                 paint_scroll_chevron_btn(ui.painter(), l_rect, true, can_left, l_resp.hovered());
                 if can_left && l_resp.clicked() {
                     self.scroll_delta_req -= card_w + card_gap;
@@ -519,62 +523,76 @@ impl LevelSelectHub {
                         }
 
                         let out = scroll.show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = card_gap;
-                                for (idx, world) in CAMPAIGN_WORLDS.iter().enumerate() {
-                                    let reached = active_save.map_or(world.env == 1, |s| s.is_world_unlocked(world.env));
-                                    let (done, total) = active_save.map_or((0, world.playable_count()), |s| s.world_progress(world.env));
-                                    let wc = active_save.map_or_else(
-                                        || CollectibleCounts {
-                                            cages_found: 0,
-                                            cages_total: world.total_cages(),
-                                            matuvus_found: 0,
-                                            matuvus_total: world.total_matuvus(),
-                                            tribelles_found: 0,
-                                            tribelles_total: world.total_tribelles(),
-                                            secrets_found: 0,
-                                            secrets_total: world.total_secrets(),
-                                        },
-                                        |s| s.world_counts(world.env),
-                                    );
-                                    let is_expanded = self.expanded_world == Some(world.env);
-                                    let is_focused = !self.in_chapters && page_nav.show_focus && self.focused_world == idx;
+                            scroll_safe_frame().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = card_gap;
+                                    for (idx, world) in CAMPAIGN_WORLDS.iter().enumerate() {
+                                        let reached = active_save.map_or(world.env == 1, |s| s.is_world_unlocked(world.env));
+                                        let (done, total) = active_save.map_or((0, world.playable_count()), |s| s.world_progress(world.env));
+                                        let wc = active_save.map_or_else(
+                                            || CollectibleCounts {
+                                                cages_found: 0,
+                                                cages_total: world.total_cages(),
+                                                matuvus_found: 0,
+                                                matuvus_total: world.total_matuvus(),
+                                                tribelles_found: 0,
+                                                tribelles_total: world.total_tribelles(),
+                                                secrets_found: 0,
+                                                secrets_total: world.total_secrets(),
+                                            },
+                                            |s| s.world_counts(world.env),
+                                        );
+                                        let is_expanded = self.expanded_world == Some(world.env);
+                                        let is_focused = !self.in_chapters && page_nav.show_focus && self.focused_world == idx;
 
-                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-                                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                    if self.scroll_to_world && self.focused_world == idx {
-                                        ui.scroll_to_rect(rect.expand2(Vec2::new(18.0, 0.0)), Some(egui::Align::Center));
-                                        self.scroll_to_world = false;
-                                    }
-                                    if resp.clicked() {
-                                        self.focused_world = idx;
-                                        self.in_chapters = false;
-                                        self.chapter_focus = 0;
-                                        if is_expanded {
-                                            self.expanded_world = None;
-                                        } else {
-                                            self.expanded_world = Some(world.env);
+                                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if self.scroll_to_world && self.focused_world == idx {
+                                            ui.scroll_to_rect(rect.expand2(Vec2::new(18.0, safe_pad)), Some(egui::Align::Center));
+                                            self.scroll_to_world = false;
                                         }
-                                    }
+                                        if resp.clicked() {
+                                            self.focused_world = idx;
+                                            self.in_chapters = false;
+                                            self.chapter_focus = 0;
+                                            if is_expanded {
+                                                self.expanded_world = None;
+                                            } else {
+                                                self.expanded_world = Some(world.env);
+                                            }
+                                        }
 
-                                    draw_world_card(
-                                        ui,
-                                        rect,
-                                        world,
-                                        covers.texture(world.env, reached),
-                                        reached,
-                                        done,
-                                        total,
-                                        wc,
-                                        is_expanded,
-                                        is_focused,
-                                        resp.hovered(),
-                                        lang,
-                                    );
-                                }
+                                        draw_world_card(
+                                            ui,
+                                            rect,
+                                            world,
+                                            covers.texture(world.env, reached),
+                                            reached,
+                                            done,
+                                            total,
+                                            wc,
+                                            is_expanded,
+                                            is_focused,
+                                            resp.hovered(),
+                                            lang,
+                                        );
+                                    }
+                                });
                             });
                         });
                         self.scroll_x = out.state.clamped_offset().x;
+                        let fade_rect = Rect::from_min_size(
+                            out.inner_rect.min,
+                            Vec2::new(out.inner_rect.width(), card_h + safe_pad * 2.0),
+                        );
+                        paint_horizontal_scroll_fades(
+                            ui.painter(),
+                            fade_rect,
+                            p.bg,
+                            self.scroll_x > 2.0,
+                            self.scroll_x < max_scroll_x - 2.0,
+                            28.0,
+                        );
 
                         // Translate vertical mouse wheel over the world strip into smooth horizontal scroll!
                         if out.inner_rect.contains(ui.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::new(-1.0, -1.0)))) {
@@ -590,7 +608,9 @@ impl LevelSelectHub {
 
                 // Right scroll arrow button
                 let can_right = self.scroll_x < max_scroll_x - 2.0;
-                let (r_rect, r_resp) = ui.allocate_exact_size(Vec2::new(arrow_w, card_h), Sense::click());
+                let (r_col_rect, _) = ui.allocate_exact_size(Vec2::new(arrow_w, card_h + safe_pad * 2.0), Sense::hover());
+                let r_rect = Rect::from_min_size(Pos2::new(r_col_rect.min.x, r_col_rect.min.y + safe_pad), Vec2::new(arrow_w, card_h));
+                let r_resp = ui.interact(r_rect, ui.scope_id().with("worlds_scroll_right"), Sense::click());
                 paint_scroll_chevron_btn(ui.painter(), r_rect, false, can_right, r_resp.hovered());
                 if can_right && r_resp.clicked() {
                     self.scroll_delta_req += card_w + card_gap;
@@ -833,7 +853,8 @@ impl LevelSelectHub {
                     .max_height(list_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        let row_w = (inner_w - 10.0).max(240.0);
+                        scroll_safe_frame().show(ui, |ui| {
+                        let row_w = (inner_w - 28.0).max(220.0);
                         ui.set_width(row_w);
                         ui.spacing_mut().item_spacing.y = 5.0;
 
@@ -971,6 +992,7 @@ impl LevelSelectHub {
                                 ui.scroll_to_rect(row_frame.response.rect.expand(12.0), None);
                             }
                         }
+                        });
                     });
             });
     }

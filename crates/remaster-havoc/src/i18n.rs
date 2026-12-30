@@ -3,7 +3,8 @@
 //! English, French, Spanish, Italian, and German.
 
 use crate::settings::{
-    BindAction, DlssMode, FpsCap, GraphicsQuality, HudStyle, Language, LightShadows, ThemeMode,
+    BindAction, DlssMode, FpsCap, GraphicsQuality, HudSafeZone, HudStyle, Language, LightShadows,
+    PromptStyle, ThemeMode,
 };
 
 /// Selects the localized string for `lang` across all 5 supported languages.
@@ -48,6 +49,23 @@ pub const fn hud_style_label(style: HudStyle, lang: Language) -> &'static str {
         HudStyle::Auto => t(lang, "Auto", "Auto", "Auto", "Auto", "Auto"),
         HudStyle::Modern => t(lang, "Modern", "Moderne", "Moderno", "Moderno", "Modern"),
         HudStyle::Classic => t(lang, "Classic 2003", "Classique 2003", "Clásico 2003", "Classico 2003", "Klassisch 2003"),
+    }
+}
+
+pub const fn hud_safe_zone_label(zone: HudSafeZone, lang: Language) -> &'static str {
+    match zone {
+        HudSafeZone::Edge => t(lang, "Edge", "Bords", "Bordes", "Bordi", "Rand"),
+        HudSafeZone::Ultrawide21x9 => "21:9",
+        HudSafeZone::Standard16x9 => "16:9",
+    }
+}
+
+pub const fn prompt_style_label(style: PromptStyle, lang: Language) -> &'static str {
+    match style {
+        PromptStyle::Auto => t(lang, "Auto", "Auto", "Auto", "Auto", "Auto"),
+        PromptStyle::Xbox => "Xbox",
+        PromptStyle::PlayStation => "PlayStation",
+        PromptStyle::Nintendo => "Nintendo",
     }
 }
 

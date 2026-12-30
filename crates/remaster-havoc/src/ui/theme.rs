@@ -220,6 +220,7 @@ impl UiPalette {
     }
 
     /// Subtle top-right ambient radial glow color.
+    #[allow(dead_code)]
     pub fn glow_color(self) -> Color32 {
         let [r, g, b, a] = self.glow_rgba;
         Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -604,22 +605,100 @@ pub fn body(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
-/// Makes the role fonts available to the menus (again, after they changed).
-pub fn install_fonts(ctx: &egui::Context, set: &FontSet) {
+/// Safe inner margin (in logical pixels) applied inside scrollable containers so
+/// focus rings (which stroke ~5 px outside widget bounds) and card borders never
+/// clip against a `ScrollArea` viewport edge.
+pub const SCROLL_SAFE_PAD: i8 = 8;
+
+/// Returns a transparent frame providing [`SCROLL_SAFE_PAD`] padding on all four
+/// sides inside a `ScrollArea`.
+pub fn scroll_safe_frame() -> egui::Frame {
+    egui::Frame::NONE.inner_margin(egui::Margin::same(SCROLL_SAFE_PAD))
+}
+
+/// Paints smooth alpha-gradient fade-outs along the left and/or right edges of a
+/// horizontally scrollable strip, with subtle directional chevrons when overflow
+/// exists on that side.
+pub fn paint_horizontal_scroll_fades(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    bg: Color32,
+    fade_left: bool,
+    fade_right: bool,
+    fade_w: f32,
+) {
+    let w = fade_w.min(rect.width() * 0.35).max(8.0);
+    let opaque = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 245);
+    let transparent = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+    let chev_col = current().ink_muted.gamma_multiply(0.75);
+
+    if fade_left {
+        let r = egui::Rect::from_min_max(rect.min, egui::pos2(rect.min.x + w, rect.max.y));
+        let mut m = egui::Mesh::default();
+        m.colored_vertex(r.left_top(), opaque);
+        m.colored_vertex(r.right_top(), transparent);
+        m.colored_vertex(r.right_bottom(), transparent);
+        m.colored_vertex(r.left_bottom(), opaque);
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(m));
+
+        let cx = r.min.x + (w * 0.30).min(10.0);
+        let cy = r.center().y;
+        let s = Stroke::new(1.8, chev_col);
+        painter.line_segment([egui::pos2(cx + 3.0, cy - 4.5), egui::pos2(cx - 2.0, cy)], s);
+        painter.line_segment([egui::pos2(cx - 2.0, cy), egui::pos2(cx + 3.0, cy + 4.5)], s);
+    }
+
+    if fade_right {
+        let r = egui::Rect::from_min_max(egui::pos2(rect.max.x - w, rect.min.y), rect.max);
+        let mut m = egui::Mesh::default();
+        m.colored_vertex(r.left_top(), transparent);
+        m.colored_vertex(r.right_top(), opaque);
+        m.colored_vertex(r.right_bottom(), opaque);
+        m.colored_vertex(r.left_bottom(), transparent);
+        m.add_triangle(0, 1, 2);
+        m.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(m));
+
+        let cx = r.max.x - (w * 0.30).min(10.0);
+        let cy = r.center().y;
+        let s = Stroke::new(1.8, chev_col);
+        painter.line_segment([egui::pos2(cx - 3.0, cy - 4.5), egui::pos2(cx + 2.0, cy)], s);
+        painter.line_segment([egui::pos2(cx + 2.0, cy), egui::pos2(cx - 3.0, cy + 4.5)], s);
+    }
+}
+
+/// Builds the [`FontDefinitions`] for all UI roles plus guaranteed fallbacks for
+/// both `Proportional` and `Monospace` (since `egui 0.38` omits built-in default
+/// fonts unless explicitly opted in).
+pub fn build_font_definitions(set: &FontSet) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    // egui's own fonts stay behind each role as fallbacks for missing characters
-    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let prop_fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mono_fallback = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     for role in Role::ALL {
         let name = format!("role-{}", role.key());
         let bytes = set.get(role).bytes.as_ref().clone();
         fonts.font_data.insert(name.clone(), FontData::from_owned(bytes).into());
-        let family: Vec<String> = std::iter::once(name).chain(fallback.iter().cloned()).collect();
+        let family: Vec<String> = std::iter::once(name.clone()).chain(prop_fallback.iter().cloned()).collect();
         if role == Role::MenuText {
             fonts.families.insert(FontFamily::Proportional, family.clone());
         }
         fonts.families.insert(FontFamily::Name(role.key().into()), family);
     }
-    ctx.set_fonts(fonts);
+    // Always register bundled UI fonts in `FontFamily::Monospace` so `FontId::monospace`
+    // (used for timestamps, filenames, and the Shift+F3 performance HUD) never renders tofu.
+    let mut mono_family = Vec::with_capacity(2 + mono_fallback.len());
+    mono_family.extend(mono_fallback);
+    mono_family.push(format!("role-{}", Role::MenuText.key()));
+    mono_family.push(format!("role-{}", Role::MenuTextBold.key()));
+    fonts.families.insert(FontFamily::Monospace, mono_family);
+    fonts
+}
+
+/// Makes the role fonts available to the menus (again, after they changed).
+pub fn install_fonts(ctx: &egui::Context, set: &FontSet) {
+    ctx.set_fonts(build_font_definitions(set));
 }
 
 /// Installs the active Light or Dark UI theme into `ctx` and updates the active palette.
@@ -743,18 +822,43 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
-/// A compact row of choices, one of them selected.
+/// A compact row of choices, one of them selected. Wraps cleanly onto multiple
+/// lines inside its frame whenever the available width is tighter than the
+/// single-line pill width (e.g. under long translations or Large UI scale).
 pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, choices: &[(&str, T)]) -> egui::Response {
     let p = current();
     let mut changed = false;
+
+    // Estimate single-line width so we stay compact when everything fits, and wrap
+    // gracefully inside the container when space is tight.
+    let single_line_w: f32 = {
+        let painter = ui.painter();
+        let mut sum = 6.0f32; // frame inner_margin (3px left + 3px right)
+        for (i, (label, _)) in choices.iter().enumerate() {
+            if i > 0 {
+                sum += 3.0;
+            }
+            let w = painter
+                .layout_no_wrap((*label).to_owned(), semibold(13.0), p.ink)
+                .size()
+                .x;
+            sum += w + 16.0; // button_padding.x * 2
+        }
+        sum
+    };
+    let avail_w = ui.available_width();
+    let needs_wrap = avail_w > 60.0 && single_line_w > avail_w + 1.0;
+
     // Lower `interact_size.y` inside the pill (global theme uses `34.0`) and wrap
-    // in a vertical centering scope so the pill stays strictly 30px tall (24px buttons
-    // + 3px top/bottom margin) and never touches or interrupts 54px/60px row borders.
+    // in a vertical centering scope so single-line pills stay strictly 30px tall
+    // (24px buttons + 3px top/bottom margin) and never touch row borders.
     let inner = ui.vertical(|ui| {
-        let pill_h = 30.0;
-        let avail_h = ui.available_height();
-        if avail_h > pill_h + 1.0 && avail_h < 200.0 {
-            ui.add_space(((avail_h - pill_h) * 0.5).floor());
+        if !needs_wrap {
+            let pill_h = 30.0;
+            let avail_h = ui.available_height();
+            if avail_h > pill_h + 1.0 && avail_h < 200.0 {
+                ui.add_space(((avail_h - pill_h) * 0.5).floor());
+            }
         }
         let frame = egui::Frame::new()
             .fill(p.surface)
@@ -762,10 +866,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, choices:
             .corner_radius(9.0)
             .inner_margin(egui::Margin::same(3));
         frame.show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
-            ui.horizontal(|ui| {
+            let render_buttons = |ui: &mut egui::Ui| {
                 for (label, v) in choices {
                     let sel = *value == *v;
                     let text = egui::RichText::new(*label)
@@ -781,7 +885,13 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, choices:
                         changed = true;
                     }
                 }
-            });
+            };
+            if needs_wrap {
+                ui.set_max_width((avail_w - 6.0).max(80.0));
+                ui.horizontal_wrapped(render_buttons);
+            } else {
+                ui.horizontal(render_buttons);
+            }
         })
     });
     let mut resp = inner.inner.response;
@@ -827,6 +937,32 @@ pub fn group_digits(n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_fonts_registers_non_empty_monospace_and_proportional_families() {
+        let dir = std::env::temp_dir().join(format!("rh-theme-fonts-{}", std::process::id()));
+        let set = crate::fonts::FontSet::load(&dir);
+        let defs = build_font_definitions(&set);
+        let prop = defs.families.get(&FontFamily::Proportional).expect("proportional family");
+        let mono = defs.families.get(&FontFamily::Monospace).expect("monospace family");
+        assert!(!prop.is_empty(), "Proportional family must not be empty");
+        assert!(!mono.is_empty(), "Monospace family must not be empty (prevents tofu glyphs)");
+        for name in prop.iter().chain(mono.iter()) {
+            assert!(defs.font_data.contains_key(name), "font `{name}` must exist in font_data");
+        }
+        // Verify egui can lay out monospace digits without panic and with positive advance width.
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, &set);
+        let mut width = 0.0f32;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let g = ui.painter().layout_no_wrap("02:45".to_owned(), FontId::monospace(13.0), Color32::WHITE);
+                width = g.size().x;
+            });
+        });
+        out.textures_delta.clear();
+        assert!(width > 20.0, "monospace timestamp should lay out with real glyph advances, got {width}");
+    }
 
     #[test]
     fn segmented_pill_fits_strictly_inside_settings_row_borders() {

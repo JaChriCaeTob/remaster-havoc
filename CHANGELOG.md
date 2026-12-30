@@ -2,6 +2,33 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.14.0] — 2026-12-30 — Instant Lazy Startup, Branded Loading Screens, Cutscene Theater & Soundtrack Jukebox, Fairy Council Menu Ambiance & Major QOL Suite
+
+### Added
+- **Fairy Council Main Menu Ambiance (`ui/menu_bg.rs`, `ui/extras_gallery.rs`, `ui/mod.rs`, `main.rs`)**: Lazily decodes Rayman 3's Fairy Council Entrance theme (`Play_MIt_Con_01IntroA_00`, `INTRO_17.HXC`) off the UI thread with smooth 1.4 s fade-in, seamless looping, live Master/Music/Mute/Background-Mute sync, and automatic handoff whenever gameplay, a cutscene, or the Jukebox takes over — paired with an animated Gaussian-blurred scenic Fairy Council background, drifting aurora light-blooms, and multi-depth glowing bokeh fireflies in both Dark and Light modes.
+- **Extras Cutscene Theater & Soundtrack Jukebox (`ui/extras_gallery.rs`)**: Browse and rewatch all `.bik` story and bonus cutscenes in fullscreen, or stream Rayman 3's original DARE `.HXC` world themes with a live 16-band spectrum equalizer, seekable progress bar, pure-vector transport controls, and a bounded horizontally scrollable world filter bar with smooth left/right edge fades.
+- **Branded Animated Loading Screens (`ui/loading.rs`, `assets/banner.png`)**: Replaces frozen startup/load waits with full-bleed branded loading screens featuring smooth Ken Burns drift, animated Lum progress bars, live stage/shader counters, and localized tips across all 5 languages.
+- **9 Quality-of-Life Features (`settings.rs`, `hud.rs`, `hud_classic.rs`, `post.wgsl`, `viewer.rs`, `save.rs`, `fps.rs`, `recomplauncher.json`)**:
+  - Auto-Pause on window focus loss & automatic Mute in background (`Alt+Tab`).
+  - Ultrawide HUD safe zone (`Edge`, `21:9`, `16:9`).
+  - Display Brightness & Contrast post-FX calibration.
+  - Mouse & Controller Invert-X plus manual Xbox / PlayStation / Nintendo button prompt override.
+  - Third-person Camera Distance slider & Camera Auto-Center toggle.
+  - Score-Attack / Speedrun HUD with live Stage & Campaign IGT timers and Combo Timer decay bar.
+  - Rolling 3-slot automatic Stage Checkpoints inside `Play` so you can roll back recent stages per save slot.
+  - Expanded `Shift+F3` Performance HUD with rolling 64-frame frametime graph, 1% low FPS, active GPU, DLSS mode, and internal render resolution.
+  - One-click **Clear Shader Cache** button in Options → Graphics.
+
+### Improved
+- **Instant Non-Blocking Startup & Faster Level Loading (`main.rs`, `render/mod.rs`, `render/level.rs`, `audio.rs`, `data.rs`)**: Shaders compile lazily on a parallel background worker so the Main Menu becomes interactive immediately (only showing the branded loading screen if you launch a level before compilation finishes), level geometry/AI/sound banks load concurrently, the CNT texture index and `FIXE.HXC` bank are cached across loads, and RT-GI surfels build lazily on demand.
+- **Dynamic Auto-Sizing Settings & Universal UI Safezones (`ui/mod.rs`, `ui/theme.rs`, `ui/progress.rs`, `ui/changelog_ui.rs`, `viewer.rs`)**: Added consistent 8 px inner safezone padding inside every `ScrollArea` so focus rings and borders never clip, and rewrote settings, cheats, and keybind rows to expand dynamically for wrapped multi-line translations and narrow/scaled viewports.
+
+### Fixed
+- **Missing Monospace Glyphs & Jukebox Bounds (`ui/theme.rs`, `ui/extras_gallery.rs`)**: Registered bundled UI fonts into `FontFamily::Monospace` (eliminating `□□□□□` tofu glyphs in Jukebox timestamps and the `Shift+F3` HUD), replaced Unicode media symbols with crisp pure-vector icons, and bounded the Jukebox world filter bar and Back button strictly inside the panel width.
+- **RecompLauncher TOML Paths & FFmpeg Auto-Installer (`settings.rs`, `video.rs`, `render/pipeline_cache.rs`)**: Serialized Windows paths with forward slashes and added self-healing TOML recovery for unescaped `game_dir` paths written by launchers, switched FFmpeg downloads to `curl -fsSL` with strict HTTP status verification, and hardened GPU shader cache validation.
+
+---
+
 ## [1.13.1] - 2026-12-30 - Modular Graphics Toggles, Decoupled Modern Lighting & Optical Shock Rocket Shockwave
 
 ### Added

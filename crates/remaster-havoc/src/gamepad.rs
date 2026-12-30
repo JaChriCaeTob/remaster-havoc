@@ -24,7 +24,7 @@ use gilrs::ev::filter::{axis_dpad_to_button, Filter, Jitter};
 use gilrs::ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder, Repeat, Replay, Ticks};
 use gilrs::{Axis, Button, EventType, Gamepad, GamepadId, Gilrs, GilrsBuilder, MappingSource};
 
-use crate::settings::ControllerSettings;
+use crate::settings::{ControllerSettings, PromptStyle};
 
 /// Tactile dual-motor haptic pulse requested by gameplay events.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +70,17 @@ impl ControllerKind {
             Self::Nintendo
         } else {
             Self::Generic
+        }
+    }
+
+    /// Resolves the effective button-prompt icon style, honoring an explicit
+    /// [`PromptStyle`] override or falling back to this auto-detected kind.
+    pub const fn apply_prompt_style(self, style: PromptStyle) -> Self {
+        match style {
+            PromptStyle::Auto => self,
+            PromptStyle::Xbox => Self::Xbox,
+            PromptStyle::PlayStation => Self::PlayStation,
+            PromptStyle::Nintendo => Self::Nintendo,
         }
     }
 }
@@ -382,7 +393,10 @@ impl GamepadManager {
             self.stop_rumble();
         }
         let Some(gilrs) = self.gilrs.as_mut() else {
-            return GamepadFrame { kind: self.active_kind, ..GamepadFrame::default() };
+            return GamepadFrame {
+                kind: self.active_kind.apply_prompt_style(settings.prompt_style),
+                ..GamepadFrame::default()
+            };
         };
         let jitter = Jitter { threshold: 0.004 };
         let mut hotplug_changed = false;
@@ -465,7 +479,10 @@ impl GamepadManager {
 
         let Some(id) = self.active else {
             self.nav.update([0, 0], dt);
-            return GamepadFrame { kind: self.active_kind, ..GamepadFrame::default() };
+            return GamepadFrame {
+                kind: self.active_kind.apply_prompt_style(settings.prompt_style),
+                ..GamepadFrame::default()
+            };
         };
         let gp = self.gilrs.as_ref().unwrap().gamepad(id);
         let dz = settings.deadzone.clamp(0.05, 0.35);
@@ -476,7 +493,10 @@ impl GamepadManager {
         let raw_ry = gp.value(Axis::RightStickY);
 
         let left_stick = move_stick_curve(raw_lx, raw_ly, dz);
-        let right_stick = camera_stick_curve(raw_rx, raw_ry, dz);
+        let mut right_stick = camera_stick_curve(raw_rx, raw_ry, dz);
+        if settings.invert_x && right_stick[0] != 0.0 {
+            right_stick[0] = -right_stick[0];
+        }
 
         let dpad_up = gp.is_pressed(Button::DPadUp);
         let dpad_down = gp.is_pressed(Button::DPadDown);
@@ -545,7 +565,7 @@ impl GamepadManager {
 
         GamepadFrame {
             connected: true,
-            kind: self.active_kind,
+            kind: self.active_kind.apply_prompt_style(settings.prompt_style),
             active_this_frame,
             left_stick,
             right_stick,
@@ -624,5 +644,20 @@ mod tests {
         assert_eq!(nav.update([0, -1], 0.07), [0, -1]);
         assert_eq!(nav.update([0, 0], 0.016), [0, 0]);
         assert_eq!(nav.update([0, 1], 0.016), [0, 1]);
+    }
+
+    #[test]
+    fn prompt_style_overrides_detected_controller_kind() {
+        for detected in [
+            ControllerKind::Generic,
+            ControllerKind::Xbox,
+            ControllerKind::PlayStation,
+            ControllerKind::Nintendo,
+        ] {
+            assert_eq!(detected.apply_prompt_style(PromptStyle::Auto), detected);
+            assert_eq!(detected.apply_prompt_style(PromptStyle::Xbox), ControllerKind::Xbox);
+            assert_eq!(detected.apply_prompt_style(PromptStyle::PlayStation), ControllerKind::PlayStation);
+            assert_eq!(detected.apply_prompt_style(PromptStyle::Nintendo), ControllerKind::Nintendo);
+        }
     }
 }

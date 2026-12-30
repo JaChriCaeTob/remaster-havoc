@@ -25,6 +25,8 @@ struct TonemapExtras {
     screen: vec4<f32>,
     // x = beat pulse (0..1), y = bass groove (0..1), z = music FX strength (0..1), w = radial zoom
     music_fx: vec4<f32>,
+    // x = display brightness (default 1.0), y = display contrast (default 1.0), zw = unused
+    calibration: vec4<f32>,
     // Each heat emitter: xy = screen UV, z = screen radius, w = shimmer strength
     heat_emitters: array<vec4<f32>, 12>,
 };
@@ -62,6 +64,14 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
 
 fn to_gamma(c: vec3<f32>) -> vec3<f32> {
     return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+}
+
+fn apply_calibration(gamma_rgb: vec3<f32>, brightness: f32, contrast: f32) -> vec3<f32> {
+    if (abs(brightness - 1.0) < 0.002 && abs(contrast - 1.0) < 0.002) {
+        return gamma_rgb;
+    }
+    let c = clamp((gamma_rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(c, vec3<f32>(1.0 / clamp(brightness, 0.5, 1.8)));
 }
 
 fn luma(c: vec3<f32>) -> f32 {
@@ -279,7 +289,8 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
             let rolled = 0.80 + 0.20 * tanh((peak - 0.80) / 0.70);
             col_lin *= rolled / peak;
         }
-        return vec4<f32>(to_gamma(col_lin), 1.0);
+        let gamma_rgb = apply_calibration(to_gamma(col_lin), extras.calibration.x, extras.calibration.y);
+        return vec4<f32>(gamma_rgb, 1.0);
     }
 
     // 1. Optional rising thermal heat shimmer (zero cost when no nearby heat emitters)
@@ -386,7 +397,7 @@ fn fs_tonemap(in: VsOut) -> @location(0) vec4<f32> {
     let vig = 1.0 - dot(p, p) * 0.09;
     col *= clamp(vig, 0.78, 1.0);
 
-    let gamma_rgb = to_gamma(col);
+    let gamma_rgb = apply_calibration(to_gamma(col), extras.calibration.x, extras.calibration.y);
     // Pack perceptual gamma luma in alpha ONLY when feeding the intermediate FXAA pass
     // (`extras.screen.w > 0.5`); direct swapchain writes (Classic / DLSS) keep `alpha = 1.0`
     // so Wayland/macOS compositors never treat dark areas as transparent.

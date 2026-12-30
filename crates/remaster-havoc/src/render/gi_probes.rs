@@ -173,190 +173,275 @@ pub struct GiSurfelBuildData {
     pub indices: Vec<u32>,
 }
 
+/// Deferred CPU snapshot captured in <1 ms during `LevelScene::upload_with_options(..., false)`
+/// so static RT/GI surfels can be built on demand if Experimental RT is enabled mid-level,
+/// without blocking initial level load or keeping CPU texture mip chains alive.
+pub struct GiSurfelLazySource {
+    vertices: Vec<super::level::Vertex>,
+    /// Filtered `(start_vertex, end_vertex, mat_albedo_linear, mat_emissive)` static opaque draws.
+    draws: Vec<(usize, usize, Vec3, f32)>,
+}
+
+impl GiSurfelLazySource {
+    /// Captures the static vertex buffer (`std::mem::take`) and filtered opaque draw metadata
+    /// before `LevelScene::upload_with_options` frees CPU texture mip chains.
+    pub fn capture(data: &mut LevelSceneData) -> Self {
+        let mat_avg = compute_material_albedo_emissive(data);
+        let draws = collect_surfel_draw_ranges(data, &mat_avg);
+        let vertices = if draws.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut data.vertices)
+        };
+        Self { vertices, draws }
+    }
+
+    /// Builds the full clustered surfel cloud & O(1) spatial hash grid, consuming and
+    /// immediately releasing the retained static vertex buffer.
+    #[allow(dead_code)]
+    pub fn build(self) -> GiSurfelBuildData {
+        build_surfels_from_draws(&self.vertices, &self.draws)
+    }
+}
+
+fn compute_material_albedo_emissive(data: &LevelSceneData) -> Vec<(Vec3, f32)> {
+    let mut tex_avg: Vec<Option<Vec3>> = vec![None; data.textures.len()];
+    data.materials
+        .iter()
+        .map(|m| {
+            let Some(l0) = m.layers.first() else {
+                return (Vec3::splat(0.45), 0.0);
+            };
+            let tex = &data.textures[l0.texture];
+            let avg = *tex_avg[l0.texture]
+                .get_or_insert_with(|| average_texture_linear_rgb(&tex.data));
+            let is_lava = m.water().is_some_and(|w| w.lava) && !m.additive;
+            let is_stained_glass = tex.path.contains("vitrail") && !m.additive;
+            let em = if is_stained_glass {
+                0.82
+            } else if is_lava {
+                0.90
+            } else if tex.light && !m.additive {
+                0.65
+            } else {
+                0.0
+            };
+            (avg, em)
+        })
+        .collect()
+}
+
+fn collect_surfel_draw_ranges(
+    data: &LevelSceneData,
+    mat_avg: &[(Vec3, f32)],
+) -> Vec<(usize, usize, Vec3, f32)> {
+    let mut ranges = Vec::new();
+    for d in &data.draws {
+        if d.initially_hidden || d.modern_only || d.reflection_only || d.is_cauldron_legacy {
+            continue;
+        }
+        let m = &data.materials[d.material];
+        let Some(l0) = m.layers.first() else { continue };
+        let tex = &data.textures[l0.texture];
+        let is_lava = m.water().is_some_and(|w| w.lava) && !m.additive;
+        let is_dry_mirror = m.water().is_some_and(|w| !w.lava && w.waves < 0.01) && !m.additive;
+        let is_stained_glass = tex.path.contains("vitrail") && !m.additive;
+        let skip = m.weighted
+            || (m.water().is_some() && !is_lava && !is_dry_mirror)
+            || (m.glass().is_some() && !is_stained_glass)
+            || m.bubble().is_some()
+            || m.shockwave().is_some()
+            || m.rune_shield().is_some()
+            || m.cobweb().is_some()
+            || m.liquid_glass().is_some()
+            || m.insect_wing().is_some()
+            || m.additive
+            || (!is_stained_glass && tex.transparent && tex.data.alpha == AlphaUse::Blend);
+        if skip {
+            continue;
+        }
+        let start = d.vertices.start as usize;
+        let end = (d.vertices.end as usize).min(data.vertices.len());
+        if end <= start {
+            continue;
+        }
+        let (mat_albedo, mat_em) = mat_avg[d.material];
+        ranges.push((start, end, mat_albedo, mat_em));
+    }
+    ranges
+}
+
+fn build_surfels_from_draws(
+    vertices: &[super::level::Vertex],
+    draws: &[(usize, usize, Vec3, f32)],
+) -> GiSurfelBuildData {
+    // Cluster static opaque triangles into `2.5u` world voxels × 6 cardinal normal buckets.
+    const CLUSTER_CELL: f32 = 2.5;
+    let inv_cluster = 1.0 / CLUSTER_CELL;
+    let mut clusters: HashMap<(i32, i32, i32, u8), SurfelAccum> = HashMap::with_capacity(8192);
+
+    for &(start, end, mat_albedo, mat_em) in draws {
+        let clamped_end = end.min(vertices.len());
+        if clamped_end <= start {
+            continue;
+        }
+        for tri in vertices[start..clamped_end].chunks_exact(3) {
+            let p0 = Vec3::from(tri[0].position);
+            let p1 = Vec3::from(tri[1].position);
+            let p2 = Vec3::from(tri[2].position);
+            let cross = (p1 - p0).cross(p2 - p0);
+            let area = cross.length() * 0.5;
+            if area < 0.04 || !area.is_finite() {
+                continue;
+            }
+            let n = cross / (area * 2.0);
+            let center = (p0 + p1 + p2) * (1.0 / 3.0);
+            let vc = (Vec3::from_slice(&tri[0].color[..3])
+                + Vec3::from_slice(&tri[1].color[..3])
+                + Vec3::from_slice(&tri[2].color[..3]))
+                * (1.0 / 3.0);
+            let v_lin = Vec3::new(srgb_to_linear(vc.x), srgb_to_linear(vc.y), srgb_to_linear(vc.z));
+            // Peak linear channel preserves strongly chromatic baked lights (emerald cave walls,
+            // cobalt cliffs, warm lanterns) without crushing blue/red channels via Rec.709 weights.
+            let baked_peak = v_lin.max_element().clamp(0.02, 2.0);
+            let tint = (v_lin / baked_peak.max(0.08)).clamp(Vec3::splat(0.08), Vec3::ONE);
+            let alb = (mat_albedo * tint).clamp(Vec3::splat(0.03), Vec3::ONE);
+
+            let key = (
+                (center.x * inv_cluster).floor() as i32,
+                (center.y * inv_cluster).floor() as i32,
+                (center.z * inv_cluster).floor() as i32,
+                normal_octant(n),
+            );
+            clusters
+                .entry(key)
+                .and_modify(|e| {
+                    e.pos_w += center * area;
+                    e.norm_w += n * area;
+                    e.albedo_w += alb * area;
+                    e.baked_w += baked_peak * area;
+                    e.emissive_w += mat_em * area;
+                    e.area += area;
+                })
+                .or_insert(SurfelAccum {
+                    pos_w: center * area,
+                    norm_w: n * area,
+                    albedo_w: alb * area,
+                    baked_w: baked_peak * area,
+                    emissive_w: mat_em * area,
+                    area,
+                });
+        }
+    }
+
+    let mut ranked: Vec<(f32, GpuGiSurfel)> = clusters
+        .into_values()
+        .filter_map(|c| {
+            if c.area <= 0.08 {
+                return None;
+            }
+            let inv_a = 1.0 / c.area;
+            let pos = c.pos_w * inv_a;
+            let n = (c.norm_w * inv_a).normalize_or_zero();
+            if n == Vec3::ZERO {
+                return None;
+            }
+            let alb = (c.albedo_w * inv_a).clamp(Vec3::splat(0.03), Vec3::ONE);
+            let baked = (c.baked_w * inv_a).clamp(0.02, 2.0);
+            let em = (c.emissive_w * inv_a).clamp(0.0, 1.5);
+            let radius = (c.area / std::f32::consts::PI).sqrt().clamp(0.55, 2.05);
+            // Rank strictly by surface area so solid wall/floor/ceiling occluders NEVER get
+            // evicted from spatial hash buckets by small emissive surfaces behind walls!
+            let score = c.area;
+            Some((
+                score,
+                GpuGiSurfel {
+                    pos_radius: [pos.x, pos.y, pos.z, radius],
+                    normal_emissive: [n.x, n.y, n.z, em],
+                    albedo_baked: [alb.x, alb.y, alb.z, baked],
+                },
+            ))
+        })
+        .collect();
+
+    if ranked.len() > MAX_SURFELS {
+        ranked.select_nth_unstable_by(MAX_SURFELS, |a, b| b.0.total_cmp(&a.0));
+        ranked.truncate(MAX_SURFELS);
+    }
+
+    let mut surfels: Vec<GpuGiSurfel> = ranked.into_iter().map(|(_, s)| s).collect();
+    let surfel_count = surfels.len();
+    if surfels.is_empty() {
+        surfels.push(GpuGiSurfel::zeroed());
+    }
+
+    // Build O(1) spatial hash buckets (`SURFEL_CELL = 5.0u`)
+    let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); HASH_BUCKETS];
+    let inv_cell = 1.0 / SURFEL_CELL;
+    for (i, s) in surfels.iter().enumerate().take(surfel_count) {
+        let c = IVec3::new(
+            (s.pos_radius[0] * inv_cell).floor() as i32,
+            (s.pos_radius[1] * inv_cell).floor() as i32,
+            (s.pos_radius[2] * inv_cell).floor() as i32,
+        );
+        let h = hash_cell(c);
+        if bucket_lists[h].len() < 12 {
+            bucket_lists[h].push(i as u32);
+        }
+    }
+
+    let mut buckets: Vec<[u32; 2]> = Vec::with_capacity(HASH_BUCKETS);
+    let mut indices: Vec<u32> = Vec::with_capacity(surfel_count.max(1));
+    for list in &bucket_lists {
+        let start = indices.len() as u32;
+        let cnt = list.len() as u32;
+        indices.extend_from_slice(list);
+        buckets.push([start, cnt]);
+    }
+    if indices.is_empty() {
+        indices.push(0);
+    }
+
+    GiSurfelBuildData { surfel_count, surfels, buckets, indices }
+}
+
 impl GiSurfelBuildData {
     /// Extracts clustered static surfels + O(1) spatial hash grid on CPU (safe on worker threads).
     pub fn build(data: &LevelSceneData) -> Self {
-        let mat_avg: Vec<(Vec3, f32)> = data
-            .materials
-            .iter()
-            .map(|m| {
-                let Some(l0) = m.layers.first() else {
-                    return (Vec3::splat(0.45), 0.0);
-                };
-                let tex = &data.textures[l0.texture];
-                let avg = average_texture_linear_rgb(&tex.data);
-                let is_lava = m.water().is_some_and(|w| w.lava) && !m.additive;
-                let is_stained_glass = tex.path.contains("vitrail") && !m.additive;
-                let em = if is_stained_glass {
-                    0.82
-                } else if is_lava {
-                    0.90
-                } else if tex.light && !m.additive {
-                    0.65
-                } else {
-                    0.0
-                };
-                (avg, em)
-            })
-            .collect();
-
-        // Cluster static opaque triangles into `2.5u` world voxels × 6 cardinal normal buckets.
-        const CLUSTER_CELL: f32 = 2.5;
-        let inv_cluster = 1.0 / CLUSTER_CELL;
-        let mut clusters: HashMap<(i32, i32, i32, u8), SurfelAccum> = HashMap::with_capacity(8192);
-
-        for d in &data.draws {
-            if d.initially_hidden || d.modern_only || d.reflection_only || d.is_cauldron_legacy {
-                continue;
-            }
-            let m = &data.materials[d.material];
-            let Some(l0) = m.layers.first() else { continue };
-            let tex = &data.textures[l0.texture];
-            let is_lava = m.water().is_some_and(|w| w.lava) && !m.additive;
-            let is_dry_mirror = m.water().is_some_and(|w| !w.lava && w.waves < 0.01) && !m.additive;
-            let is_stained_glass = tex.path.contains("vitrail") && !m.additive;
-            let skip = m.weighted
-                || (m.water().is_some() && !is_lava && !is_dry_mirror)
-                || (m.glass().is_some() && !is_stained_glass)
-                || m.bubble().is_some()
-                || m.shockwave().is_some()
-                || m.rune_shield().is_some()
-                || m.cobweb().is_some()
-                || m.liquid_glass().is_some()
-                || m.insect_wing().is_some()
-                || m.additive
-                || (!is_stained_glass && tex.transparent && tex.data.alpha == AlphaUse::Blend);
-            if skip {
-                continue;
-            }
-            let (mat_albedo, mat_em) = mat_avg[d.material];
-            let start = d.vertices.start as usize;
-            let end = (d.vertices.end as usize).min(data.vertices.len());
-            if end <= start {
-                continue;
-            }
-            for tri in data.vertices[start..end].chunks_exact(3) {
-                let p0 = Vec3::from(tri[0].position);
-                let p1 = Vec3::from(tri[1].position);
-                let p2 = Vec3::from(tri[2].position);
-                let cross = (p1 - p0).cross(p2 - p0);
-                let area = cross.length() * 0.5;
-                if area < 0.04 || !area.is_finite() {
-                    continue;
-                }
-                let n = cross / (area * 2.0);
-                let center = (p0 + p1 + p2) * (1.0 / 3.0);
-                let vc = (Vec3::from_slice(&tri[0].color[..3])
-                    + Vec3::from_slice(&tri[1].color[..3])
-                    + Vec3::from_slice(&tri[2].color[..3]))
-                    * (1.0 / 3.0);
-                let v_lin = Vec3::new(srgb_to_linear(vc.x), srgb_to_linear(vc.y), srgb_to_linear(vc.z));
-                // Peak linear channel preserves strongly chromatic baked lights (emerald cave walls,
-                // cobalt cliffs, warm lanterns) without crushing blue/red channels via Rec.709 weights.
-                let baked_peak = v_lin.max_element().clamp(0.02, 2.0);
-                let tint = (v_lin / baked_peak.max(0.08)).clamp(Vec3::splat(0.08), Vec3::ONE);
-                let alb = (mat_albedo * tint).clamp(Vec3::splat(0.03), Vec3::ONE);
-
-                let key = (
-                    (center.x * inv_cluster).floor() as i32,
-                    (center.y * inv_cluster).floor() as i32,
-                    (center.z * inv_cluster).floor() as i32,
-                    normal_octant(n),
-                );
-                clusters
-                    .entry(key)
-                    .and_modify(|e| {
-                        e.pos_w += center * area;
-                        e.norm_w += n * area;
-                        e.albedo_w += alb * area;
-                        e.baked_w += baked_peak * area;
-                        e.emissive_w += mat_em * area;
-                        e.area += area;
-                    })
-                    .or_insert(SurfelAccum {
-                        pos_w: center * area,
-                        norm_w: n * area,
-                        albedo_w: alb * area,
-                        baked_w: baked_peak * area,
-                        emissive_w: mat_em * area,
-                        area,
-                    });
-            }
-        }
-
-        let mut ranked: Vec<(f32, GpuGiSurfel)> = clusters
-            .into_values()
-            .filter_map(|c| {
-                if c.area <= 0.08 {
-                    return None;
-                }
-                let inv_a = 1.0 / c.area;
-                let pos = c.pos_w * inv_a;
-                let n = (c.norm_w * inv_a).normalize_or_zero();
-                if n == Vec3::ZERO {
-                    return None;
-                }
-                let alb = (c.albedo_w * inv_a).clamp(Vec3::splat(0.03), Vec3::ONE);
-                let baked = (c.baked_w * inv_a).clamp(0.02, 2.0);
-                let em = (c.emissive_w * inv_a).clamp(0.0, 1.5);
-                let radius = (c.area / std::f32::consts::PI).sqrt().clamp(0.55, 2.05);
-                // Rank strictly by surface area so solid wall/floor/ceiling occluders NEVER get
-                // evicted from spatial hash buckets by small emissive surfaces behind walls!
-                let score = c.area;
-                Some((
-                    score,
-                    GpuGiSurfel {
-                        pos_radius: [pos.x, pos.y, pos.z, radius],
-                        normal_emissive: [n.x, n.y, n.z, em],
-                        albedo_baked: [alb.x, alb.y, alb.z, baked],
-                    },
-                ))
-            })
-            .collect();
-
-        if ranked.len() > MAX_SURFELS {
-            ranked.select_nth_unstable_by(MAX_SURFELS, |a, b| b.0.total_cmp(&a.0));
-            ranked.truncate(MAX_SURFELS);
-        }
-
-        let mut surfels: Vec<GpuGiSurfel> = ranked.into_iter().map(|(_, s)| s).collect();
-        let surfel_count = surfels.len();
-        if surfels.is_empty() {
-            surfels.push(GpuGiSurfel::zeroed());
-        }
-
-        // Build O(1) spatial hash buckets (`SURFEL_CELL = 4.0u`)
-        let mut bucket_lists: Vec<Vec<u32>> = vec![Vec::new(); HASH_BUCKETS];
-        let inv_cell = 1.0 / SURFEL_CELL;
-        for (i, s) in surfels.iter().enumerate().take(surfel_count) {
-            let c = IVec3::new(
-                (s.pos_radius[0] * inv_cell).floor() as i32,
-                (s.pos_radius[1] * inv_cell).floor() as i32,
-                (s.pos_radius[2] * inv_cell).floor() as i32,
-            );
-            let h = hash_cell(c);
-            if bucket_lists[h].len() < 12 {
-                bucket_lists[h].push(i as u32);
-            }
-        }
-
-        let mut buckets: Vec<[u32; 2]> = Vec::with_capacity(HASH_BUCKETS);
-        let mut indices: Vec<u32> = Vec::with_capacity(surfel_count.max(1));
-        for list in &bucket_lists {
-            let start = indices.len() as u32;
-            let cnt = list.len() as u32;
-            indices.extend_from_slice(list);
-            buckets.push([start, cnt]);
-        }
-        if indices.is_empty() {
-            indices.push(0);
-        }
-
-        Self { surfel_count, surfels, buckets, indices }
+        let mat_avg = compute_material_albedo_emissive(data);
+        let draws = collect_surfel_draw_ranges(data, &mat_avg);
+        build_surfels_from_draws(&data.vertices, &draws)
     }
 }
 
 impl SceneGiSurfels {
+    /// Creates an empty placeholder surfel cloud with tiny 1-element dummy storage buffers
+    /// (`surfel_count: 0`, zero logging spam, <0.1 ms) for levels loaded with Experimental RT off.
+    pub fn empty(device: &wgpu::Device) -> Self {
+        let surfel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gi surfels empty"),
+            contents: bytemuck::bytes_of(&GpuGiSurfel::zeroed()),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let bucket_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gi surfel buckets empty"),
+            contents: bytemuck::cast_slice(&vec![[0u32; 2]; HASH_BUCKETS]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gi surfel indices empty"),
+            contents: bytemuck::bytes_of(&0u32),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        Self {
+            id: NEXT_GI_SCENE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            surfel_count: 0,
+            surfel_buf,
+            bucket_buf,
+            index_buf,
+        }
+    }
+
     /// Uploads pre-built CPU surfels + spatial hash grid to GPU storage buffers.
     pub fn upload_prebuilt(device: &wgpu::Device, prebuilt: GiSurfelBuildData) -> Self {
         let surfel_count = prebuilt.surfel_count;
@@ -973,6 +1058,31 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuGiSurfel>(), 48);
         assert_eq!(std::mem::size_of::<GpuGiPointLight>(), 64);
         assert_eq!(std::mem::size_of::<GiProbeUniform>(), 128);
+    }
+
+    #[test]
+    fn lazy_surfel_builder_produces_valid_surfels_and_handles_empty() {
+        let empty = build_surfels_from_draws(&[], &[]);
+        assert_eq!(empty.surfel_count, 0);
+        assert_eq!(empty.surfels.len(), 1);
+        assert_eq!(empty.buckets.len(), HASH_BUCKETS);
+        assert_eq!(empty.indices.len(), 1);
+
+        let v = |pos: [f32; 3]| super::super::level::Vertex {
+            position: pos,
+            color: [0.8, 0.9, 0.7, 1.0],
+            uv0: [0.0, 0.0],
+            uv1: [0.0, 0.0],
+            weights: [1.0, 0.0],
+            wind: [0.0; 4],
+            normal: [0.0, 0.0, 1.0],
+        };
+        let verts = vec![v([0.0, 0.0, 0.0]), v([4.0, 0.0, 0.0]), v([0.0, 4.0, 0.0])];
+        let built = build_surfels_from_draws(&verts, &[(0, 3, Vec3::new(0.4, 0.6, 0.3), 0.0)]);
+        assert_eq!(built.surfel_count, 1);
+        assert!(built.surfels[0].normal_emissive[2] > 0.99);
+        assert!(built.surfels[0].pos_radius[3] >= 0.55);
+        assert!(!built.indices.is_empty());
     }
 
     #[test]

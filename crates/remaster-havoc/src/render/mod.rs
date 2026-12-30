@@ -409,10 +409,13 @@ pub struct Renderer {
     hdr_format: wgpu::TextureFormat,
     pub(crate) material_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
-    /// Shader + layout retained for lazily building mirrored reflection pipelines
-    /// at either `1×` (half-res rippled water) or `SAMPLES` (full-res solid mirrors).
+    /// Shader + layout + persistent pipeline cache retained for lazily building
+    /// alternate sample-count (`1×` / `SAMPLES`) and mirrored reflection pipelines
+    /// on demand (or via [`Renderer::warm_alternate_pipelines`]) while keeping the
+    /// on-disk GPU shader cache up to date.
     level_shader: wgpu::ShaderModule,
     level_layout: wgpu::PipelineLayout,
+    pipe_cache: pipeline_cache::ShaderPipelineCache,
     mover_buf: wgpu::Buffer,
     last_mover_scene: u64,
     last_mover_ver: u64,
@@ -465,6 +468,466 @@ pub struct Renderer {
     last_sun_focus: glam::Vec3,
 }
 
+/// High-level phase reported to the startup loading screen while `Renderer`
+/// compiles or loads cached GPU pipelines on the background worker thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitStage {
+    OpeningCache,
+    WorldShaders,
+    ShadowsAndLighting,
+    FoliageAndCloth,
+    WaterAndGlass,
+    VolumetricVfx,
+    RayTracingGi,
+    CharacterSkinning,
+    InitializingDlss,
+    PostProcessing,
+    SavingCache,
+    Ready,
+}
+
+impl InitStage {
+    pub fn label(self, lang: crate::settings::Language) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::OpeningCache => t(
+                lang,
+                "Opening GPU shader cache…",
+                "Ouverture du cache de shaders GPU…",
+                "Abriendo caché de shaders GPU…",
+                "Apertura cache shader GPU…",
+                "Öffne GPU-Shader-Cache…",
+            ),
+            Self::WorldShaders => t(
+                lang,
+                "Compiling world & PBR shaders…",
+                "Compilation des shaders du monde et PBR…",
+                "Compilando shaders del mundo y PBR…",
+                "Compilazione shader mondo e PBR…",
+                "Kompiliere Welt- & PBR-Shader…",
+            ),
+            Self::ShadowsAndLighting => t(
+                lang,
+                "Compiling shadows & dynamic lighting…",
+                "Compilation des ombres et de l'éclairage…",
+                "Compilando sombras e iluminación dinámica…",
+                "Compilazione ombre e illuminazione…",
+                "Kompiliere Schatten & dynamisches Licht…",
+            ),
+            Self::FoliageAndCloth => t(
+                lang,
+                "Compiling foliage, fur & cloth shaders…",
+                "Compilation du feuillage, fourrure et tissu…",
+                "Compilando follaje, pelaje y tela…",
+                "Compilazione fogliame, pelo e tessuti…",
+                "Kompiliere Vegetation, Fell & Stoff…",
+            ),
+            Self::WaterAndGlass => t(
+                lang,
+                "Compiling water, glass & crystal shaders…",
+                "Compilation de l'eau, du verre et des cristaux…",
+                "Compilando agua, vidrio y cristales…",
+                "Compilazione acqua, vetro e cristalli…",
+                "Kompiliere Wasser-, Glas- & Kristall-Shader…",
+            ),
+            Self::VolumetricVfx => t(
+                lang,
+                "Compiling volumetric fire, rays & VFX…",
+                "Compilation des flammes, rayons et VFX…",
+                "Compilando fuego volumétrico, rayos y VFX…",
+                "Compilazione fiamme, raggi e VFX…",
+                "Kompiliere volumetrisches Feuer, Strahlen & VFX…",
+            ),
+            Self::RayTracingGi => t(
+                lang,
+                "Compiling ambient occlusion & GI shaders…",
+                "Compilation de l'occlusion ambiante et GI…",
+                "Compilando oclusión ambiental e IG…",
+                "Compilazione occlusione ambientale e GI…",
+                "Kompiliere Umgebungsverdeckung & GI…",
+            ),
+            Self::CharacterSkinning => t(
+                lang,
+                "Compiling character skinning & tessellation…",
+                "Compilation du skinning et de la tessellation…",
+                "Compilando skinning y teselación…",
+                "Compilazione skinning e tassellazione…",
+                "Kompiliere Charakter-Skinning & Tessellation…",
+            ),
+            Self::InitializingDlss => t(
+                lang,
+                "Initializing upscaling & NVIDIA DLSS…",
+                "Initialisation de l'upscaling et NVIDIA DLSS…",
+                "Inicializando reescalado y NVIDIA DLSS…",
+                "Inizializzazione upscaling e NVIDIA DLSS…",
+                "Initialisiere Upscaling & NVIDIA DLSS…",
+            ),
+            Self::PostProcessing => t(
+                lang,
+                "Compiling HDR bloom & post-processing…",
+                "Compilation du bloom HDR et post-traitement…",
+                "Compilando bloom HDR y posprocesado…",
+                "Compilazione bloom HDR e post-processing…",
+                "Kompiliere HDR-Bloom & Nachbearbeitung…",
+            ),
+            Self::SavingCache => t(
+                lang,
+                "Saving compiled shader cache…",
+                "Enregistrement du cache de shaders…",
+                "Guardando caché de shaders compilados…",
+                "Salvataggio cache shader compilati…",
+                "Speichere kompilierten Shader-Cache…",
+            ),
+            Self::Ready => t(
+                lang,
+                "Ready!",
+                "Prêt !",
+                "¡Listo!",
+                "Pronto!",
+                "Fertig!",
+            ),
+        }
+    }
+}
+
+/// Snapshot of background renderer initialization progress for the UI loading screen.
+#[derive(Debug, Clone, Copy)]
+pub struct InitProgressSnapshot {
+    pub done: u32,
+    pub total: u32,
+    pub stage: InitStage,
+    pub cache_warm: bool,
+}
+
+impl InitProgressSnapshot {
+    pub fn fraction(self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Thread-safe progress tracker shared between `renderer-init` and the UI thread.
+pub struct InitProgress {
+    done: std::sync::atomic::AtomicU32,
+    total: std::sync::atomic::AtomicU32,
+    stage: std::sync::Mutex<InitStage>,
+    cache_warm: std::sync::atomic::AtomicBool,
+}
+
+impl InitProgress {
+    pub const TOTAL_STEPS: u32 = 52;
+    pub const TWO_PHASE_TOTAL_STEPS: u32 = 36;
+
+    pub fn new() -> Self {
+        Self::new_with_total(Self::TOTAL_STEPS)
+    }
+
+    pub fn new_with_total(total: u32) -> Self {
+        Self {
+            done: std::sync::atomic::AtomicU32::new(0),
+            total: std::sync::atomic::AtomicU32::new(total.max(1)),
+            stage: std::sync::Mutex::new(InitStage::OpeningCache),
+            cache_warm: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn total_steps_for_samples(preferred_samples: Option<u32>) -> u32 {
+        if preferred_samples.is_some() {
+            Self::TWO_PHASE_TOTAL_STEPS
+        } else {
+            Self::TOTAL_STEPS
+        }
+    }
+
+    pub fn set_total(&self, total: u32) {
+        self.total.store(total.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_stage(&self, stage: InitStage) {
+        if let Ok(mut g) = self.stage.lock() {
+            *g = stage;
+        }
+    }
+
+    pub fn advance(&self, stage: InitStage) {
+        self.set_stage(stage);
+        let prev = self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        if prev + 1 > total {
+            self.done.store(total, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_cache_warm(&self, warm: bool) {
+        self.cache_warm.store(warm, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn finish(&self) {
+        self.set_stage(InitStage::Ready);
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        self.done.store(total, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> InitProgressSnapshot {
+        let stage = self.stage.lock().map(|g| *g).unwrap_or(InitStage::OpeningCache);
+        InitProgressSnapshot {
+            done: self.done.load(std::sync::atomic::Ordering::Relaxed),
+            total: self.total.load(std::sync::atomic::Ordering::Relaxed),
+            stage,
+            cache_warm: self.cache_warm.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for InitProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// High-level phase reported to the level loading overlay while a level loads
+/// on the background worker thread and uploads to the GPU.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum LevelLoadStage {
+    ReadingLevel = 0,
+    GeometryAndTextures = 1,
+    CharactersAndAi = 2,
+    LoadingAudio = 3,
+    BuildingLighting = 4,
+    UploadingGpu = 5,
+    Ready = 6,
+}
+
+#[allow(dead_code)]
+impl LevelLoadStage {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::ReadingLevel,
+            1 => Self::GeometryAndTextures,
+            2 => Self::CharactersAndAi,
+            3 => Self::LoadingAudio,
+            4 => Self::BuildingLighting,
+            5 => Self::UploadingGpu,
+            _ => Self::Ready,
+        }
+    }
+
+    pub fn label(self, lang: crate::settings::Language) -> &'static str {
+        use crate::i18n::t;
+        match self {
+            Self::ReadingLevel => t(
+                lang,
+                "Reading level data…",
+                "Lecture des données du niveau…",
+                "Leyendo datos del nivel…",
+                "Lettura dati del livello…",
+                "Lese Leveldaten…",
+            ),
+            Self::GeometryAndTextures => t(
+                lang,
+                "Building geometry & textures…",
+                "Construction de la géométrie et des textures…",
+                "Construyendo geometría y texturas…",
+                "Costruzione geometria e texture…",
+                "Erstelle Geometrie & Texturen…",
+            ),
+            Self::CharactersAndAi => t(
+                lang,
+                "Loading characters & scripts…",
+                "Chargement des personnages et scripts…",
+                "Cargando personajes y scripts…",
+                "Caricamento personaggi e script…",
+                "Lade Charaktere & Skripte…",
+            ),
+            Self::LoadingAudio => t(
+                lang,
+                "Loading audio & music…",
+                "Chargement de l'audio et de la musique…",
+                "Cargando audio y música…",
+                "Caricamento audio e musica…",
+                "Lade Audio & Musik…",
+            ),
+            Self::BuildingLighting => t(
+                lang,
+                "Building lighting & atmosphere…",
+                "Calcul de l'éclairage et de l'atmosphère…",
+                "Construyendo iluminación y atmósfera…",
+                "Calcolo illuminazione e atmosfera…",
+                "Berechne Beleuchtung & Atmosphäre…",
+            ),
+            Self::UploadingGpu => t(
+                lang,
+                "Uploading scene to GPU…",
+                "Transfert de la scène vers le GPU…",
+                "Subiendo escena a la GPU…",
+                "Caricamento scena sulla GPU…",
+                "Übertrage Szene auf GPU…",
+            ),
+            Self::Ready => t(
+                lang,
+                "Ready!",
+                "Prêt !",
+                "¡Listo!",
+                "Pronto!",
+                "Fertig!",
+            ),
+        }
+    }
+}
+
+/// Snapshot of asynchronous level-loading progress for the loading overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct LevelLoadSnapshot {
+    pub done: u32,
+    pub total: u32,
+    pub stage: LevelLoadStage,
+}
+
+#[allow(dead_code)]
+impl LevelLoadSnapshot {
+    pub fn fraction(self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            (self.done as f32 / self.total as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Lock-free atomic progress tracker shared between the level-loader worker
+/// thread and the UI loading overlay.
+#[allow(dead_code)]
+pub struct LevelLoadProgress {
+    done: std::sync::atomic::AtomicU32,
+    total: std::sync::atomic::AtomicU32,
+    stage: std::sync::atomic::AtomicU8,
+}
+
+#[allow(dead_code)]
+impl LevelLoadProgress {
+    pub const TOTAL_STEPS: u32 = 6;
+
+    pub fn new() -> Self {
+        Self::new_with_total(Self::TOTAL_STEPS)
+    }
+
+    pub fn new_with_total(total: u32) -> Self {
+        Self {
+            done: std::sync::atomic::AtomicU32::new(0),
+            total: std::sync::atomic::AtomicU32::new(total.max(1)),
+            stage: std::sync::atomic::AtomicU8::new(LevelLoadStage::ReadingLevel as u8),
+        }
+    }
+
+    pub fn set_stage(&self, stage: LevelLoadStage) {
+        self.stage.store(stage as u8, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set(&self, done: u32, stage: LevelLoadStage) {
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        self.stage.store(stage as u8, std::sync::atomic::Ordering::Relaxed);
+        self.done.store(done.min(total), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn advance(&self, stage: LevelLoadStage) {
+        self.set_stage(stage);
+        let prev = self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        if prev + 1 > total {
+            self.done.store(total, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn finish(&self) {
+        self.set_stage(LevelLoadStage::Ready);
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        self.done.store(total, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> LevelLoadSnapshot {
+        LevelLoadSnapshot {
+            done: self.done.load(std::sync::atomic::Ordering::Relaxed),
+            total: self.total.load(std::sync::atomic::Ordering::Relaxed),
+            stage: LevelLoadStage::from_u8(self.stage.load(std::sync::atomic::Ordering::Relaxed)),
+        }
+    }
+}
+
+impl Default for LevelLoadProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn advance_progress(progress: Option<&InitProgress>, stage: InitStage) {
+    if let Some(p) = progress {
+        p.advance(stage);
+    }
+}
+
+fn set_progress_stage(progress: Option<&InitProgress>, stage: InitStage) {
+    if let Some(p) = progress {
+        p.set_stage(stage);
+    }
+}
+
+#[allow(dead_code)]
+fn compile_level_pipelines_parallel(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    hdr_format: wgpu::TextureFormat,
+    keys: &[PipelineKey],
+    cache: Option<&wgpu::PipelineCache>,
+    progress: Option<&InitProgress>,
+) -> Vec<(PipelineKey, wgpu::RenderPipeline)> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    if keys.len() <= 2 {
+        return keys
+            .iter()
+            .map(|&key| {
+                let (blend, cull, mirrored, samples) = key;
+                let p = pipeline(device, layout, shader, hdr_format, blend, cull, mirrored, samples, cache);
+                advance_progress(progress, InitStage::WorldShaders);
+                (key, p)
+            })
+            .collect();
+    }
+    let worker_count = keys.len().min(4);
+    let chunk_size = keys.len().div_ceil(worker_count);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = keys
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&key| {
+                            let (blend, cull, mirrored, samples) = key;
+                            let p = pipeline(device, layout, shader, hdr_format, blend, cull, mirrored, samples, cache);
+                            advance_progress(progress, InitStage::WorldShaders);
+                            (key, p)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for h in handles {
+            out.extend(h.join().expect("level pipeline worker panicked"));
+        }
+        out
+    })
+}
+
 impl Renderer {
     /// `format` is the window surface's format.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -481,17 +944,58 @@ impl Renderer {
         format: wgpu::TextureFormat,
         adapter_info: Option<&wgpu::AdapterInfo>,
     ) -> Self {
+        Self::new_with_cache_progress(device, format, adapter_info, None)
+    }
+
+    /// Like [`Self::new_with_cache`], additionally reporting fine-grained progress
+    /// into `progress` so the UI thread can display a responsive startup progress bar.
+    pub fn new_with_cache_progress(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        adapter_info: Option<&wgpu::AdapterInfo>,
+        progress: Option<&InitProgress>,
+    ) -> Self {
+        Self::new_with_cache_progress_for_samples(device, format, adapter_info, progress, None)
+    }
+
+    /// Two-phase parallel startup constructor:
+    /// - When `preferred_samples` is `None`, pre-compiles all 32 `level.wgsl` variants
+    ///   (`1×` and `SAMPLES`, main + mirrored) upfront across parallel worker threads.
+    /// - When `preferred_samples` is `Some(s)`, pre-compiles only the active 16 `samples == s`
+    ///   variants upfront so cold first-launch startup finishes significantly faster, deferring
+    ///   the alternate sample-count variants to [`Self::warm_alternate_pipelines`] or lazy
+    ///   on-demand compilation (still backed by the persistent GPU shader cache).
+    pub fn new_with_cache_progress_for_samples(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        adapter_info: Option<&wgpu::AdapterInfo>,
+        progress: Option<&InitProgress>,
+        preferred_samples: Option<u32>,
+    ) -> Self {
+        if let Some(p) = progress {
+            p.set_total(InitProgress::total_steps_for_samples(preferred_samples));
+        }
+
         let init_t0 = std::time::Instant::now();
         let hdr_format = hdr_format_for(device);
+        set_progress_stage(progress, InitStage::OpeningCache);
         let pipe_cache = match adapter_info {
             Some(info) => pipeline_cache::ShaderPipelineCache::open(device, info, format, hdr_format),
             None => pipeline_cache::ShaderPipelineCache::disabled(),
         };
+        if let Some(p) = progress {
+            p.set_cache_warm(pipe_cache.loaded_bytes() > 0);
+        }
+        advance_progress(progress, InitStage::OpeningCache);
         let cache = pipe_cache.as_ref();
+
+        set_progress_stage(progress, InitStage::WorldShaders);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("level"),
             source: wgpu::ShaderSource::Wgsl(include_str!("level.wgsl").into()),
         });
+        advance_progress(progress, InitStage::WorldShaders);
+
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
             visibility,
@@ -563,49 +1067,201 @@ impl Renderer {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             },
         );
-        let deform = deform::DeformField::new(device, cache);
-        let rain = rain::RainSystem::new(device, hdr_format, cache);
-        let shadow = shadow_map::ShadowMap::new(device, &camera_layout, &material_layout, &mover_buf, &deform, &rain, cache);
-        let shells = shells::ShellPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout, cache);
-        let fur = fur::FurPass::new(device, hdr_format, &camera_layout, &material_layout, &shadow.receive_layout, cache);
-        let lights = light_pass::LightPass::new(device, &camera_layout, &material_layout, &mover_buf, cache);
-        let scatter = scatter::ScatterPass::new(device, hdr_format, &camera_layout, &shadow.receive_layout, &lights.layout, cache);
+        let camera = CameraSlot::new(device, &camera_layout, &mover_buf, "camera");
+        let reflection_camera = CameraSlot::new(device, &camera_layout, &mover_buf, "reflection camera");
+
+        // Wave 1: compile independent render & compute pass subsystems in parallel across 4 worker threads.
+        let camera_layout_ref = &camera_layout;
+        let material_layout_ref = &material_layout;
+        let mover_buf_ref = &mover_buf;
+        let (
+            (deform, rain, shadow),
+            (lights, crystal, flame),
+            (gi_probes, ao, godrays),
+            (particles, outline, skinner, tessellator, post),
+        ) = std::thread::scope(|s| {
+            let h1 = s.spawn(move || {
+                set_progress_stage(progress, InitStage::ShadowsAndLighting);
+                let deform = deform::DeformField::new(device, cache);
+                let rain = rain::RainSystem::new(device, hdr_format, cache);
+                advance_progress(progress, InitStage::ShadowsAndLighting);
+                let shadow = shadow_map::ShadowMap::new(
+                    device,
+                    camera_layout_ref,
+                    material_layout_ref,
+                    mover_buf_ref,
+                    &deform,
+                    &rain,
+                    cache,
+                );
+                advance_progress(progress, InitStage::ShadowsAndLighting);
+                (deform, rain, shadow)
+            });
+            let h2 = s.spawn(move || {
+                let lights = light_pass::LightPass::new(device, camera_layout_ref, material_layout_ref, mover_buf_ref, cache);
+                advance_progress(progress, InitStage::ShadowsAndLighting);
+                let crystal = crystal::Crystal::new(device, hdr_format, camera_layout_ref, material_layout_ref, cache);
+                advance_progress(progress, InitStage::WaterAndGlass);
+                let flame = flame::FlamePass::new(device, hdr_format, camera_layout_ref, cache);
+                advance_progress(progress, InitStage::VolumetricVfx);
+                (lights, crystal, flame)
+            });
+            let h3 = s.spawn(move || {
+                let gi_probes = gi_probes::GiProbePass::new(device, cache);
+                advance_progress(progress, InitStage::RayTracingGi);
+                let ao = ao::AoPass::new(device, hdr_format, &gi_probes.sample_layout, cache);
+                advance_progress(progress, InitStage::RayTracingGi);
+                let godrays = godrays::GodRayPass::new(device, hdr_format, cache);
+                advance_progress(progress, InitStage::VolumetricVfx);
+                (gi_probes, ao, godrays)
+            });
+            let h4 = s.spawn(move || {
+                let particles = particles::AtmosphericParticles::new(device, hdr_format, cache);
+                let outline = outline::OutlinePass::new(device, hdr_format, camera_layout_ref, cache);
+                advance_progress(progress, InitStage::VolumetricVfx);
+                let skinner = skin::CharacterSkinner::new(device, cache);
+                advance_progress(progress, InitStage::CharacterSkinning);
+                let tessellator = tessellate::Tessellator::new(device, cache);
+                advance_progress(progress, InitStage::CharacterSkinning);
+                let post = post::PostPass::new(device, format, hdr_format, cache);
+                advance_progress(progress, InitStage::PostProcessing);
+                (particles, outline, skinner, tessellator, post)
+            });
+            (
+                h1.join().expect("shadow/deform/rain init worker panicked"),
+                h2.join().expect("lights/crystal/flame init worker panicked"),
+                h3.join().expect("gi/ao/godrays init worker panicked"),
+                h4.join().expect("particles/skin/tess/post init worker panicked"),
+            )
+        });
+
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("level"),
-            bind_group_layouts: &[Some(&camera_layout), Some(&material_layout), Some(&shadow.receive_layout), Some(&lights.layout)],
+            bind_group_layouts: &[
+                Some(&camera_layout),
+                Some(&material_layout),
+                Some(&shadow.receive_layout),
+                Some(&lights.layout),
+            ],
             immediate_size: 0,
         });
-        // Pre-compile all main, mirrored water/mirror reflection, and 1×/MSAA variants
-        // upfront through the persistent pipeline cache so entering reflective rooms or
-        // toggling DLSS never triggers a synchronous mid-game shader stall.
-        let mut pipelines = HashMap::new();
+
+        let sample_counts: &[u32] = match preferred_samples {
+            Some(1) => &[1],
+            Some(_) => &[SAMPLES],
+            None => &[1, SAMPLES],
+        };
+        let mut level_keys = Vec::with_capacity(sample_counts.len() * 16);
         for mirrored in [false, true] {
-            for samples in [1, SAMPLES] {
+            for &samples in sample_counts {
                 for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
                     for cull in [false, true] {
-                        pipelines.insert(
-                            (blend, cull, mirrored, samples),
-                            pipeline(device, &layout, &shader, hdr_format, blend, cull, mirrored, samples, cache),
-                        );
+                        level_keys.push((blend, cull, mirrored, samples));
                     }
                 }
             }
         }
-        let camera = CameraSlot::new(device, &camera_layout, &mover_buf, "camera");
-        let reflection_camera = CameraSlot::new(device, &camera_layout, &mover_buf, "reflection camera");
-        let water = water::Water::new(device, hdr_format, &camera_layout, &material_layout, &lights.layout, cache);
-        let crystal = crystal::Crystal::new(device, hdr_format, &camera_layout, &material_layout, cache);
-        let flame = flame::FlamePass::new(device, hdr_format, &camera_layout, cache);
-        let gi_probes = gi_probes::GiProbePass::new(device, cache);
-        let ao = ao::AoPass::new(device, hdr_format, &gi_probes.sample_layout, cache);
-        let godrays = godrays::GodRayPass::new(device, hdr_format, cache);
-        let particles = particles::AtmosphericParticles::new(device, hdr_format, cache);
-        let outline = outline::OutlinePass::new(device, hdr_format, &camera_layout, cache);
-        let skinner = skin::CharacterSkinner::new(device, cache);
-        let tessellator = tessellate::Tessellator::new(device, cache);
+
+        // Wave 2: compile shadow/lights-dependent passes alongside parallel `level.wgsl` pipeline chunks.
+        let shadow_receive_layout_ref = &shadow.receive_layout;
+        let lights_layout_ref = &lights.layout;
+        let level_layout_ref = &layout;
+        let level_shader_ref = &shader;
+        let (shells, fur, scatter, water, compiled_level) = std::thread::scope(|s| {
+            let h_passes = s.spawn(move || {
+                let shells = shells::ShellPass::new(
+                    device,
+                    hdr_format,
+                    camera_layout_ref,
+                    material_layout_ref,
+                    shadow_receive_layout_ref,
+                    cache,
+                );
+                advance_progress(progress, InitStage::FoliageAndCloth);
+                let fur = fur::FurPass::new(
+                    device,
+                    hdr_format,
+                    camera_layout_ref,
+                    material_layout_ref,
+                    shadow_receive_layout_ref,
+                    cache,
+                );
+                advance_progress(progress, InitStage::FoliageAndCloth);
+                let scatter = scatter::ScatterPass::new(
+                    device,
+                    hdr_format,
+                    camera_layout_ref,
+                    shadow_receive_layout_ref,
+                    lights_layout_ref,
+                    cache,
+                );
+                advance_progress(progress, InitStage::ShadowsAndLighting);
+                let water = water::Water::new(
+                    device,
+                    hdr_format,
+                    camera_layout_ref,
+                    material_layout_ref,
+                    lights_layout_ref,
+                    cache,
+                );
+                advance_progress(progress, InitStage::WaterAndGlass);
+                (shells, fur, scatter, water)
+            });
+
+            let pipe_workers = level_keys.len().clamp(1, 3);
+            let chunk_size = level_keys.len().div_ceil(pipe_workers);
+            let pipe_handles: Vec<_> = level_keys
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|&key| {
+                                let (blend, cull, mirrored, samples) = key;
+                                let p = pipeline(
+                                    device,
+                                    level_layout_ref,
+                                    level_shader_ref,
+                                    hdr_format,
+                                    blend,
+                                    cull,
+                                    mirrored,
+                                    samples,
+                                    cache,
+                                );
+                                advance_progress(progress, InitStage::WorldShaders);
+                                (key, p)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+
+            let (shells, fur, scatter, water) = h_passes.join().expect("shells/fur/scatter/water init worker panicked");
+            let mut compiled = Vec::with_capacity(level_keys.len());
+            for h in pipe_handles {
+                compiled.extend(h.join().expect("level pipeline worker panicked"));
+            }
+            (shells, fur, scatter, water, compiled)
+        });
+
+        let mut pipelines = HashMap::with_capacity(32);
+        for (key, p) in compiled_level {
+            pipelines.insert(key, p);
+        }
+
+        // Keep NVIDIA NGX DLSS initialization isolated on its own step so Vulkan NGX
+        // capability queries never race with concurrent pipeline creation.
+        set_progress_stage(progress, InitStage::InitializingDlss);
         let dlss = dlss::DlssPass::new(device, cache);
-        let post = post::PostPass::new(device, format, hdr_format, cache);
+        advance_progress(progress, InitStage::InitializingDlss);
+
+        set_progress_stage(progress, InitStage::SavingCache);
         pipe_cache.save();
+        advance_progress(progress, InitStage::SavingCache);
+        if let Some(p) = progress {
+            p.finish();
+        }
         log::info!(
             "Renderer: {} pipelines ready in {} ms (shader cache: {})",
             pipelines.len(),
@@ -618,6 +1274,7 @@ impl Renderer {
             pipelines,
             level_shader: shader,
             level_layout: layout,
+            pipe_cache,
             mover_buf,
             last_mover_scene: 0,
             last_mover_ver: u64::MAX,
@@ -738,6 +1395,11 @@ impl Renderer {
         }
     }
 
+    /// Internal 3D render target resolution from the most recent rendered frame.
+    pub fn last_render_size(&self) -> Option<(u32, u32)> {
+        self.targets.as_ref().map(|t| t.size)
+    }
+
     pub fn reset_dlss(&mut self) {
         self.dlss.request_reset();
     }
@@ -805,17 +1467,81 @@ impl Renderer {
         queue.submit(pre_cmds.into_iter().chain(std::iter::once(encoder.finish())));
     }
 
-    fn ensure_main_pipelines(&mut self, device: &wgpu::Device, samples: u32) {
-        if !self.pipelines.contains_key(&(Blend::Opaque, false, false, samples)) {
-            for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
-                for cull in [false, true] {
-                    self.pipelines.insert(
-                        (blend, cull, false, samples),
-                        pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, false, samples, None),
-                    );
+    fn ensure_level_pipeline(&mut self, device: &wgpu::Device, key: PipelineKey) -> bool {
+        if self.pipelines.contains_key(&key) {
+            return false;
+        }
+        let (blend, cull, mirrored, samples) = key;
+        let p = pipeline(
+            device,
+            &self.level_layout,
+            &self.level_shader,
+            self.hdr_format,
+            blend,
+            cull,
+            mirrored,
+            samples,
+            self.pipe_cache.as_ref(),
+        );
+        self.pipelines.insert(key, p);
+        true
+    }
+
+    fn ensure_samples_pipelines(&mut self, device: &wgpu::Device, mirrored: bool, samples: u32) {
+        let mut compiled_any = false;
+        for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
+            for cull in [false, true] {
+                if self.ensure_level_pipeline(device, (blend, cull, mirrored, samples)) {
+                    compiled_any = true;
                 }
             }
         }
+        if compiled_any {
+            self.pipe_cache.save();
+        }
+    }
+
+    /// Compiles any deferred alternate-sample-count (`1×` / `SAMPLES`) `level.wgsl`
+    /// pipelines across worker threads (e.g. while idle on the Main Menu or right
+    /// after toggling DLSS) and persists the updated GPU shader cache to disk.
+    #[allow(dead_code)]
+    pub fn warm_alternate_pipelines(&mut self, device: &wgpu::Device) {
+        let mut missing = Vec::new();
+        for mirrored in [false, true] {
+            for samples in [1, SAMPLES] {
+                for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
+                    for cull in [false, true] {
+                        let key = (blend, cull, mirrored, samples);
+                        if !self.pipelines.contains_key(&key) {
+                            missing.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let compiled = compile_level_pipelines_parallel(
+            device,
+            &self.level_layout,
+            &self.level_shader,
+            self.hdr_format,
+            &missing,
+            self.pipe_cache.as_ref(),
+            None,
+        );
+        let count = compiled.len();
+        for (key, p) in compiled {
+            self.pipelines.insert(key, p);
+        }
+        self.pipe_cache.save();
+        log::info!(
+            "Renderer: warmed {} alternate level pipelines in {} ms",
+            count,
+            t0.elapsed().as_millis()
+        );
     }
 
     fn targets(&mut self, device: &wgpu::Device, size: (u32, u32), samples: u32) {
@@ -983,7 +1709,11 @@ impl Renderer {
             };
             (rsz, SAMPLES, [0.0, 0.0], 0.0)
         };
-        self.ensure_main_pipelines(device, samples);
+        self.ensure_samples_pipelines(device, false, samples);
+        if scene.has_water_draws() {
+            let refl_samples = if scene.any_solid_mirror_draws() { SAMPLES } else { 1 };
+            self.ensure_samples_pipelines(device, true, refl_samples);
+        }
         self.targets(device, render_size, samples);
 
         let mut cam = *camera;
@@ -1165,16 +1895,6 @@ impl Renderer {
         match mirrored_cam {
             Some(mirrored) => {
                 let refl_samples = if any_solid_mirror { SAMPLES } else { 1 };
-                if !self.pipelines.contains_key(&(Blend::Opaque, false, true, refl_samples)) {
-                    for blend in [Blend::Opaque, Blend::Cutout, Blend::Alpha, Blend::Additive] {
-                        for cull in [false, true] {
-                            self.pipelines.insert(
-                                (blend, cull, true, refl_samples),
-                                pipeline(device, &self.level_layout, &self.level_shader, self.hdr_format, blend, cull, true, refl_samples, None),
-                            );
-                        }
-                    }
-                }
                 queue.write_buffer(&self.reflection_camera.buffer, 0, bytemuck::bytes_of(&mirrored));
                 let mut crt_vis = environment::VisibleSectors::default();
                 let refl_vis_opt = if let Some((sec_eye, _, _, _)) = crt_cam {
@@ -2115,7 +2835,64 @@ pub fn spawn_asset_prewarm() {
 
 #[cfg(test)]
 mod tests {
-    use super::Blend;
+    use super::{Blend, InitProgress, InitStage, LevelLoadProgress, LevelLoadStage, SAMPLES};
+
+    #[test]
+    fn init_progress_tracks_full_and_two_phase_totals() {
+        assert_eq!(InitProgress::total_steps_for_samples(None), InitProgress::TOTAL_STEPS);
+        assert_eq!(InitProgress::total_steps_for_samples(Some(1)), InitProgress::TWO_PHASE_TOTAL_STEPS);
+        assert_eq!(InitProgress::total_steps_for_samples(Some(SAMPLES)), InitProgress::TWO_PHASE_TOTAL_STEPS);
+
+        let p = InitProgress::new_with_total(InitProgress::TWO_PHASE_TOTAL_STEPS);
+        assert_eq!(p.snapshot().done, 0);
+        assert_eq!(p.snapshot().total, InitProgress::TWO_PHASE_TOTAL_STEPS);
+        for _ in 0..InitProgress::TWO_PHASE_TOTAL_STEPS {
+            p.advance(InitStage::WorldShaders);
+        }
+        assert_eq!(p.snapshot().done, InitProgress::TWO_PHASE_TOTAL_STEPS);
+        assert!((p.snapshot().fraction() - 1.0).abs() < 1e-6);
+        p.finish();
+        assert_eq!(p.snapshot().stage, InitStage::Ready);
+    }
+
+    #[test]
+    fn level_load_progress_tracks_all_stages_and_localizations() {
+        let p = LevelLoadProgress::new();
+        assert_eq!(p.snapshot().done, 0);
+        assert_eq!(p.snapshot().total, LevelLoadProgress::TOTAL_STEPS);
+        assert_eq!(p.snapshot().stage, LevelLoadStage::ReadingLevel);
+        assert_eq!(p.snapshot().fraction(), 0.0);
+
+        let stages = [
+            LevelLoadStage::ReadingLevel,
+            LevelLoadStage::GeometryAndTextures,
+            LevelLoadStage::CharactersAndAi,
+            LevelLoadStage::LoadingAudio,
+            LevelLoadStage::BuildingLighting,
+            LevelLoadStage::UploadingGpu,
+            LevelLoadStage::Ready,
+        ];
+        for stage in stages {
+            for lang in crate::settings::Language::ALL {
+                assert!(!stage.label(lang).is_empty());
+            }
+        }
+
+        p.set(3, LevelLoadStage::LoadingAudio);
+        let snap = p.snapshot();
+        assert_eq!(snap.done, 3);
+        assert_eq!(snap.stage, LevelLoadStage::LoadingAudio);
+        assert!((snap.fraction() - 0.5).abs() < 1e-6);
+
+        p.advance(LevelLoadStage::BuildingLighting);
+        assert_eq!(p.snapshot().done, 4);
+
+        p.finish();
+        let done = p.snapshot();
+        assert_eq!(done.done, done.total);
+        assert_eq!(done.stage, LevelLoadStage::Ready);
+        assert_eq!(done.fraction(), 1.0);
+    }
 
     #[test]
     fn blend_shader_codes_distinguish_crystal_for_planar_reflections() {

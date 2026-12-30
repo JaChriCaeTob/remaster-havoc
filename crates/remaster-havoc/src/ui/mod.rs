@@ -1,7 +1,10 @@
 //! Main menu and front-end screens drawn with egui.
 
 mod changelog_ui;
+mod extras_gallery;
 mod levels;
+pub mod loading;
+mod menu_bg;
 mod progress;
 mod textures;
 pub mod theme;
@@ -21,8 +24,8 @@ use crate::gamepad::{ControllerKind, GamepadFrame};
 use crate::i18n::{self, t};
 use crate::save::{self, SaveBank, SLOT_COUNT};
 use crate::settings::{
-    BindAction, BindKey, DlssMode, FpsCap, GraphicsQuality, HudStyle, KeyBindings, Language,
-    LightShadows, Settings, ThemeMode,
+    BindAction, BindKey, DlssMode, FpsCap, GraphicsQuality, HudSafeZone, HudStyle, KeyBindings,
+    Language, LightShadows, PromptStyle, Settings, ThemeMode,
 };
 use crate::updater::{self, UpdateState, Updater};
 use crate::video::{self, FfmpegInstallState, FfmpegInstaller};
@@ -49,6 +52,10 @@ pub enum Action {
     LoadQuicksave,
     /// Play or replay an unlocked campaign stage in `slot`.
     PlayCampaignStage { slot: usize, level: String, revisit: bool },
+    /// Restore one of the rolling automatic stage-entry checkpoints for `slot`.
+    RestoreCheckpoint { slot: usize, index: usize },
+    /// Play a fullscreen `.bik` video from Extras → Cutscene Theater.
+    PlayCutscene { path: PathBuf, title: String },
     /// Delete the save slot on disk.
     DeleteSlot(usize),
     /// Relaunch the freshly updated executable and exit this instance cleanly.
@@ -63,6 +70,8 @@ enum Page {
     Options,
     Extras,
     Achievements,
+    Cutscenes,
+    Jukebox,
     Dev,
     Levels,
     Textures,
@@ -164,7 +173,7 @@ impl Page {
             Page::Play => Some(Page::Play),
             Page::LevelSelect => Some(Page::LevelSelect),
             Page::Options => Some(Page::Options),
-            Page::Extras | Page::Levels | Page::Achievements => Some(Page::Extras),
+            Page::Extras | Page::Levels | Page::Achievements | Page::Cutscenes | Page::Jukebox => Some(Page::Extras),
             Page::Dev | Page::Textures | Page::Fonts => Some(Page::Dev),
             Page::Changelog => None,
             Page::Quit => Some(Page::Quit),
@@ -238,6 +247,18 @@ pub struct Menu {
     updater: Updater,
     /// Cached embedded Remaster Havoc graphic logo (`assets/logo.png`).
     brand_logo: Option<egui::TextureHandle>,
+    /// Reusable full-bleed branded animated loading screen for lazy shader waits.
+    loading_screen: loading::BrandedLoadingScreen,
+    /// Extras Cutscene Theater & Soundtrack Jukebox gallery state.
+    gallery: extras_gallery::ExtrasGallery,
+    /// Ambient looping Fairy Council music player for the Main Menu.
+    menu_bgm: extras_gallery::MenuBgm,
+    /// Animated blurred atmospheric background behind the Main Menu.
+    menu_bg: menu_bg::AnimatedMenuBackground,
+    /// Transient feedback note after clicking Clear Shader Cache in Options.
+    shader_cache_note: Option<(String, std::time::Instant)>,
+    /// True while the window is unfocused and `audio.mute_in_background` is active.
+    gallery_bg_muted: bool,
 }
 
 /// Decodes the embedded Remaster Havoc graphic logo (`assets/logo.png`) once into
@@ -303,7 +324,44 @@ impl Menu {
             ffmpeg_installer: FfmpegInstaller::new(),
             updater: Updater::new(),
             brand_logo: None,
+            loading_screen: loading::BrandedLoadingScreen::new(),
+            gallery: extras_gallery::ExtrasGallery::new(),
+            menu_bgm: extras_gallery::MenuBgm::new(),
+            menu_bg: menu_bg::AnimatedMenuBackground::new(),
+            shader_cache_note: None,
+            gallery_bg_muted: false,
         }
+    }
+
+    /// Stops any active Soundtrack Jukebox or Main Menu background music cleanly
+    /// (e.g. when launching gameplay, watching a cutscene, or quitting).
+    pub fn stop_gallery_playback(&mut self) {
+        self.gallery.stop_playback();
+        self.menu_bgm.stop();
+    }
+
+    /// Mutes or restores menu / Jukebox playback while the window is unfocused in the background.
+    pub fn set_gallery_background_muted(&mut self, muted: bool) {
+        self.gallery_bg_muted = muted;
+        if muted {
+            self.gallery.set_volume(0.0);
+        }
+        self.menu_bgm.set_background_muted(muted);
+    }
+
+    /// Synchronizes the ambient Fairy Council Main Menu background music with live
+    /// menu state, audio volume sliders, mute toggles, and Soundtrack Jukebox ownership.
+    pub fn sync_menu_audio(
+        &mut self,
+        active_in_menu: bool,
+        data: &Result<GameData, String>,
+        audio: crate::settings::AudioSettings,
+        bg_muted: bool,
+        dt: f32,
+    ) {
+        let should_play = active_in_menu && !self.gallery.owns_audio();
+        let data_dir = data.as_ref().ok().map(|d| d.dir.as_path());
+        self.menu_bgm.sync(should_play, data_dir, audio, bg_muted, dt);
     }
 
     /// Triggers the non-blocking startup version check against GitHub Releases.
@@ -347,6 +405,14 @@ impl Menu {
             }
             "extras" => Page::Extras,
             "achievements" | "trophies" | "badges" => Page::Achievements,
+            "cutscenes" | "theater" | "movies" => {
+                self.gallery.open(extras_gallery::GalleryTab::Cutscenes);
+                Page::Cutscenes
+            }
+            "jukebox" | "soundtrack" | "music" => {
+                self.gallery.open(extras_gallery::GalleryTab::Jukebox);
+                Page::Jukebox
+            }
             "dev" | "playground" | "rework" | "models" => Page::Dev,
             "levels" => Page::Levels,
             "textures" => Page::Textures,
@@ -419,6 +485,8 @@ impl Menu {
         self.levels = None;
         self.world_covers.clear();
         self.mesh_override_count = None;
+        self.gallery.data_changed();
+        self.menu_bgm.data_changed();
     }
 
     fn start_folder_browse(&mut self, target: BrowseTarget, title: &'static str, initial: Option<PathBuf>) {
@@ -469,6 +537,61 @@ impl Menu {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Draws our full-bleed branded animated loading screen when the player starts
+    /// gameplay while background shader compilation is still finishing. Returns
+    /// `true` if the player pressed Esc / Back to return to the interactive Main Menu.
+    pub fn show_startup_loading(
+        &mut self,
+        ui: &mut egui::Ui,
+        lang: Language,
+        gpu_name: &str,
+        snap: crate::render::InitProgressSnapshot,
+        elapsed_secs: f32,
+        pad: GamepadFrame,
+    ) -> bool {
+        let cancel = ui.input(|i| i.key_pressed(Key::Escape)) || pad.east_pressed;
+        let short_gpu = if gpu_name.len() > 38 { &gpu_name[..38] } else { gpu_name };
+        let headline = t(
+            lang,
+            "Preparing Graphics Engine…",
+            "Préparation du moteur graphique…",
+            "Preparando el motor gráfico…",
+            "Preparazione del motore grafico…",
+            "Grafik-Engine wird vorbereitet…",
+        );
+        let subtitle = if snap.cache_warm {
+            match lang {
+                Language::English => format!("Loading cached shaders for {short_gpu}…"),
+                Language::French => format!("Chargement du cache de shaders pour {short_gpu}…"),
+                Language::Spanish => format!("Cargando caché de shaders para {short_gpu}…"),
+                Language::Italian => format!("Caricamento cache shader per {short_gpu}…"),
+                Language::German => format!("Lade gespeicherten Shader-Cache für {short_gpu}…"),
+            }
+        } else {
+            match lang {
+                Language::English => format!("First-time shader compile ({short_gpu}) · future launches will be instant"),
+                Language::French => format!("Première compilation ({short_gpu}) · les prochains lancements seront instantanés"),
+                Language::Spanish => format!("Primera compilación ({short_gpu}) · los próximos inicios serán instantáneos"),
+                Language::Italian => format!("Prima compilazione ({short_gpu}) · i prossimi avvii saranno istantanei"),
+                Language::German => format!("Erstmalige Shader-Kompilierung ({short_gpu}) · nächste Starts sind sofort bereit"),
+            }
+        };
+        self.loading_screen.draw(
+            ui,
+            &loading::LoadingScreenParams {
+                lang,
+                headline,
+                stage_label: snap.stage.label(lang),
+                subtitle: &subtitle,
+                progress: Some(snap.fraction()),
+                elapsed_secs,
+                show_cancel_hint: true,
+            },
+        );
+        cancel
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -480,6 +603,7 @@ impl Menu {
         dlss_available: bool,
         pad: GamepadFrame,
         controller_name: Option<&str>,
+        bg_shader_progress: Option<crate::render::InitProgressSnapshot>,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         self.poll_folder_browse(settings, &mut actions);
@@ -526,31 +650,16 @@ impl Menu {
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
 
-        // Background: adaptive light/dark gradient with a subtle ambient top-right glow
-        painter.rect_filled(screen, 0.0, p.bg);
-        let mesh = {
-            let mut m = egui::Mesh::default();
-            let i = m.vertices.len() as u32;
-            m.colored_vertex(screen.left_top(), p.bg);
-            m.colored_vertex(screen.right_top(), p.bg);
-            m.colored_vertex(screen.right_bottom(), p.bg_deep);
-            m.colored_vertex(screen.left_bottom(), p.bg_deep);
-            m.add_triangle(i, i + 1, i + 2);
-            m.add_triangle(i, i + 2, i + 3);
-            m
-        };
-        painter.add(egui::Shape::mesh(mesh));
-        let glow = Pos2::new(screen.min.x + screen.width() * 0.82, screen.min.y + screen.height() * 0.14);
-        for k in (1..=36).rev() {
-            painter.circle_filled(glow, 16.0 * k as f32, p.glow_color());
-        }
+        // Animated softly-blurred Fairy Council atmospheric background + drifting bokeh motes
+        let bg_time = ui.input(|i| i.time) as f32;
+        self.menu_bg.paint(ui, screen, p, bg_time);
 
         if self.brand_logo.is_none() {
             self.brand_logo = load_brand_logo(ui.ctx());
         }
 
         let left = screen.min.x + (screen.width() * 0.06).max(36.0);
-        let top = screen.min.y + (screen.height() * 0.055).max(20.0);
+        let top = screen.min.y + (screen.height() * 0.055).max(24.0);
         let right_x = (screen.min.x + screen.width() * 0.27).max(left + 266.0);
         let full_screen_tool = self.page.is_full_screen();
         let (nav_top_y, content_top_y) = if let Some(logo) = &self.brand_logo {
@@ -597,6 +706,9 @@ impl Menu {
                     .interact(rect, ui.scope_id().with("brand_logo_home"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if logo_resp.clicked() && self.page != Page::Home {
+                    if matches!(self.page, Page::Cutscenes | Page::Jukebox) {
+                        self.gallery.stop_playback();
+                    }
                     self.page = Page::Home;
                     self.home_right_focused = false;
                 }
@@ -681,8 +793,11 @@ impl Menu {
                 self.home_right_focused = false;
                 back_consumed = true;
             } else if self.page != Page::Home {
+                if matches!(self.page, Page::Cutscenes | Page::Jukebox) {
+                    self.gallery.stop_playback();
+                }
                 self.page = match self.page {
-                    Page::Levels | Page::Achievements => Page::Extras,
+                    Page::Levels | Page::Achievements | Page::Cutscenes | Page::Jukebox => Page::Extras,
                     Page::Textures | Page::Fonts => Page::Dev,
                     _ => Page::Home,
                 };
@@ -808,6 +923,9 @@ impl Menu {
         }
         if let Some(i) = clicked {
             let page = ENTRY_PAGES[i];
+            if matches!(self.page, Page::Cutscenes | Page::Jukebox) && !matches!(page, Page::Cutscenes | Page::Jukebox) {
+                self.gallery.stop_playback();
+            }
             self.hover = i;
             self.home_right_focused = false;
             self.options_focus = 0;
@@ -844,10 +962,10 @@ impl Menu {
             self.world_covers.ensure_loaded(ui.ctx(), d, assets);
         }
 
-        // Right content column: starts cleanly alongside the left logo rail, with generous room
+        // Right content column: starts cleanly alongside the left logo rail, with generous safezone margins
         let right = Rect::from_min_max(
             Pos2::new(right_x, content_top_y),
-            Pos2::new(screen.max.x - (screen.width() * 0.045).max(30.0), screen.max.y - 54.0),
+            Pos2::new(screen.max.x - (screen.width() * 0.045).max(32.0), screen.max.y - 58.0),
         );
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| match self.page {
@@ -856,6 +974,43 @@ impl Menu {
             Page::LevelSelect => self.level_select_page(ui, data, saves, pad, page_nav, lang, &mut actions),
             Page::Extras => self.extras_page(ui, data, achievements, page_nav, lang),
             Page::Achievements => self.achievements_page(ui, achievements, lang),
+            Page::Cutscenes | Page::Jukebox => {
+                let panel_w = ui.max_rect().width().min(960.0);
+                ui.set_max_width(panel_w);
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(panel_w, 30.0),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui
+                            .button(t(
+                                lang,
+                                "Back to Extras (Esc)",
+                                "Retour Bonus (Esc)",
+                                "Volver a Extras (Esc)",
+                                "Torna a Extra (Esc)",
+                                "Zurück zu Extras (Esc)",
+                            ))
+                            .clicked()
+                        {
+                            self.gallery.stop_playback();
+                            self.page = Page::Extras;
+                        }
+                    },
+                );
+                let mut eff_audio = settings.audio;
+                if self.gallery_bg_muted {
+                    eff_audio.muted = true;
+                }
+                if let Some(extras_gallery::GalleryAction::PlayCutscene { path, title }) =
+                    self.gallery.show(ui, data, lang, eff_audio, pad)
+                {
+                    actions.push(Action::PlayCutscene { path, title });
+                }
+                if self.gallery.owns_audio() {
+                    self.menu_bgm.stop();
+                }
+            }
             Page::Dev => self.dev_page(ui, settings, data, assets, page_nav, &mut actions),
             Page::Fonts => self.fonts_page(ui, assets, lang),
             Page::Changelog => {
@@ -1392,6 +1547,45 @@ impl Menu {
         if link_resp.clicked() {
             open_external_url(REPO_URL);
         }
+
+        // Subtle, non-blocking background shader compilation pill while Main Menu is immediately usable.
+        if let Some(snap) = bg_shader_progress {
+            let pct = (snap.fraction() * 100.0).round() as u32;
+            let pill_label = match lang {
+                Language::English => format!("Preparing shaders · {pct}%"),
+                Language::French => format!("Préparation shaders · {pct} %"),
+                Language::Spanish => format!("Preparando shaders · {pct}%"),
+                Language::Italian => format!("Preparazione shader · {pct}%"),
+                Language::German => format!("Shader vorbereiten · {pct} %"),
+            };
+            let g = painter.layout_no_wrap(pill_label, semibold(11.5), p.ink_muted);
+            let bar_w = 56.0f32;
+            let pill_w = g.size().x + bar_w + 30.0;
+            let pill_h = 24.0f32;
+            let pill = Rect::from_min_size(
+                Pos2::new(screen.max.x - 36.0 - pill_w, screen.max.y - 54.0 - pill_h),
+                Vec2::new(pill_w, pill_h),
+            );
+            painter.rect_filled(pill, 12.0, p.card_fill().gamma_multiply(0.92));
+            painter.rect_stroke(pill, 12.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+            painter.galley(
+                Pos2::new(pill.min.x + 11.0, pill.center().y - g.size().y * 0.5),
+                g,
+                p.ink_muted,
+            );
+            let bar = Rect::from_min_size(
+                Pos2::new(pill.max.x - 10.0 - bar_w, pill.center().y - 2.5),
+                Vec2::new(bar_w, 5.0),
+            );
+            painter.rect_filled(bar, 2.5, p.recessed);
+            let fill_w = (bar.width() * snap.fraction().max(0.05)).min(bar.width());
+            painter.rect_filled(
+                Rect::from_min_size(bar.min, Vec2::new(fill_w, bar.height())),
+                2.5,
+                p.accent,
+            );
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+        }
         actions
     }
 
@@ -1858,11 +2052,12 @@ impl Menu {
             .id_salt("home_page_scroll")
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let inner_w = (panel_w - 8.0).max(280.0);
-                ui.set_max_width(inner_w);
-                ui.add_space(4.0);
-                self.update_banner(ui, settings, inner_w, &mut nav, actions);
-                self.home_page_body(ui, settings, data, saves, inner_w, &mut nav, actions);
+                scroll_safe_frame().show(ui, |ui| {
+                    let inner_w = (panel_w - 28.0).max(260.0);
+                    ui.set_max_width(inner_w);
+                    self.update_banner(ui, settings, inner_w, &mut nav, actions);
+                    self.home_page_body(ui, settings, data, saves, inner_w, &mut nav, actions);
+                });
             });
         self.home_item_count = nav.count.max(1);
         if self.home_focus >= self.home_item_count {
@@ -2423,16 +2618,17 @@ impl Menu {
         lang: Language,
     ) {
         let p = current();
+        const EXTRAS_COUNT: usize = 5;
         if page_nav.down {
-            self.extras_focus = (self.extras_focus + 1) % 3;
+            self.extras_focus = (self.extras_focus + 1) % EXTRAS_COUNT;
         }
         if page_nav.up {
-            self.extras_focus = (self.extras_focus + 2) % 3;
+            self.extras_focus = (self.extras_focus + EXTRAS_COUNT - 1) % EXTRAS_COUNT;
         }
-        if self.extras_focus >= 3 {
+        if self.extras_focus >= EXTRAS_COUNT {
             self.extras_focus = 0;
         }
-        let panel_w = ui.max_rect().width().min(760.0);
+        let panel_w = ui.max_rect().width().min(780.0);
         ui.set_max_width(panel_w);
         ui.add_space(4.0);
         ui.label(
@@ -2443,16 +2639,16 @@ impl Menu {
         ui.label(
             egui::RichText::new(t(
                 lang,
-                "Track your achievements, explore any stage freely in 3D sandbox mode, or browse full release patch notes.",
-                "Suivez vos succès, explorez librement chaque niveau en mode bac à sable 3D ou consultez l'historique des mises à jour.",
-                "Sigue tus logros, explora cualquier nivel libremente en modo libre 3D o consulta todas las notas de versión.",
-                "Tieni traccia degli obiettivi, esplora ogni livello in modalità sandbox 3D o leggi le note di rilascio complete.",
-                "Verfolge deine Erfolge, erkunde jedes Level frei im 3D-Sandbox-Modus oder lies alle Patchnotes.",
+                "Track achievements, rewatch story cutscenes, listen to the Rayman 3 soundtrack, explore stages freely, or browse release notes.",
+                "Suivez vos succès, revoyez les cinématiques, écoutez la bande-son de Rayman 3, explorez chaque niveau ou consultez les notes de version.",
+                "Sigue tus logros, vuelve a ver cinemáticas, escucha la banda sonora de Rayman 3, explora niveles o consulta las notas de versión.",
+                "Monitora gli obiettivi, rivedi i filmati, ascolta la colonna sonora di Rayman 3, esplora i livelli o leggi le note di rilascio.",
+                "Verfolge Erfolge, schaue Zwischensequenzen, höre den Rayman-3-Soundtrack, erkunde Level frei oder lies die Patchnotes.",
             ))
             .font(body(14.5))
             .color(p.ink_muted),
         );
-        ui.add_space(16.0);
+        ui.add_space(12.0);
 
         let ready = data.is_ok();
         let (pts_earned, pts_total) = achievements.points_summary();
@@ -2465,13 +2661,43 @@ impl Menu {
             Language::Italian => format!("Monitora tutti i {total_ach} obiettivi di Remaster Havoc in locale (e sincronizzati dal vivo via RecompLauncher) — {unlocked_ach}/{total_ach} sbloccati · {pts_earned}/{pts_total} pt."),
             Language::German => format!("Verfolge alle {total_ach} Erfolge von Remaster Havoc lokal (und live synchronisiert über RecompLauncher) — {unlocked_ach}/{total_ach} freigeschaltet · {pts_earned}/{pts_total} Pkt."),
         };
-        let cards: [(&str, String, &str, bool, Page); 3] = [
+        let cards: [(&str, String, &str, bool, Page); EXTRAS_COUNT] = [
             (
                 t(lang, "Achievements", "Succès", "Logros", "Obiettivi", "Erfolge"),
                 ach_desc,
                 t(lang, "View Trophies", "Voir les succès", "Ver logros", "Vedi obiettivi", "Erfolge ansehen"),
                 true,
                 Page::Achievements,
+            ),
+            (
+                t(lang, "Cutscene Theater", "Cinéma", "Cine de escenas", "Sala filmati", "Videothek"),
+                t(
+                    lang,
+                    "Watch every Rayman 3 story FMV, Doctor interlude, and Wanna Kick Rayman? bonus short directly from your installation.",
+                    "Regardez chaque cinématique de l'histoire, interlude des docteurs et court-métrage bonus directement depuis votre installation.",
+                    "Mira todas las cinemáticas de la historia, interludios de los doctores y cortos extra directamente desde tu instalación.",
+                    "Guarda tutti i filmati della storia, gli intermezzi dei dottori e i corti bonus direttamente dalla tua installazione.",
+                    "Schaue alle Rayman-3-Story-Videos, Doktor-Sequenzen und Bonus-Kurzfilme direkt aus deiner Installation.",
+                )
+                .to_owned(),
+                t(lang, "Open Theater", "Ouvrir", "Abrir", "Apri", "Öffnen"),
+                ready,
+                Page::Cutscenes,
+            ),
+            (
+                t(lang, "Soundtrack Jukebox", "Jukebox musical", "Jukebox musical", "Jukebox colonna sonora", "Soundtrack-Jukebox"),
+                t(
+                    lang,
+                    "Stream original Rayman 3 world soundtracks from the game's audio banks with seamless looping, seeking, and a live 16-band equalizer.",
+                    "Écoutez les musiques originales des mondes de Rayman 3 avec boucle fluide, recherche et égaliseur 16 bandes en direct.",
+                    "Escucha la música original de los mundos de Rayman 3 con bucle fluido, barra de progreso y ecualizador de 16 bandas.",
+                    "Ascolta le musiche originali dei mondi di Rayman 3 con loop fluido, ricerca e equalizzatore live a 16 bande.",
+                    "Höre die Original-Soundtracks der Rayman-3-Welten mit nahtlosem Loop, Zeitleiste und 16-Band-Live-Equalizer.",
+                )
+                .to_owned(),
+                t(lang, "Open Jukebox", "Ouvrir", "Abrir", "Apri", "Öffnen"),
+                ready,
+                Page::Jukebox,
             ),
             (
                 t(lang, "Level Explorer", "Explorateur de niveaux", "Explorador de niveles", "Esplora livelli", "Level-Explorer"),
@@ -2512,68 +2738,81 @@ impl Menu {
             ),
         ];
 
-        for (idx, (title, desc, btn, enabled, dest)) in cards.into_iter().enumerate() {
-            let focused = page_nav.show_focus && self.extras_focus == idx;
-            egui::Frame::NONE
-                .fill(if focused { p.card_hi } else { p.card_fill() })
-                .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { p.accent } else { p.border }))
-                .corner_radius(12.0)
-                .inner_margin(egui::Margin::symmetric(20, 16))
-                .show(ui, |ui| {
-                    ui.set_width((panel_w - 40.0).max(260.0));
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width((panel_w - 200.0).max(180.0));
-                            ui.label(egui::RichText::new(title).font(semibold(19.0)).color(p.ink));
-                            ui.add_space(3.0);
-                            ui.label(egui::RichText::new(&desc).font(body(13.5)).color(p.ink_muted));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let resp = ui.add_enabled(
-                                enabled,
-                                egui::Button::new(
-                                    egui::RichText::new(btn)
-                                        .font(semibold(14.5))
-                                        .color(if enabled { p.on_accent } else { p.ink_muted }),
-                                )
-                                .fill(if enabled { p.accent } else { p.recessed })
-                                .stroke(if focused && enabled { egui::Stroke::new(2.0, p.ink) } else { egui::Stroke::NONE })
-                                .min_size(egui::vec2(134.0, 34.0)),
-                            );
-                            if resp.hovered() {
-                                self.extras_focus = idx;
-                            }
-                            if resp.clicked() || (page_nav.activate && self.extras_focus == idx && enabled) {
-                                if let Ok(d) = data {
-                                    if dest == Page::Levels {
-                                        self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
+        egui::ScrollArea::vertical()
+            .id_salt("extras_cards_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                scroll_safe_frame().show(ui, |ui| {
+                let row_w = (panel_w - 30.0).max(260.0);
+                ui.set_width(row_w);
+                for (idx, (title, desc, btn, enabled, dest)) in cards.into_iter().enumerate() {
+                    let focused = page_nav.show_focus && self.extras_focus == idx;
+                    egui::Frame::NONE
+                        .fill(if focused { p.card_hi } else { p.card_fill() })
+                        .stroke(egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { p.accent } else { p.border }))
+                        .corner_radius(12.0)
+                        .inner_margin(egui::Margin::symmetric(20, 14))
+                        .show(ui, |ui| {
+                            ui.set_width((row_w - 40.0).max(240.0));
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((row_w - 200.0).max(160.0));
+                                    ui.label(egui::RichText::new(title).font(semibold(18.5)).color(p.ink));
+                                    ui.add_space(3.0);
+                                    ui.label(egui::RichText::new(&desc).font(body(13.0)).color(p.ink_muted));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let resp = ui.add_enabled(
+                                        enabled,
+                                        egui::Button::new(
+                                            egui::RichText::new(btn)
+                                                .font(semibold(14.5))
+                                                .color(if enabled { p.on_accent } else { p.ink_muted }),
+                                        )
+                                        .fill(if enabled { p.accent } else { p.recessed })
+                                        .stroke(if focused && enabled { egui::Stroke::new(2.0, p.ink) } else { egui::Stroke::NONE })
+                                        .min_size(egui::vec2(134.0, 34.0)),
+                                    );
+                                    if resp.hovered() {
+                                        self.extras_focus = idx;
                                     }
-                                }
-                                if dest == Page::Changelog {
-                                    self.changelog_return_page = Page::Extras;
-                                    self.changelog.reset(false);
-                                }
-                                self.page = dest;
-                            }
+                                    if resp.clicked() || (page_nav.activate && self.extras_focus == idx && enabled) {
+                                        if let Ok(d) = data {
+                                            if dest == Page::Levels {
+                                                self.levels.get_or_insert_with(|| levels::LevelBrowser::new(d));
+                                            }
+                                        }
+                                        if dest == Page::Cutscenes {
+                                            self.gallery.open(extras_gallery::GalleryTab::Cutscenes);
+                                        } else if dest == Page::Jukebox {
+                                            self.gallery.open(extras_gallery::GalleryTab::Jukebox);
+                                        } else if dest == Page::Changelog {
+                                            self.changelog_return_page = Page::Extras;
+                                            self.changelog.reset(false);
+                                        }
+                                        self.page = dest;
+                                    }
+                                });
+                            });
                         });
-                    });
+                    ui.add_space(10.0);
+                }
+                if !ready {
+                    ui.label(
+                        egui::RichText::new(t(
+                            lang,
+                            "Locate your Rayman 3 installation in Options → Data & Updates to unlock Cutscene Theater, Jukebox, and Level Explorer.",
+                            "Indiquez votre installation de Rayman 3 dans Options → Données & MAJ pour débloquer le Cinéma, le Jukebox et l'Explorateur.",
+                            "Indica tu instalación de Rayman 3 en Opciones → Datos y act. para desbloquear el Cine, Jukebox y Explorador.",
+                            "Indica la cartella di Rayman 3 in Opzioni → Dati e agg. per sbloccare Sala filmati, Jukebox ed Esplora livelli.",
+                            "Wähle deinen Rayman-3-Ordner unter Optionen → Daten & Updates, um Videothek, Jukebox und Level-Explorer freizuschalten.",
+                        ))
+                        .font(body(13.5))
+                        .color(p.berry),
+                    );
+                }
                 });
-            ui.add_space(12.0);
-        }
-        if !ready {
-            ui.label(
-                egui::RichText::new(t(
-                    lang,
-                    "Locate your Rayman 3 installation in Options → Data & Updates to unlock Level Explorer.",
-                    "Indiquez votre installation de Rayman 3 dans Options → Données & MAJ pour débloquer l'Explorateur.",
-                    "Indica tu instalación de Rayman 3 en Opciones → Datos y act. para desbloquear el Explorador.",
-                    "Indica la cartella di Rayman 3 in Opzioni → Dati e agg. per sbloccare Esplora livelli.",
-                    "Wähle deinen Rayman-3-Ordner unter Optionen → Daten & Updates, um den Level-Explorer freizuschalten.",
-                ))
-                .font(body(13.5))
-                .color(p.berry),
-            );
-        }
+            });
     }
 
     fn achievements_page(&mut self, ui: &mut egui::Ui, achievements: &crate::achievements::Achievements, lang: Language) {
@@ -2723,7 +2962,8 @@ impl Menu {
             .id_salt("achievements_list_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let row_w = (panel_w - 14.0).max(280.0);
+                scroll_safe_frame().show(ui, |ui| {
+                let row_w = (panel_w - 30.0).max(260.0);
                 ui.set_width(row_w);
                 for def in crate::achievements::ACHIEVEMENTS {
                     let unlocked = achievements.is_unlocked(def.event);
@@ -2826,6 +3066,7 @@ impl Menu {
                         });
                     ui.add_space(8.0);
                 }
+                });
             });
     }
 
@@ -2900,7 +3141,8 @@ impl Menu {
             .id_salt("dev_hub_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let row_w = (panel_w - 16.0).max(320.0);
+                scroll_safe_frame().show(ui, |ui| {
+                let row_w = (panel_w - 32.0).max(300.0);
                 ui.set_width(row_w);
                 ui.spacing_mut().item_spacing.y = 12.0;
 
@@ -3306,6 +3548,7 @@ impl Menu {
                             }
                         });
                     });
+                });
             });
 
         self.dev_item_count = nav.count.max(1);
@@ -3321,15 +3564,12 @@ impl Menu {
         if self.mesh_export_rx.is_some() {
             return;
         }
-        let dir = data.dir.clone();
-        let levels = data.levels.clone();
-        let archives = data.archives.clone();
+        let gd = data.clone();
         let (tx, rx) = mpsc::channel();
         self.mesh_export_note = Some(MeshExportNote::Exporting(target));
         std::thread::Builder::new()
             .name("mesh-exporter".into())
             .spawn(move || {
-                let gd = GameData { dir, levels, archives };
                 let res = crate::rework_mesh::export_level_meshes(&gd, &rework, target);
                 let _ = tx.send(res);
             })
@@ -3407,7 +3647,8 @@ impl Menu {
         }
         ui.add_space(10.0);
         egui::ScrollArea::vertical().id_salt("fonts").auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            scroll_safe_frame().show(ui, |ui| {
+            ui.set_width((ui.available_width() - 16.0).max(240.0));
             ui.spacing_mut().item_spacing.y = 3.0;
             for role in Role::ALL {
                 let font = assets.fonts.get(role);
@@ -3431,6 +3672,7 @@ impl Menu {
                 ui.add(egui::Label::new(egui::RichText::new(font_role_sample(role, lang)).font(role_font(role, 24.0)).color(p.ink)).truncate());
                 ui.add_space(12.0);
             }
+            });
         });
     }
 
@@ -3448,9 +3690,9 @@ impl Menu {
         let lang = settings.language;
         let p = current();
         let mut action = None;
-        let panel_w = ui.max_rect().width().min(820.0);
+        let panel_w = ui.max_rect().width().min(860.0);
         ui.set_max_width(panel_w);
-        ui.add_space(4.0);
+        ui.add_space(8.0);
 
         let pad_kind = pad.kind;
         let count = self.options_item_count.max(1);
@@ -3477,7 +3719,8 @@ impl Menu {
             self.rebinding_action.is_none() && page_nav.activate,
         );
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
             if pad.connected {
                 let lb = match pad_kind {
                     ControllerKind::PlayStation => "L1",
@@ -3524,7 +3767,8 @@ impl Menu {
                     .id_salt("options_display_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let row_w = (panel_w - 16.0).max(320.0);
+                        scroll_safe_frame().show(ui, |ui| {
+                        let row_w = (panel_w - 32.0).max(300.0);
                         ui.set_width(row_w);
                         let lang_note = match settings.language {
                             Language::English => format!("Subtitles, menus, and spoken voices ({}).", settings.language.label()),
@@ -3747,6 +3991,192 @@ impl Menu {
                         );
 
                         let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.show_perf_graph = !settings.display.show_perf_graph;
+                            if settings.display.show_perf_graph {
+                                settings.display.show_fps = true;
+                            }
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Performance graph", "Graphe de performances", "Gráfico de rendimiento", "Grafico prestazioni", "Leistungsgraph"),
+                            t(
+                                lang,
+                                "Rolling 64-frame frametime graph, 1% low, and GPU/DLSS info (Shift+F3).",
+                                "Graphe sur 64 images, 1 % bas et infos GPU/DLSS (Maj+F3).",
+                                "Gráfico de 64 fotogramas, 1% bajo e info GPU/DLSS (Mayús+F3).",
+                                "Grafico 64 frame, 1% low e info GPU/DLSS (Maiusc+F3).",
+                                "64-Frame-Frametimegraph, 1%-Low und GPU-/DLSS-Infos (Shift+F3).",
+                            ),
+                            f,
+                            |ui| {
+                                if toggle_with_label(ui, &mut settings.display.show_perf_graph, lang).changed()
+                                    && settings.display.show_perf_graph
+                                {
+                                    settings.display.show_fps = true;
+                                }
+                            },
+                        );
+
+                        let f = nav.slot();
+                        let sz_opts = [
+                            (i18n::hud_safe_zone_label(HudSafeZone::Edge, lang), HudSafeZone::Edge),
+                            (i18n::hud_safe_zone_label(HudSafeZone::Ultrawide21x9, lang), HudSafeZone::Ultrawide21x9),
+                            (i18n::hud_safe_zone_label(HudSafeZone::Standard16x9, lang), HudSafeZone::Standard16x9),
+                        ];
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = sz_opts.map(|(_, v)| v);
+                            cycle_option(&mut settings.display.hud_safe_zone, &vals, d);
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "HUD safe zone", "Zone sûre du HUD", "Zona segura del HUD", "Area sicura HUD", "HUD-Randzone"),
+                            t(
+                                lang,
+                                "Keep HUD elements centered inside 21:9 or 16:9 on ultrawide monitors.",
+                                "Centre le HUD dans un cadre 21:9 ou 16:9 sur écrans ultra-larges.",
+                                "Centra el HUD en un marco 21:9 o 16:9 en monitores ultrapanorámicos.",
+                                "Centra l'HUD in un riquadro 21:9 o 16:9 su monitor ultrawide.",
+                                "Hält HUD-Elemente auf Ultrawide-Monitoren innerhalb von 21:9 oder 16:9.",
+                            ),
+                            f,
+                            |ui| {
+                                segmented(ui, &mut settings.display.hud_safe_zone, &sz_opts);
+                            },
+                        );
+
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.display.brightness, d * 0.05, 0.60, 1.50);
+                        }
+                        slider_setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Brightness", "Luminosité", "Brillo", "Luminosità", "Helligkeit"),
+                            t(
+                                lang,
+                                "Display gamma calibration (default 100%).",
+                                "Calibrage gamma de l'affichage (100 % par défaut).",
+                                "Calibración gamma de la pantalla (100% por defecto).",
+                                "Calibrazione gamma dello schermo (predefinito 100%).",
+                                "Gamma-Kalibrierung der Anzeige (Standard 100%).",
+                            ),
+                            &mut settings.display.brightness,
+                            0.60..=1.50,
+                            f,
+                        );
+
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.display.contrast, d * 0.05, 0.75, 1.35);
+                        }
+                        slider_setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Contrast", "Contraste", "Contraste", "Contrasto", "Kontrast"),
+                            t(
+                                lang,
+                                "Display contrast calibration (default 100%).",
+                                "Calibrage du contraste de l'image (100 % par défaut).",
+                                "Calibración del contraste de imagen (100% por defecto).",
+                                "Calibrazione del contrasto immagine (predefinito 100%).",
+                                "Kontrastkalibrierung des Bildes (Standard 100%).",
+                            ),
+                            &mut settings.display.contrast,
+                            0.75..=1.35,
+                            f,
+                        );
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.pause_on_focus_loss = !settings.display.pause_on_focus_loss;
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Auto-pause on focus loss", "Pause hors fenêtre", "Pausar al cambiar ventana", "Pausa fuori focus", "Auto-Pause bei Fokusverlust"),
+                            t(
+                                lang,
+                                "Automatically pause gameplay when Alt-Tabbing to another window.",
+                                "Met le jeu en pause automatiquement lorsque la fenêtre perd le focus.",
+                                "Pausa la partida automáticamente al cambiar a otra ventana.",
+                                "Mette automaticamente in pausa quando la finestra perde il focus.",
+                                "Pausiert das Spiel automatisch beim Wechseln zu einem anderen Fenster.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.display.pause_on_focus_loss, lang);
+                            },
+                        );
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.speedrun_hud = !settings.display.speedrun_hud;
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Speedrun / Score-Attack HUD", "HUD Speedrun / Score", "HUD Speedrun / Puntos", "HUD Speedrun / Punti", "Speedrun- / Punkte-HUD"),
+                            t(
+                                lang,
+                                "Show live Stage & Campaign IGT timers and Combo Timer decay bar.",
+                                "Affiche les chronos niveau/campagne et la barre de combo en direct.",
+                                "Muestra cronómetros de fase/campaña y barra de combo en vivo.",
+                                "Mostra timer livello/campagna e barra combo dal vivo.",
+                                "Zeigt Live-Level-/Kampagnenzeit sowie die Kombo-Timer-Leiste an.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.display.speedrun_hud, lang);
+                            },
+                        );
+
+                        let f = nav.slot();
+                        if let Some(d) = f.slider_delta() {
+                            step_f32(&mut settings.display.camera_distance, d * 0.05, 0.75, 1.45);
+                        }
+                        slider_setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Camera distance", "Distance caméra", "Distancia de cámara", "Distanza telecamera", "Kameraabstand"),
+                            t(
+                                lang,
+                                "Third-person follow camera pullback multiplier (default 100%).",
+                                "Recul de la caméra à la 3e personne (100 % par défaut).",
+                                "Distancia de la cámara en 3.ª persona (100% por defecto).",
+                                "Distanza della telecamera in 3ª persona (predefinito 100%).",
+                                "Abstand der Third-Person-Kamera (Standard 100%).",
+                            ),
+                            &mut settings.display.camera_distance,
+                            0.75..=1.45,
+                            f,
+                        );
+
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.display.camera_auto_center = !settings.display.camera_auto_center;
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Camera auto-center", "Recentrage auto caméra", "Autocentrado de cámara", "Centratura auto camera", "Kamera-Autozentrierung"),
+                            t(
+                                lang,
+                                "Gently swing the follow camera behind Rayman while running.",
+                                "Replace doucement la caméra derrière Rayman pendant la course.",
+                                "Gira suavemente la cámara detrás de Rayman al correr.",
+                                "Ruota dolcemente la telecamera dietro Rayman mentre corri.",
+                                "Schwenkt die Kamera beim Laufen sanft hinter Rayman.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.display.camera_auto_center, lang);
+                            },
+                        );
+
+                        let f = nav.slot();
                         let sizes = menu_size_options(lang);
                         let mut size = sizes
                             .iter()
@@ -3778,6 +4208,7 @@ impl Menu {
                                 }
                             },
                         );
+                        });
                     });
             }
             1 => {
@@ -3785,7 +4216,8 @@ impl Menu {
                     .id_salt("options_graphics_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let row_w = (panel_w - 16.0).max(320.0);
+                        scroll_safe_frame().show(ui, |ui| {
+                        let row_w = (panel_w - 32.0).max(300.0);
                         ui.set_width(row_w);
 
                         let f = nav.slot();
@@ -4277,6 +4709,72 @@ impl Menu {
                                 }
                             }
                         });
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        let f = nav.slot();
+                        let clear_note = self
+                            .shader_cache_note
+                            .as_ref()
+                            .filter(|(_, at)| at.elapsed().as_secs_f32() < 5.0)
+                            .map(|(m, _)| m.as_str())
+                            .unwrap_or_else(|| {
+                                t(
+                                    lang,
+                                    "Remove cached GPU shaders to force a clean rebuild on next launch.",
+                                    "Supprime le cache de shaders GPU pour le reconstruire au prochain lancement.",
+                                    "Elimina la caché de shaders GPU para reconstruirla al próximo inicio.",
+                                    "Elimina la cache shader GPU per ricostruirla al prossimo avvio.",
+                                    "Löscht gespeicherte GPU-Shader für einen sauberen Neuaufbau beim nächsten Start.",
+                                )
+                            });
+                        let mut clear_clicked = f.activate;
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Shader cache", "Cache de shaders", "Caché de shaders", "Cache shader", "Shader-Cache"),
+                            clear_note,
+                            f,
+                            |ui| {
+                                if ui
+                                    .button(t(
+                                        lang,
+                                        "Clear Shader Cache",
+                                        "Vider le cache",
+                                        "Limpiar caché",
+                                        "Svuota cache",
+                                        "Shader-Cache leeren",
+                                    ))
+                                    .clicked()
+                                {
+                                    clear_clicked = true;
+                                }
+                            },
+                        );
+                        if clear_clicked {
+                            let msg = match crate::render::pipeline_cache::clear_shader_cache() {
+                                Ok(0) => t(
+                                    lang,
+                                    "Shader cache is already empty.",
+                                    "Le cache de shaders est déjà vide.",
+                                    "La caché de shaders ya está vacía.",
+                                    "La cache shader è già vuota.",
+                                    "Shader-Cache ist bereits leer.",
+                                )
+                                .to_owned(),
+                                Ok(n) => match lang {
+                                    Language::English => format!("Cleared {n} shader cache file(s)."),
+                                    Language::French => format!("{n} fichier(s) de cache supprimé(s)."),
+                                    Language::Spanish => format!("{n} archivo(s) de caché eliminados."),
+                                    Language::Italian => format!("{n} file di cache eliminati."),
+                                    Language::German => format!("{n} Shader-Cache-Datei(en) gelöscht."),
+                                },
+                                Err(e) => e,
+                            };
+                            self.shader_cache_note = Some((msg, std::time::Instant::now()));
+                        }
+                        });
                     });
             }
             2 => {
@@ -4284,7 +4782,8 @@ impl Menu {
                     .id_salt("options_audio_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let row_w = (panel_w - 16.0).max(320.0);
+                        scroll_safe_frame().show(ui, |ui| {
+                        let row_w = (panel_w - 32.0).max(300.0);
                         ui.set_width(row_w);
                         let f = nav.slot();
                         if f.toggled() {
@@ -4305,6 +4804,27 @@ impl Menu {
                             f,
                             |ui| {
                                 toggle_with_label(ui, &mut settings.audio.muted, lang);
+                            },
+                        );
+                        let f = nav.slot();
+                        if f.toggled() {
+                            settings.audio.mute_in_background = !settings.audio.mute_in_background;
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Mute in background", "Muet en arrière-plan", "Silenciar en segundo plano", "Muto in background", "Im Hintergrund stumm"),
+                            t(
+                                lang,
+                                "Automatically silence game audio while the window is unfocused.",
+                                "Coupe automatiquement le son lorsque la fenêtre est en arrière-plan.",
+                                "Silencia automáticamente el audio cuando la ventana no está enfocada.",
+                                "Silenzia automaticamente l'audio quando la finestra perde il focus.",
+                                "Schaltet den Ton automatisch stumm, wenn das Fenster im Hintergrund ist.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.audio.mute_in_background, lang);
                             },
                         );
                         let f = nav.slot();
@@ -4383,6 +4903,7 @@ impl Menu {
                             0.0..=1.0,
                             f,
                         );
+                        });
                     });
             }
             3 => {
@@ -4390,7 +4911,8 @@ impl Menu {
                     .id_salt("options_controls_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let row_w = (panel_w - 16.0).max(320.0);
+                        scroll_safe_frame().show(ui, |ui| {
+                        let row_w = (panel_w - 32.0).max(300.0);
                         ui.set_width(row_w);
                         let detected_kind = controller_name
                             .map(ControllerKind::from_name)
@@ -4552,6 +5074,55 @@ impl Menu {
                             },
                         );
                         let f = nav.slot();
+                        if f.toggled() {
+                            settings.controller.invert_x = !settings.controller.invert_x;
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Invert controller X", "Inverser manette X", "Invertir mando X", "Inverti pad X", "Controller X umkehren"),
+                            t(
+                                lang,
+                                "Invert horizontal Right Stick camera orbit.",
+                                "Inverse la rotation horizontale du stick droit.",
+                                "Invierte la órbita horizontal del stick derecho.",
+                                "Inverte la rotazione orizzontale della levetta destra.",
+                                "Kehrt die horizontale Achse des rechten Sticks um.",
+                            ),
+                            f,
+                            |ui| {
+                                toggle_with_label(ui, &mut settings.controller.invert_x, lang);
+                            },
+                        );
+                        let f = nav.slot();
+                        let prompt_opts = [
+                            (i18n::prompt_style_label(PromptStyle::Auto, lang), PromptStyle::Auto),
+                            (i18n::prompt_style_label(PromptStyle::Xbox, lang), PromptStyle::Xbox),
+                            ("PS", PromptStyle::PlayStation),
+                            ("Switch", PromptStyle::Nintendo),
+                        ];
+                        if let Some(d) = f.cycle_delta() {
+                            let vals = prompt_opts.map(|(_, v)| v);
+                            cycle_option(&mut settings.controller.prompt_style, &vals, d);
+                        }
+                        setting_row(
+                            ui,
+                            row_w,
+                            t(lang, "Button prompt style", "Icônes de boutons", "Iconos de botones", "Stile icone pulsanti", "Controller-Symbole"),
+                            t(
+                                lang,
+                                "Override auto-detected Xbox, PlayStation, or Nintendo prompts.",
+                                "Remplace la détection auto des icônes Xbox, PlayStation ou Nintendo.",
+                                "Anula la detección automática de iconos Xbox, PlayStation o Nintendo.",
+                                "Forza lo stile dei pulsanti Xbox, PlayStation o Nintendo.",
+                                "Überschreibt automatisch erkannte Xbox-, PlayStation- oder Nintendo-Symbole.",
+                            ),
+                            f,
+                            |ui| {
+                                segmented(ui, &mut settings.controller.prompt_style, &prompt_opts);
+                            },
+                        );
+                        let f = nav.slot();
                         if let Some(d) = f.slider_delta() {
                             step_f32(&mut settings.controller.deadzone, d * 0.02, 0.05, 0.35);
                         }
@@ -4693,28 +5264,30 @@ impl Menu {
                                     i18n::bind_action_mouse_note(act, lang)
                                 )
                             };
-                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 36.0));
+                            let label_w = (row_w * 0.50 - 16.0).max(110.0);
+                            let label_col = if f.highlight { p.accent } else { p.ink };
+                            let label_galley = ui.painter().layout(
+                                i18n::bind_action_label(act, lang).to_owned(),
+                                body(14.0),
+                                label_col,
+                                label_w,
+                            );
+                            let row_h = (label_galley.size().y + 16.0).max(38.0);
+                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, row_h));
                             f.paint_row_bg(ui, row);
                             ui.painter().line_segment(
                                 [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
                                 egui::Stroke::new(1.0, p.divider.gamma_multiply(0.85)),
                             );
-                            let split = row.min.x + row.width() * 0.52;
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(Rect::from_min_max(row.min + Vec2::new(8.0, 0.0), Pos2::new(split - 8.0, row.max.y)))
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(i18n::bind_action_label(act, lang))
-                                            .font(body(14.0))
-                                            .color(if f.highlight { p.accent } else { p.ink }),
-                                    );
-                                },
+                            ui.painter().galley(
+                                Pos2::new(row.min.x + 10.0, row.center().y - label_galley.size().y * 0.5),
+                                label_galley,
+                                label_col,
                             );
+                            let split = row.min.x + row.width() * 0.50;
                             ui.scope_builder(
                                 egui::UiBuilder::new()
-                                    .max_rect(Rect::from_min_max(Pos2::new(split, row.min.y), row.max))
+                                    .max_rect(Rect::from_min_max(Pos2::new(split, row.min.y), Pos2::new(row.max.x - 6.0, row.max.y)))
                                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
                                 |ui| {
                                     let btn = egui::Button::new(
@@ -4860,57 +5433,60 @@ impl Menu {
                             ]
                         };
                         for (label, pad_bind, kb_bind) in binds {
-                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 32.0));
+                            let c1_w = (row_w * 0.34 - 12.0).max(90.0);
+                            let c2_w = (row_w * 0.38 - 24.0).max(100.0);
+                            let c3_w = (row_w * 0.28 - 20.0).max(70.0);
+                            let g_lbl = ui.painter().layout(label.to_owned(), body(13.5), p.ink, c1_w);
+                            let g_pad = ui.painter().layout(pad_bind.to_owned(), semibold(12.5), p.accent, c2_w);
+                            let g_kb = ui.painter().layout(kb_bind.to_owned(), semibold(12.5), p.ink_muted, c3_w);
+                            let row_h = g_lbl.size().y
+                                .max(g_pad.size().y + 8.0)
+                                .max(g_kb.size().y + 8.0)
+                                .max(22.0)
+                                + 12.0;
+                            let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, row_h));
                             ui.painter().line_segment(
                                 [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
                                 egui::Stroke::new(1.0, p.divider.gamma_multiply(0.75)),
                             );
-                            let c1 = row.min.x + row.width() * 0.36;
-                            let c2 = row.min.x + row.width() * 0.70;
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(Rect::from_min_max(row.min, Pos2::new(c1 - 8.0, row.max.y)))
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                |ui| {
-                                    ui.label(egui::RichText::new(label).font(body(13.5)).color(p.ink));
-                                },
+                            let c1 = row.min.x + row.width() * 0.34;
+                            let c2 = row.min.x + row.width() * 0.72;
+                            ui.painter().galley(
+                                Pos2::new(row.min.x + 4.0, row.center().y - g_lbl.size().y * 0.5),
+                                g_lbl,
+                                p.ink,
                             );
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(Rect::from_min_max(Pos2::new(c1, row.min.y), Pos2::new(c2 - 8.0, row.max.y)))
-                                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                |ui| {
-                                    if pad_bind == "—" {
-                                        ui.label(egui::RichText::new("—").font(body(13.0)).color(p.ink_muted.gamma_multiply(0.55)));
-                                    } else {
-                                        egui::Frame::NONE
-                                            .fill(p.surface)
-                                            .stroke(if p.dark { egui::Stroke::NONE } else { egui::Stroke::new(1.0, p.border) })
-                                            .corner_radius(6.0)
-                                            .inner_margin(egui::Margin::symmetric(8, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(egui::RichText::new(pad_bind).font(semibold(12.5)).color(p.accent));
-                                            });
-                                    }
-                                },
+                            if pad_bind == "—" {
+                                ui.painter().text(
+                                    Pos2::new(c1, row.center().y),
+                                    Align2::LEFT_CENTER,
+                                    "—",
+                                    body(13.0),
+                                    p.ink_muted.gamma_multiply(0.55),
+                                );
+                            } else {
+                                let pill_sz = g_pad.size() + Vec2::new(16.0, 6.0);
+                                let pill_r = Rect::from_min_size(
+                                    Pos2::new(c1, row.center().y - pill_sz.y * 0.5),
+                                    pill_sz,
+                                );
+                                ui.painter().rect_filled(pill_r, 6.0, p.surface);
+                                if !p.dark {
+                                    ui.painter().rect_stroke(pill_r, 6.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                                }
+                                ui.painter().galley(pill_r.min + Vec2::new(8.0, 3.0), g_pad, p.accent);
+                            }
+                            let kb_sz = g_kb.size() + Vec2::new(16.0, 6.0);
+                            let kb_r = Rect::from_min_size(
+                                Pos2::new((row.max.x - 4.0 - kb_sz.x).max(c2), row.center().y - kb_sz.y * 0.5),
+                                kb_sz,
                             );
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .max_rect(Rect::from_min_max(Pos2::new(c2, row.min.y), row.max))
-                                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                                |ui| {
-                                    egui::Frame::NONE
-                                        .fill(if p.dark { p.recessed } else { p.card })
-                                        .stroke(egui::Stroke::new(1.0, p.border))
-                                        .corner_radius(6.0)
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(egui::RichText::new(kb_bind).font(semibold(12.5)).color(p.ink_muted));
-                                        });
-                                },
-                            );
+                            ui.painter().rect_filled(kb_r, 6.0, if p.dark { p.recessed } else { p.card });
+                            ui.painter().rect_stroke(kb_r, 6.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                            ui.painter().galley(kb_r.min + Vec2::new(8.0, 3.0), g_kb, p.ink_muted);
                             ui.advance_cursor_after_rect(row);
                         }
+                        });
                     });
             }
             _ => {
@@ -4918,7 +5494,8 @@ impl Menu {
                     .id_salt("options_folder_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let row_w = (panel_w - 16.0).max(320.0);
+                        scroll_safe_frame().show(ui, |ui| {
+                        let row_w = (panel_w - 32.0).max(300.0);
                         ui.set_width(row_w);
 
                         match data {
@@ -5550,6 +6127,7 @@ impl Menu {
                                 },
                             );
                         }
+                        });
                     });
             }
         }
@@ -5755,6 +6333,14 @@ impl Menu {
             page_nav.activate,
         );
 
+        let scroll_inner_w = (panel_w - 30.0).max(300.0);
+        egui::ScrollArea::vertical()
+            .id_salt("play_page_scroll")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                scroll_safe_frame().show(ui, |ui| {
+                let panel_w = scroll_inner_w;
+                ui.set_width(panel_w);
         // Row 0: Compact 3 Campaign Save Slot Cards (Left / Right selects slot when focused)
         let f_slots = nav.slot();
         if f_slots.left {
@@ -5905,18 +6491,15 @@ impl Menu {
 
         // Two primary launch options: 1) Start / Continue Current Chapter, 2) Quick Load (F9)
         let option_gap = 14.0;
-        let opt_w = ((panel_w - option_gap) * 0.5).floor().max(260.0);
-        let opt_h = 222.0;
-        ui.allocate_ui_with_layout(
-            egui::vec2(panel_w, opt_h),
-            egui::Layout::left_to_right(egui::Align::Min),
-            |ui| {
+        let opt_w = ((panel_w - option_gap) * 0.5).floor().max(240.0);
+        let opt_min_h = 216.0;
+        ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = option_gap;
 
                 // Option 1: Start / Continue Current Chapter
                 let f_cont = nav.slot();
                 ui.allocate_ui_with_layout(
-                    egui::vec2(opt_w, opt_h),
+                    egui::vec2(opt_w, opt_min_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::Frame::NONE
@@ -5929,9 +6512,9 @@ impl Menu {
                             .corner_radius(14.0)
                             .inner_margin(egui::Margin::symmetric(20, 18))
                             .show(ui, |ui| {
-                                let inner_w = (opt_w - 40.0).max(200.0);
+                                let inner_w = (opt_w - 40.0).max(180.0);
                                 ui.set_width(inner_w);
-                                ui.set_min_height(opt_h - 36.0);
+                                ui.set_min_height(opt_min_h - 36.0);
                                 let (world_opt, stage_title, pct, summary_line, btn_label) = if let Some(s) = active_save {
                                     let cont = s.continue_level();
                                     let found = r3_sim::campaign::find_stage(&cont);
@@ -6080,7 +6663,7 @@ impl Menu {
                 let has_qs = saves.quicksave.is_some();
                 let f_qs = if has_qs { nav.slot() } else { SlotFocus::disabled() };
                 ui.allocate_ui_with_layout(
-                    egui::vec2(opt_w, opt_h),
+                    egui::vec2(opt_w, opt_min_h),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::Frame::NONE
@@ -6095,9 +6678,9 @@ impl Menu {
                             .corner_radius(14.0)
                             .inner_margin(egui::Margin::symmetric(20, 18))
                             .show(ui, |ui| {
-                                let inner_w = (opt_w - 40.0).max(200.0);
+                                let inner_w = (opt_w - 40.0).max(180.0);
                                 ui.set_width(inner_w);
-                                ui.set_min_height(opt_h - 36.0);
+                                ui.set_min_height(opt_min_h - 36.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(t(
@@ -6387,6 +6970,104 @@ impl Menu {
                 }
             }
         });
+
+        // Rolling 3-slot automatic stage-entry checkpoint backups for this slot.
+        let checkpoints = saves.checkpoints(slot);
+        if !checkpoints.is_empty() {
+            ui.add_space(12.0);
+            egui::Frame::NONE
+                .fill(pal.card_fill())
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width((panel_w - 32.0).max(260.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(t(
+                                lang,
+                                "STAGE CHECKPOINT BACKUPS",
+                                "SAUVEGARDES DE POINTS DE CONTRÔLE",
+                                "COPIAS DE PUNTOS DE CONTROL",
+                                "BACKUP CHECKPOINT LIVELLI",
+                                "LEVEL-CHECKPOINT-BACKUPS",
+                            ))
+                            .font(semibold(11.5))
+                            .color(pal.ink_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "Auto-saved on stage entry (last 3)",
+                                    "Auto-sauvegardés à l'entrée (3 derniers)",
+                                    "Autoguardados al entrar (últimos 3)",
+                                    "Salvati automaticamente (ultimi 3)",
+                                    "Automatisch beim Betreten (letzte 3)",
+                                ))
+                                .font(body(11.5))
+                                .color(pal.ink_muted.gamma_multiply(0.8)),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    for cp in &checkpoints {
+                        let f_cp = nav.slot();
+                        let stage_label = r3_sim::campaign::find_stage(&cp.level)
+                            .map(|(_, w, st)| {
+                                format!(
+                                    "{} · {}",
+                                    i18n::world_name(w.env, lang),
+                                    i18n::stage_title(st.id, st.title, lang)
+                                )
+                            })
+                            .unwrap_or_else(|| cp.level.clone());
+                        let age = format_saved_age_in(cp.updated_epoch_secs, lang);
+                        let meta_line = if age.is_empty() {
+                            format!(
+                                "{} {} · {} {}",
+                                t(lang, "Score", "Score", "Puntos", "Punti", "Punkte"),
+                                group_digits(cp.score.max(0) as usize),
+                                t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"),
+                                cp.cages.max(0),
+                            )
+                        } else {
+                            format!(
+                                "{} {} · {} {} · {age}",
+                                t(lang, "Score", "Score", "Puntos", "Punti", "Punkte"),
+                                group_digits(cp.score.max(0) as usize),
+                                t(lang, "Cages", "Cages", "Jaulas", "Gabbie", "Käfige"),
+                                cp.cages.max(0),
+                            )
+                        };
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(egui::RichText::new(&stage_label).font(semibold(13.5)).color(pal.ink));
+                                ui.label(egui::RichText::new(&meta_line).font(body(11.5)).color(pal.ink_muted));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let r_cp = ui.button(t(
+                                    lang,
+                                    "Restore",
+                                    "Restaurer",
+                                    "Restaurar",
+                                    "Ripristina",
+                                    "Laden",
+                                ));
+                                if f_cp.apply_ring(ui, &r_cp) || r_cp.clicked() {
+                                    self.confirm_delete_slot = None;
+                                    self.confirm_overwrite_slot = None;
+                                    actions.push(Action::RestoreCheckpoint { slot, index: cp.index });
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+                });
+            });
 
         self.play_item_count = nav.count.max(1);
         if self.play_focus >= self.play_item_count {
@@ -6803,30 +7484,125 @@ pub(crate) fn step_f32(value: &mut f32, delta: f32, min: f32, max: f32) {
     *value = (next * 100.0).round() / 100.0;
 }
 
-/// One settings row: label and description on the left, control aligned on the right,
-/// with controller/keyboard focus highlight and auto-scroll.
-fn setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, focus: SlotFocus, control: impl FnOnce(&mut egui::Ui)) {
+/// Shared dynamic two-column settings row layout used by both Options and Pause
+/// Settings. Automatically measures wrapped title + description galleys AND any
+/// wrapped/tall right-column control so localized text (EN/FR/ES/IT/DE) or
+/// scaled UIs never overflow or clip against row borders or dividers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dynamic_setting_row(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    split_ratio: f32,
+    label: &str,
+    label_size: f32,
+    note: &str,
+    note_size: f32,
+    min_h: f32,
+    focus: SlotFocus,
+    control: impl FnOnce(&mut egui::Ui),
+) -> Rect {
     let p = current();
-    let row = Rect::from_min_size(ui.cursor().min, Vec2::new(row_w, 60.0));
-    focus.paint_row_bg(ui, row);
-    ui.painter().line_segment(
-        [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
-        egui::Stroke::new(1.0, p.divider),
+    let enabled = ui.is_enabled();
+    let dim = if enabled { 1.0 } else { 0.48 };
+    let pad_x = 12.0;
+    let pad_y = 10.0;
+    let text_gap = 4.0;
+    let mid_gap = 16.0;
+    let split_x = row_w * split_ratio;
+    let text_col_w = (split_x - pad_x - mid_gap).max(110.0);
+
+    let label_col = (if focus.highlight { p.accent } else { p.ink }).gamma_multiply(dim);
+    let note_col = p.ink_muted.gamma_multiply(dim);
+    let label_galley = ui
+        .painter()
+        .layout(label.to_owned(), semibold(label_size), label_col, text_col_w);
+    let note_galley = if note.is_empty() {
+        None
+    } else {
+        Some(ui.painter().layout(note.to_owned(), body(note_size), note_col, text_col_w))
+    };
+    let text_h = label_galley.size().y
+        + note_galley.as_ref().map_or(0.0, |g| text_gap + g.size().y);
+    let est_row_h = (text_h + pad_y * 2.0).max(min_h);
+
+    // Reserve painter slots behind text & controls so background/focus/divider
+    // fit the final actual bounding rect with zero 1-frame lag.
+    let bg_fill_idx = ui.painter().add(egui::Shape::Noop);
+    let bg_stroke_idx = ui.painter().add(egui::Shape::Noop);
+    let bg_bar_idx = ui.painter().add(egui::Shape::Noop);
+    let divider_idx = ui.painter().add(egui::Shape::Noop);
+
+    let start = ui.cursor().min;
+    let ctrl_max = Rect::from_min_max(
+        Pos2::new(start.x + split_x, start.y + 6.0),
+        Pos2::new((start.x + row_w - 8.0).max(start.x + split_x + 60.0), start.y + est_row_h - 6.0),
     );
-    let text = Rect::from_min_max(row.min + Vec2::new(10.0, 0.0), Pos2::new(row.min.x + row.width() * 0.48 - 14.0, row.max.y));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(label).font(semibold(16.0)).color(if focus.highlight { p.accent } else { p.ink }));
-        ui.label(egui::RichText::new(note).color(p.ink_muted).font(body(13.0)));
-    });
-    let split = row.min.x + row.width() * 0.48;
-    let control_rect = Rect::from_min_max(Pos2::new(split, row.min.y), row.max);
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(control_rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
-        control,
+    let ctrl_resp = ui
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(ctrl_max)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            control,
+        )
+        .response;
+
+    let ctrl_bottom = (ctrl_resp.rect.max.y - start.y) + 8.0;
+    let final_h = est_row_h
+        .max(ctrl_bottom)
+        .max(ctrl_resp.rect.height() + pad_y * 2.0);
+    let row = Rect::from_min_size(start, Vec2::new(row_w, final_h));
+
+    // Vertically center the wrapped title + subtitle inside the final row rect.
+    let text_top = (row.center().y - text_h * 0.5).max(row.min.y + pad_y);
+    let label_pos = Pos2::new(row.min.x + pad_x, text_top);
+    let label_h = label_galley.size().y;
+    ui.painter().galley(label_pos, label_galley, label_col);
+    if let Some(ng) = note_galley {
+        let note_pos = Pos2::new(row.min.x + pad_x, text_top + label_h + text_gap);
+        ui.painter().galley(note_pos, ng, note_col);
+    }
+
+    if focus.highlight {
+        let bg = row.shrink2(Vec2::new(0.0, 2.0));
+        ui.painter().set(
+            bg_fill_idx,
+            egui::Shape::rect_filled(bg, 8.0, p.surface_hi.gamma_multiply(if p.dark { 0.55 } else { 0.85 })),
+        );
+        ui.painter().set(
+            bg_stroke_idx,
+            egui::Shape::rect_stroke(
+                bg,
+                8.0,
+                egui::Stroke::new(1.2, p.accent.gamma_multiply(0.85)),
+                egui::StrokeKind::Inside,
+            ),
+        );
+        let bar = Rect::from_min_size(
+            Pos2::new(bg.min.x + 1.0, bg.min.y + 6.0),
+            Vec2::new(3.5, (bg.height() - 12.0).max(4.0)),
+        );
+        ui.painter().set(bg_bar_idx, egui::Shape::rect_filled(bar, 2.0, p.accent));
+    }
+    ui.painter().set(
+        divider_idx,
+        egui::Shape::line_segment(
+            [Pos2::new(row.min.x, row.max.y), Pos2::new(row.max.x, row.max.y)],
+            egui::Stroke::new(1.0, p.divider),
+        ),
     );
+    if focus.should_scroll {
+        ui.scroll_to_rect(row.expand(14.0), None);
+    }
+
     ui.advance_cursor_after_rect(row);
     ui.add_space(6.0);
+    row
+}
+
+/// One settings row: label and description on the left, control aligned on the right,
+/// with dynamic height expansion and controller/keyboard focus highlight.
+fn setting_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, focus: SlotFocus, control: impl FnOnce(&mut egui::Ui)) {
+    dynamic_setting_row(ui, row_w, 0.48, label, 16.0, note, 13.0, 60.0, focus, control);
 }
 
 fn slider_setting_row(
@@ -6974,6 +7750,61 @@ mod tests {
         assert!(cycle_option(&mut val, &choices, 1));
         assert_eq!(val, 0);
         assert!(!cycle_option(&mut val, &choices, 0));
+    }
+
+    #[test]
+    fn dynamic_setting_row_expands_for_long_localized_descriptions() {
+        let dir = std::env::temp_dir().join(format!("rh-ui-dynrow-{}", std::process::id()));
+        let set = crate::fonts::FontSet::load(&dir);
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, &set);
+        apply_theme(&ctx, true);
+
+        let mut short_h = 0.0f32;
+        let mut long_h = 0.0f32;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let r_short = dynamic_setting_row(
+                    ui,
+                    640.0,
+                    0.48,
+                    "Fullscreen",
+                    16.0,
+                    "Short note.",
+                    13.0,
+                    60.0,
+                    SlotFocus::default(),
+                    |ui| {
+                        let mut b = false;
+                        toggle(ui, &mut b);
+                    },
+                );
+                short_h = r_short.height();
+
+                let r_long = dynamic_setting_row(
+                    ui,
+                    640.0,
+                    0.48,
+                    "Klassisch-2003-Grafik & erweiterte Nachbearbeitung",
+                    16.0,
+                    "Authentische 2003-Optik. Im Spiel jederzeit mit F1 umschaltbar. Diese sehr lange mehrzeilige deutsche Beschreibung darf niemals aus dem Rahmen herausragen.",
+                    13.0,
+                    60.0,
+                    SlotFocus { highlight: true, ..SlotFocus::default() },
+                    |ui| {
+                        let mut b = true;
+                        toggle(ui, &mut b);
+                    },
+                );
+                long_h = r_long.height();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(short_h >= 60.0, "short row should keep min height 60px, got {short_h}");
+        assert!(
+            long_h > short_h + 20.0,
+            "multi-line German row ({long_h:.1}px) must expand well beyond short row ({short_h:.1}px)"
+        );
     }
 
     #[test]

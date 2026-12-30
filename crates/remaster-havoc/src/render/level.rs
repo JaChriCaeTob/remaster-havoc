@@ -1259,14 +1259,21 @@ impl LevelSceneData {
     /// compact 2D water-surface triangles, and clustered RT-GI world surfels)
     /// on the background loader thread so main-thread `LevelScene::upload` is
     /// nearly instantaneous with zero UI hitch.
+    #[allow(dead_code)]
     pub fn prepare_for_upload(&mut self) {
+        self.prepare_for_upload_with_gi(true);
+    }
+
+    /// Like [`Self::prepare_for_upload`], optionally skipping the static RT-GI
+    /// surfel clustering pass when `build_gi` is `false` (Experimental RT disabled).
+    pub fn prepare_for_upload_with_gi(&mut self, build_gi: bool) {
         if self.prebuilt_gpu_vertices.is_empty() && !self.vertices.is_empty() {
             self.prebuilt_gpu_vertices = self.vertices.iter().map(GpuVertex::from_vertex).collect();
         }
         if self.prebuilt_water_surface_tris.is_none() {
             self.prebuilt_water_surface_tris = Some(build_water_surface_tris(self));
         }
-        if self.prebuilt_gi_surfels.is_none() {
+        if build_gi && self.prebuilt_gi_surfels.is_none() {
             self.prebuilt_gi_surfels = Some(super::gi_probes::GiSurfelBuildData::build(self));
         }
     }
@@ -6390,6 +6397,11 @@ pub struct LevelScene {
     pub lights: SceneLights,
     /// Static world-space surfel cloud + O(1) spatial hash for Experimental RT-GI probes.
     pub gi_surfels: super::gi_probes::SceneGiSurfels,
+    /// Deferred CPU static vertex snapshot retained only when loaded with RT disabled,
+    /// immediately consumed and freed on [`LevelScene::ensure_gi_surfels`].
+    gi_lazy_source: Option<super::gi_probes::GiSurfelLazySource>,
+    /// True once real static RT-GI surfels have been built and uploaded for this level.
+    gi_lazy_ready: bool,
     /// Optional per-stage CPU microsecond breakdown (enabled during `--bench`).
     pub profile_update: bool,
     pub last_update_profile: UpdateProfile,
@@ -7221,7 +7233,23 @@ const FAST_FORWARD_STEPS: usize = 48;
 const CLOTH_RANGE: f32 = 350.0;
 
 impl LevelScene {
-    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, mut data: LevelSceneData) -> LevelScene {
+    pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, data: LevelSceneData) -> LevelScene {
+        Self::upload_with_options(device, queue, renderer, data, true)
+    }
+
+    /// Uploads a built level to the GPU. When `build_gi_surfels` is `false` and
+    /// `data.prebuilt_gi_surfels` was skipped, installs an instant zero-cost empty
+    /// surfel placeholder and retains a lightweight deferred source so enabling
+    /// Experimental RT mid-level builds & uploads surfels seamlessly via
+    /// [`LevelScene::ensure_gi_surfels`].
+    #[allow(dead_code)]
+    pub fn upload_with_options(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut Renderer,
+        mut data: LevelSceneData,
+        build_gi_surfels: bool,
+    ) -> LevelScene {
         let (movers, mover_transforms, mover_slot_of_draw, static_lamp_mover_slots) = Self::build_movers(&data);
         let gpu_static_verts: Vec<GpuVertex> = if !data.prebuilt_gpu_vertices.is_empty() {
             std::mem::take(&mut data.prebuilt_gpu_vertices)
@@ -7285,10 +7313,16 @@ impl LevelScene {
                 0.14
             }
         };
-        // Extract static world-space surfels for Experimental RT-GI BEFORE freeing `data.vertices` & texture mips.
-        let gi_surfels = match data.prebuilt_gi_surfels.take() {
-            Some(prebuilt) => super::gi_probes::SceneGiSurfels::upload_prebuilt(device, prebuilt),
-            None => super::gi_probes::SceneGiSurfels::upload(device, &data),
+        // Extract static world-space surfels for Experimental RT-GI BEFORE freeing `data.vertices` & texture mips,
+        // or defer lazily with an instant empty placeholder when Experimental RT is disabled.
+        let (gi_surfels, gi_lazy_source, gi_lazy_ready) = match data.prebuilt_gi_surfels.take() {
+            Some(prebuilt) => (super::gi_probes::SceneGiSurfels::upload_prebuilt(device, prebuilt), None, true),
+            None if build_gi_surfels => (super::gi_probes::SceneGiSurfels::upload(device, &data), None, true),
+            None => (
+                super::gi_probes::SceneGiSurfels::empty(device),
+                Some(super::gi_probes::GiSurfelLazySource::capture(&mut data)),
+                false,
+            ),
         };
         data.vertices = Vec::new();
         let textures = data
@@ -7451,12 +7485,35 @@ impl LevelScene {
             static_draws: 0,
             lights,
             gi_surfels,
+            gi_lazy_source,
+            gi_lazy_ready,
             profile_update: false,
             last_update_profile: UpdateProfile::default(),
         };
         scene.rebuild_materials(device, queue, renderer);
         scene.update_movers(queue);
         scene
+    }
+
+    /// Lazily builds and uploads static world-space RT/GI surfels on demand when
+    /// Experimental RT is enabled after loading a level with `build_gi_surfels = false`.
+    /// Immediately frees the deferred CPU vertex snapshot once uploaded.
+    #[allow(dead_code)]
+    pub fn ensure_gi_surfels(&mut self, device: &wgpu::Device) {
+        if self.gi_lazy_ready {
+            return;
+        }
+        if let Some(src) = self.gi_lazy_source.take() {
+            let built = src.build();
+            self.gi_surfels = super::gi_probes::SceneGiSurfels::upload_prebuilt(device, built);
+        }
+        self.gi_lazy_ready = true;
+    }
+
+    /// True when static RT/GI surfels are built and uploaded on GPU.
+    #[allow(dead_code)]
+    pub fn gi_surfels_ready(&self) -> bool {
+        self.gi_lazy_ready
     }
 
     /// The objects scripts move. Rigid SPOs receive a GPU transform slot (`1..MAX_GPU_MOVERS`)

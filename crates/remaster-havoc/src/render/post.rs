@@ -26,8 +26,8 @@ const CLASSIC_OVERLIGHT_STRENGTH: f32 = 0.13;
 pub const MAX_HEAT_EMITTERS: usize = 12;
 
 /// Optional per-frame cinematic overrides (Photo Mode, Matuvu look zoom, cutscenes,
-/// and Teensie Highway music-reactive screen pulse).
-#[derive(Debug, Clone, Copy, Default)]
+/// Teensie Highway music-reactive screen pulse, and display brightness/contrast).
+#[derive(Debug, Clone, Copy)]
 pub struct PostOverrides {
     /// Bokeh DoF focus distance in world units (`<= 0` auto-focuses center pixel).
     pub dof_focus: f32,
@@ -41,6 +41,25 @@ pub struct PostOverrides {
     pub music_bass: f32,
     /// Overall music-reactive post-FX intensity (`0.0` off on normal levels, `0.0..=1.0` on Teensie Highway).
     pub music_fx: f32,
+    /// Display brightness / gamma multiplier (`0.60..=1.50`, default `1.0`).
+    pub brightness: f32,
+    /// Display contrast multiplier (`0.75..=1.35`, default `1.0`).
+    pub contrast: f32,
+}
+
+impl Default for PostOverrides {
+    fn default() -> Self {
+        Self {
+            dof_focus: 0.0,
+            dof_aperture: 0.0,
+            sun_override: None,
+            music_beat: 0.0,
+            music_bass: 0.0,
+            music_fx: 0.0,
+            brightness: 1.0,
+            contrast: 1.0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -58,6 +77,8 @@ struct TonemapExtras {
     screen: [f32; 4],
     /// `x = beat_pulse`, `y = bass_energy`, `z = chroma_strength`, `w = radial_zoom`
     music_fx: [f32; 4],
+    /// `x = brightness`, `y = contrast`, `z = 0`, `w = 0`
+    calibration: [f32; 4],
     heat_emitters: [[f32; 4]; MAX_HEAT_EMITTERS],
 }
 
@@ -728,6 +749,16 @@ impl PostPass {
         }
         let vp = Mat4::from_cols_array_2d(&camera.view_proj);
         let dof_active = modern && modern_vfx && overrides.dof_aperture > 0.001;
+        let brightness = if overrides.brightness.is_finite() && overrides.brightness > 0.0 {
+            overrides.brightness.clamp(0.50, 1.80)
+        } else {
+            1.0
+        };
+        let contrast = if overrides.contrast.is_finite() && overrides.contrast > 0.0 {
+            overrides.contrast.clamp(0.50, 1.80)
+        } else {
+            1.0
+        };
         let extras = TonemapExtras {
             inv_view_proj: vp.inverse().to_cols_array_2d(),
             eye_time: [camera.eye[0], camera.eye[1], camera.eye[2], camera.time[0]],
@@ -746,6 +777,7 @@ impl PostPass {
                 if need_fxaa { 1.0 } else { 0.0 },
             ],
             music_fx: [m_beat, m_bass, m_fx, (m_beat * 0.011 + m_bass * 0.0035) * m_fx],
+            calibration: [brightness, contrast, 0.0, 0.0],
             heat_emitters: emitters,
         };
         queue.write_buffer(&self.extras_u, 0, bytemuck::bytes_of(&extras));
@@ -856,7 +888,10 @@ mod tests {
     #[test]
     fn post_uniform_matches_shader_size() {
         assert_eq!(std::mem::size_of::<PostUniform>(), 16);
-        assert_eq!(std::mem::size_of::<TonemapExtras>(), 64 + 16 * 4 + 16 * MAX_HEAT_EMITTERS);
+        assert_eq!(std::mem::size_of::<TonemapExtras>(), 64 + 16 * 5 + 16 * MAX_HEAT_EMITTERS);
+        let def = PostOverrides::default();
+        assert_eq!(def.brightness, 1.0);
+        assert_eq!(def.contrast, 1.0);
     }
 
     #[test]

@@ -1,9 +1,12 @@
 //! Widescreen gameplay HUD and on-screen game text overlay (`JffTxt_*`).
 //!
-//! Draws cleanly at any aspect ratio (16:9, 16:10, 21:9):
+//! Draws cleanly at any aspect ratio (16:9, 16:10, 21:9, 32:9) with optional
+//! Ultrawide HUD Safe Zone framing (`hud_safe_rect`) and optional Score-Attack /
+//! Speedrun overlay:
 //! - Rayman's health bar (top-left, hidden during `cinemascope` cutscenes),
 //! - targeted/damaged enemy health bar (top-center),
 //! - score, combo badge, and freed cages counter (top-right),
+//! - optional Speedrun / Score-Attack IGT & live Combo Timer panel (top-left),
 //! - script-driven `JffTxt_Affiche` subtitles/banners mapped onto a centered
 //!   16:9 safe frame,
 //! - subtle "Progress saved" toast when `SAV2_AutoSaveOnDisk` fires, and
@@ -13,15 +16,90 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use egui::epaint::{Mesh, Vertex as EguiVertex};
-use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::Mat4;
 use r3_data::level::memory::Ptr;
 use r3_sim::{campaign, CineComboHud, HudSnapshot, StatUpdateEvent, StatUpdateKind, TextAlign};
 
 use crate::hud_classic::{self, ClassicHudAnim, ClassicHudTextures};
 use crate::i18n::{self, t};
-use crate::settings::Language;
+use crate::settings::{HudSafeZone, Language};
 use crate::ui::theme::{ACCENT, BERRY, EMERALD, LILAC, MIST, NIGHT_DEEP, body, display, semibold};
+
+/// Live Speedrun / Score-Attack timing metadata passed to [`draw`] when the
+/// optional Speedrun HUD overlay is enabled.
+#[derive(Debug, Clone, Default)]
+pub struct SpeedrunHudInfo {
+    pub stage_time_secs: f64,
+    pub campaign_time_secs: f64,
+    pub stage_name: String,
+}
+
+/// Optional layout & overlay configuration for [`draw`].
+#[derive(Debug, Clone, Default)]
+pub struct HudOptions {
+    pub safe_zone: HudSafeZone,
+    pub speedrun: Option<SpeedrunHudInfo>,
+}
+
+/// Returns the centered horizontal safe-zone rectangle for anchoring HUD
+/// elements on standard, 21:9 ultrawide, and 32:9 super-ultrawide displays.
+pub fn hud_safe_rect(screen: Rect, zone: HudSafeZone) -> Rect {
+    let max_aspect = match zone {
+        HudSafeZone::Edge => return screen,
+        HudSafeZone::Ultrawide21x9 => 21.0 / 9.0,
+        HudSafeZone::Standard16x9 => 16.0 / 9.0,
+    };
+    let target_w = screen.width().min(screen.height().max(1.0) * max_aspect);
+    if target_w >= screen.width() - 0.5 {
+        return screen;
+    }
+    let x0 = screen.center().x - target_w * 0.5;
+    Rect::from_min_size(Pos2::new(x0, screen.min.y), Vec2::new(target_w, screen.height()))
+}
+
+/// Formats a stage In-Game Time in seconds as `MM:SS.cc`.
+pub fn format_stage_igt(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "00:00.00".to_owned();
+    }
+    let total_cs = (secs * 100.0).round() as u64;
+    let cs = total_cs % 100;
+    let total_s = total_cs / 100;
+    let s = total_s % 60;
+    let m = total_s / 60;
+    format!("{m:02}:{s:02}.{cs:02}")
+}
+
+/// Formats a total campaign run In-Game Time in seconds as `HH:MM:SS`.
+pub fn format_campaign_igt(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "00:00:00".to_owned();
+    }
+    let total_s = (secs + 1e-6).floor() as u64;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Formats an integer score with comma thousands separators (e.g. `148,250`).
+pub fn format_score_commas(score: i32) -> String {
+    let neg = score < 0;
+    let digits = i64::from(score).unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    let len = digits.len();
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// How long an in-game collectible/secret stat-update popup remains visible.
 pub const STAT_POPUP_LIFETIME_SECS: f32 = 4.4;
@@ -66,8 +144,11 @@ pub fn draw(
     view_proj: Option<Mat4>,
     classic: Option<(&ClassicHudTextures, &ClassicHudAnim)>,
     lang: Language,
+    opts: &HudOptions,
 ) {
-    // 0. Floating 3D world-space score popups (`LaunchAGO(10027)`) projected to screen.
+    let hud_frame = hud_safe_rect(screen, opts.safe_zone);
+
+    // 0. Floating 3D world-space score popups (`LaunchAGO(10027)`) projected to full screen.
     if let Some(vp) = view_proj {
         if !hud.score_popups.is_empty() {
             if let Some((ctex, _)) = classic {
@@ -84,15 +165,18 @@ pub fn draw(
             draw_turret_reticle(painter, screen, reticle, vp);
         }
         if let Some((ctex, canim)) = classic {
-            hud_classic::draw_classic_gameplay_hud(painter, screen, hud, canim, ctex);
+            hud_classic::draw_classic_gameplay_hud(painter, hud_frame, hud, canim, ctex);
         } else {
-            draw_health_bar(painter, screen, hud, lang);
-            draw_powerup_bar(painter, screen, hud, lang);
+            draw_health_bar(painter, hud_frame, hud, lang);
+            draw_powerup_bar(painter, hud_frame, hud, lang);
             if hud.boss_name.is_none() {
-                draw_bonus_gauge(painter, screen, hud);
+                draw_bonus_gauge(painter, hud_frame, hud);
             }
-            draw_boss_bar(painter, screen, hud, lang);
-            draw_score_and_cages(painter, screen, hud, lang);
+            draw_boss_bar(painter, hud_frame, hud, lang);
+            draw_score_and_cages(painter, hud_frame, hud, lang);
+        }
+        if let Some(sr) = &opts.speedrun {
+            draw_speedrun_overlay(painter, hud_frame, hud, sr, classic.is_some(), lang);
         }
     }
 
@@ -181,14 +265,14 @@ pub fn draw(
 
     if let Some(zoom) = fp_zoom {
         if let Some((ctex, _)) = classic {
-            hud_classic::draw_classic_fp_zoom_meter(painter, screen, zoom, &ctex.lifebar);
+            hud_classic::draw_classic_fp_zoom_meter(painter, hud_frame, zoom, &ctex.lifebar);
         } else {
-            draw_fp_zoom_meter(painter, screen, zoom);
+            draw_fp_zoom_meter(painter, hud_frame, zoom);
         }
     }
 
-    // 3. Subtle save indicator toast in the bottom-right corner.
-    let mut bottom_right_y = screen.max.y - 46.0;
+    // 3. Subtle save indicator toast in the bottom-right corner of the HUD safe frame.
+    let mut bottom_right_y = hud_frame.max.y - 46.0;
     if saved_toast_alpha > 0.01 {
         let a = (saved_toast_alpha.clamp(0.0, 1.0) * 235.0) as u8;
         let bg = Color32::from_rgba_unmultiplied(NIGHT_DEEP.r(), NIGHT_DEEP.g(), NIGHT_DEEP.b(), (a as f32 * 0.8) as u8);
@@ -203,7 +287,7 @@ pub fn draw(
         );
         let galley = painter.layout_no_wrap(saved_lbl.to_owned(), body(13.0), fg);
         let pill_w = (galley.size().x + 28.0).max(148.0);
-        let pill = Rect::from_min_size(Pos2::new(screen.max.x - pill_w - 20.0, bottom_right_y), Vec2::new(pill_w, 28.0));
+        let pill = Rect::from_min_size(Pos2::new(hud_frame.max.x - pill_w - 20.0, bottom_right_y), Vec2::new(pill_w, 28.0));
         painter.rect_filled(pill, CornerRadius::same(14), bg);
         painter.text(pill.center(), Align2::CENTER_CENTER, saved_lbl, body(13.0), fg);
         bottom_right_y -= 36.0;
@@ -229,7 +313,7 @@ pub fn draw(
         } else {
             Color32::from_rgba_unmultiplied(255, 255, 255, 50)
         };
-        let pill = Rect::from_min_size(Pos2::new(screen.max.x - width - 20.0, bottom_right_y), Vec2::new(width, 28.0));
+        let pill = Rect::from_min_size(Pos2::new(hud_frame.max.x - width - 20.0, bottom_right_y), Vec2::new(width, 28.0));
         painter.rect_filled(pill, CornerRadius::same(14), bg);
         painter.rect_stroke(pill, CornerRadius::same(14), Stroke::new(1.0, border), egui::StrokeKind::Inside);
         painter.text(pill.center(), Align2::CENTER_CENTER, label, semibold(12.5), fg);
@@ -648,6 +732,231 @@ fn draw_score_and_cages(painter: &egui::Painter, screen: Rect, hud: &HudSnapshot
             };
             painter.rect_filled(fill, CornerRadius::same(4), col);
         }
+    }
+}
+
+/// Compact Score-Attack / Speedrun HUD panel showing Stage IGT, Total Run IGT,
+/// Stage Score, and a precision live Combo Timer bar. Anchored cleanly in the
+/// top-left column beneath Health/Powerup (Modern HUD) or Score/Combo (Classic
+/// 2003 HUD) so it never overlaps any corner HUD, FPS pill, or stat toast.
+fn draw_speedrun_overlay(
+    painter: &egui::Painter,
+    hud_frame: Rect,
+    hud: &HudSnapshot,
+    sr: &SpeedrunHudInfo,
+    classic_hud: bool,
+    lang: Language,
+) {
+    let w = 236.0f32.min((hud_frame.width() - 44.0).max(180.0));
+    let h = 114.0f32;
+    let (x, raw_y) = if classic_hud {
+        let s = (hud_frame.height() / 720.0).clamp(0.75, 2.15);
+        let show_combo = hud.combo_active || hud.combo_points > 0;
+        let y_off = if show_combo { 156.0 * s } else { 104.0 * s };
+        (hud_frame.min.x + 20.0 * s, hud_frame.min.y + y_off)
+    } else {
+        let pad = 22.0;
+        let has_health = hud.hp_max > 0;
+        let has_powerup = hud.powerup_kind.is_some() && hud.powerup_fill > 0.001;
+        let mut y_off = pad;
+        if has_health {
+            y_off += 52.0;
+        }
+        if has_powerup {
+            y_off += 52.0;
+        }
+        (hud_frame.min.x + pad, hud_frame.min.y + y_off)
+    };
+    let y = raw_y.min((hud_frame.max.y - h - 16.0).max(hud_frame.min.y + 12.0));
+    let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h));
+
+    let fill_ratio = hud.combo_fill.clamp(0.0, 1.0);
+    let combo_active = hud.combo_active;
+    let combo_accent = if !combo_active {
+        Color32::from_rgb(0x84, 0xe4, 0xff)
+    } else if fill_ratio > 0.55 {
+        EMERALD
+    } else if fill_ratio > 0.25 {
+        ACCENT
+    } else {
+        Color32::from_rgb(255, 108, 72)
+    };
+
+    painter.rect_filled(card, CornerRadius::same(12), Color32::from_rgba_unmultiplied(16, 12, 30, 212));
+    let border_col = if combo_active {
+        Color32::from_rgba_unmultiplied(combo_accent.r(), combo_accent.g(), combo_accent.b(), 205)
+    } else {
+        Color32::from_rgba_unmultiplied(140, 170, 255, 76)
+    };
+    painter.rect_stroke(
+        card,
+        CornerRadius::same(12),
+        Stroke::new(if combo_active { 1.4 } else { 1.0 }, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    // Crisp left vertical accent stripe matching active combo urgency or cool cyan idle state.
+    let stripe = Rect::from_min_max(
+        Pos2::new(card.min.x + 1.5, card.min.y + 9.0),
+        Pos2::new(card.min.x + 5.0, card.max.y - 9.0),
+    );
+    painter.rect_filled(
+        stripe,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(combo_accent.r(), combo_accent.g(), combo_accent.b(), if combo_active { 235 } else { 155 }),
+    );
+
+    let tx0 = card.min.x + 13.0;
+    let tx1 = card.max.x - 12.0;
+    let inner_w = (tx1 - tx0).max(80.0);
+
+    // Header row: elided stage name (or "SPEEDRUN") + right-aligned "IGT" badge.
+    let header_col = Color32::from_rgb(0x84, 0xe4, 0xff);
+    let raw_title = if sr.stage_name.trim().is_empty() {
+        "SPEEDRUN"
+    } else {
+        sr.stage_name.trim()
+    };
+    let max_title_w = (inner_w - 30.0).max(60.0);
+    let mut title_str = raw_title.to_owned();
+    let mut title_galley = painter.layout_no_wrap(title_str.clone(), semibold(10.5), header_col);
+    while title_galley.size().x > max_title_w && title_str.chars().count() > 4 {
+        title_str.pop();
+        let cand = format!("{}…", title_str.trim_end());
+        title_galley = painter.layout_no_wrap(cand, semibold(10.5), header_col);
+        if title_galley.size().x <= max_title_w {
+            break;
+        }
+    }
+    let header_y = card.min.y + 14.0;
+    painter.galley(
+        Pos2::new(tx0, header_y - title_galley.size().y * 0.5),
+        title_galley,
+        header_col,
+    );
+    painter.text(
+        Pos2::new(tx1, header_y),
+        Align2::RIGHT_CENTER,
+        "IGT",
+        semibold(10.0),
+        LILAC.gamma_multiply(0.85),
+    );
+
+    // Stage IGT (MM:SS.cc) on left, Total Run IGT (HH:MM:SS) on right.
+    let label_y = card.min.y + 28.0;
+    painter.text(
+        Pos2::new(tx0, label_y),
+        Align2::LEFT_CENTER,
+        t(lang, "STAGE", "NIVEAU", "FASE", "LIVELLO", "ABSCHNITT"),
+        semibold(9.0),
+        LILAC,
+    );
+    painter.text(
+        Pos2::new(tx1, label_y),
+        Align2::RIGHT_CENTER,
+        t(lang, "TOTAL", "TOTAL", "TOTAL", "TOTALE", "GESAMT"),
+        semibold(9.0),
+        LILAC,
+    );
+
+    let time_y = card.min.y + 42.5;
+    painter.text(
+        Pos2::new(tx0, time_y),
+        Align2::LEFT_CENTER,
+        format_stage_igt(sr.stage_time_secs),
+        FontId::monospace(14.5),
+        MIST,
+    );
+    painter.text(
+        Pos2::new(tx1, time_y),
+        Align2::RIGHT_CENTER,
+        format_campaign_igt(sr.campaign_time_secs),
+        FontId::monospace(13.0),
+        Color32::from_rgb(0xc8, 0xc2, 0xe2),
+    );
+
+    // Subtle divider between timers and score/combo block.
+    let div_y = card.min.y + 55.0;
+    painter.line_segment(
+        [Pos2::new(tx0, div_y), Pos2::new(tx1, div_y)],
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+    );
+
+    // Stage score formatted with commas.
+    let score_y = card.min.y + 68.5;
+    painter.text(
+        Pos2::new(tx0, score_y),
+        Align2::LEFT_CENTER,
+        t(lang, "STAGE SCORE", "SCORE NIVEAU", "PUNTOS FASE", "PUNTI LIVELLO", "LEVELPUNKTE"),
+        semibold(10.0),
+        LILAC,
+    );
+    painter.text(
+        Pos2::new(tx1, score_y),
+        Align2::RIGHT_CENTER,
+        format_score_commas(hud.score_level),
+        semibold(14.0),
+        ACCENT,
+    );
+
+    // Live Combo Timer label + pending combo readout.
+    let combo_y = card.min.y + 87.5;
+    painter.text(
+        Pos2::new(tx0, combo_y),
+        Align2::LEFT_CENTER,
+        t(lang, "COMBO TIMER", "CHRONO COMBO", "TIEMPO COMBO", "TIMER COMBO", "KOMBO-TIMER"),
+        semibold(10.0),
+        if combo_active { combo_accent } else { LILAC.gamma_multiply(0.70) },
+    );
+    let (combo_right, combo_right_col) = if combo_active {
+        let text = if hud.combo_points > 0 {
+            format!("+{}", format_score_commas(hud.combo_points))
+        } else {
+            t(lang, "ACTIVE", "ACTIF", "ACTIVO", "ATTIVO", "AKTIV").to_owned()
+        };
+        (text, combo_accent)
+    } else {
+        (
+            t(lang, "IDLE", "INACTIF", "INACTIVO", "INATTIVO", "BEREIT").to_owned(),
+            LILAC.gamma_multiply(0.55),
+        )
+    };
+    painter.text(
+        Pos2::new(tx1, combo_y),
+        Align2::RIGHT_CENTER,
+        combo_right,
+        semibold(if combo_active { 12.0 } else { 10.0 }),
+        combo_right_col,
+    );
+
+    // Precision Combo Timer Bar with quarter-mark reference ticks.
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(tx0, card.min.y + 98.0),
+        Pos2::new(tx1, card.min.y + 105.0),
+    );
+    painter.rect_filled(
+        bar_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(255, 255, 255, if combo_active { 28 } else { 16 }),
+    );
+    if combo_active && fill_ratio > 0.002 {
+        let fill_w = (bar_rect.width() * fill_ratio).max(4.0).min(bar_rect.width());
+        let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+        painter.rect_filled(fill_rect, CornerRadius::same(4), combo_accent);
+        if fill_w > 6.0 {
+            let cap = Rect::from_min_max(
+                Pos2::new(fill_rect.max.x - 2.5, fill_rect.min.y + 1.0),
+                Pos2::new(fill_rect.max.x - 0.5, fill_rect.max.y - 1.0),
+            );
+            painter.rect_filled(cap, CornerRadius::same(1), Color32::from_rgba_unmultiplied(255, 252, 236, 215));
+        }
+    }
+    for step in 1..=3 {
+        let tx = bar_rect.min.x + bar_rect.width() * (step as f32 * 0.25);
+        painter.line_segment(
+            [Pos2::new(tx, bar_rect.min.y + 1.0), Pos2::new(tx, bar_rect.max.y - 1.0)],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(14, 10, 28, 125)),
+        );
     }
 }
 
@@ -1524,6 +1833,110 @@ mod tests {
             draw_stat_popups(painter, screen, &popups, &hud, true, false, false, Language::German);
         });
         assert!(!out.shapes.is_empty(), "stat popups must emit painted HUD shapes");
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn hud_safe_rect_handles_16x9_21x9_and_32x9_displays() {
+        let s16 = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        assert_eq!(hud_safe_rect(s16, HudSafeZone::Edge), s16);
+        assert_eq!(hud_safe_rect(s16, HudSafeZone::Ultrawide21x9), s16);
+        assert_eq!(hud_safe_rect(s16, HudSafeZone::Standard16x9), s16);
+
+        let s21 = Rect::from_min_size(Pos2::ZERO, Vec2::new(3440.0, 1440.0));
+        assert_eq!(hud_safe_rect(s21, HudSafeZone::Edge), s21);
+        let r21_in_21 = hud_safe_rect(s21, HudSafeZone::Ultrawide21x9);
+        assert!((r21_in_21.width() - 3360.0).abs() < 0.1);
+        assert!((r21_in_21.center().x - s21.center().x).abs() < 0.1);
+        assert_eq!(r21_in_21.height(), 1440.0);
+        let r16_in_21 = hud_safe_rect(s21, HudSafeZone::Standard16x9);
+        assert!((r16_in_21.width() - 2560.0).abs() < 0.1);
+        assert!((r16_in_21.min.x - 440.0).abs() < 0.1);
+        assert!((r16_in_21.max.x - 3000.0).abs() < 0.1);
+
+        let s32 = Rect::from_min_size(Pos2::ZERO, Vec2::new(5120.0, 1440.0));
+        assert_eq!(hud_safe_rect(s32, HudSafeZone::Edge), s32);
+        let r21_in_32 = hud_safe_rect(s32, HudSafeZone::Ultrawide21x9);
+        assert!((r21_in_32.width() - 3360.0).abs() < 0.1);
+        assert!((r21_in_32.min.x - 880.0).abs() < 0.1);
+        assert!((r21_in_32.max.x - 4240.0).abs() < 0.1);
+        let r16_in_32 = hud_safe_rect(s32, HudSafeZone::Standard16x9);
+        assert!((r16_in_32.width() - 2560.0).abs() < 0.1);
+        assert!((r16_in_32.min.x - 1280.0).abs() < 0.1);
+        assert!((r16_in_32.max.x - 3840.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn speedrun_igt_and_score_formatting() {
+        assert_eq!(format_stage_igt(0.0), "00:00.00");
+        assert_eq!(format_stage_igt(-2.5), "00:00.00");
+        assert_eq!(format_stage_igt(f64::NAN), "00:00.00");
+        assert_eq!(format_stage_igt(1.15), "00:01.15");
+        assert_eq!(format_stage_igt(59.999), "01:00.00");
+        assert_eq!(format_stage_igt(125.07), "02:05.07");
+
+        assert_eq!(format_campaign_igt(0.0), "00:00:00");
+        assert_eq!(format_campaign_igt(-1.0), "00:00:00");
+        assert_eq!(format_campaign_igt(f64::INFINITY), "00:00:00");
+        assert_eq!(format_campaign_igt(59.9), "00:00:59");
+        assert_eq!(format_campaign_igt(60.0), "00:01:00");
+        assert_eq!(format_campaign_igt(3661.2), "01:01:01");
+        assert_eq!(format_campaign_igt(36_000.0), "10:00:00");
+
+        assert_eq!(format_score_commas(0), "0");
+        assert_eq!(format_score_commas(850), "850");
+        assert_eq!(format_score_commas(1_000), "1,000");
+        assert_eq!(format_score_commas(148_250), "148,250");
+        assert_eq!(format_score_commas(-12_500), "-12,500");
+    }
+
+    #[test]
+    fn draw_renders_speedrun_overlay_inside_ultrawide_safe_zone() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(5120.0, 1440.0));
+        let mut hud = HudSnapshot::default();
+        hud.hp = 40;
+        hud.hp_max = 50;
+        hud.score_total = 42_650;
+        hud.score_level = 12_480;
+        hud.combo_active = true;
+        hud.combo_points = 1_640;
+        hud.combo_fill = 0.74;
+        hud.powerup_kind = Some(1);
+        hud.powerup_fill = 0.6;
+        hud.powerup_remaining_secs = 8.4;
+
+        let sprites = HashMap::new();
+        let opts = HudOptions {
+            safe_zone: HudSafeZone::Standard16x9,
+            speedrun: Some(SpeedrunHudInfo {
+                stage_time_secs: 84.32,
+                campaign_time_secs: 2540.0,
+                stage_name: "Forest Clearing".to_owned(),
+            }),
+        };
+
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(screen);
+        let mut out = ctx.run_ui(input, |ui| {
+            let painter = ui.painter();
+            draw(
+                painter,
+                screen,
+                &hud,
+                true,
+                false,
+                0.8,
+                None,
+                None,
+                &sprites,
+                None,
+                None,
+                Language::English,
+                &opts,
+            );
+        });
+        assert!(out.shapes.len() > 15, "HUD + speedrun overlay must emit painted shapes");
         out.textures_delta.clear();
     }
 }

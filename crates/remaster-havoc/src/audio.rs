@@ -17,10 +17,10 @@
 
 use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_4;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glam::Vec3;
@@ -32,6 +32,35 @@ use crate::settings::AudioSettings;
 use crate::water_activity::WaterSoundEvent;
 
 const MAX_VOICES: usize = 96;
+
+/// Process-wide cache of parsed `FIXE.HXC` base sound banks keyed by canonical
+/// `data_dir` path so level transitions avoid re-reading and re-parsing `FIXE.HXC`.
+static FIXE_BANK_CACHE: OnceLock<Mutex<HashMap<PathBuf, SoundBank>>> = OnceLock::new();
+
+/// Loads `FIXE.HXC` + `<level_name>.HXC` (plus any `trans/<level_name>.HXC`),
+/// reusing a cached parsed `FIXE.HXC` base bank across level loads.
+#[allow(dead_code)]
+pub fn load_sound_bank_cached(data_dir: &Path, level_name: &str) -> r3_data::Result<SoundBank> {
+    let key = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let cache = FIXE_BANK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).cloned()
+    };
+    let mut bank = match cached {
+        Some(b) => b,
+        None => {
+            let loaded = SoundBank::load_for_level(data_dir, "FIXE")?;
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(key, loaded.clone());
+            loaded
+        }
+    };
+    if !level_name.eq_ignore_ascii_case("fix") && !level_name.eq_ignore_ascii_case("fixe") {
+        bank.merge_named_bank(data_dir, level_name)?;
+    }
+    Ok(bank)
+}
 
 #[derive(Clone)]
 struct PlaylistSegment {
@@ -448,6 +477,7 @@ enum MixerOp {
     SetPrevMusicFadeOut(f32),
     SetStereo(bool),
     SetUserSettings(AudioSettings),
+    SetBackgroundMuted(bool),
     SetEnvironment(AudioEnvironment),
     UpdateFrame {
         listener_pos: Vec3,
@@ -474,6 +504,11 @@ struct MixerState {
     stereo: bool,
     prev_music_fade_out: f32,
     user: AudioSettings,
+    /// Separate window-focus background mute (Alt+Tab) so muting on focus loss
+    /// never alters `user.muted` and survives `SetUserSettings` updates.
+    bg_muted: bool,
+    /// Smooth ~15 ms anti-click gain envelope driven by `bg_muted`.
+    bg_gain: f32,
     /// Temporary mute while fast-forwarding a cutscene.
     fast_forward_muted: bool,
     /// Environmental stereo Schroeder reverb + underwater low-pass filter.
@@ -511,6 +546,8 @@ impl MixerState {
             stereo: true,
             prev_music_fade_out: 1.0,
             user,
+            bg_muted: false,
+            bg_gain: 1.0,
             fast_forward_muted: false,
             env_dsp: EnvDsp::new(sample_rate),
             beat_tracker: MusicBeatTracker::new(sample_rate),
@@ -631,6 +668,9 @@ impl MixerState {
             }
             MixerOp::SetUserSettings(user) => {
                 self.user = user;
+            }
+            MixerOp::SetBackgroundMuted(muted) => {
+                self.bg_muted = muted;
             }
             MixerOp::SetEnvironment(env) => {
                 self.env_dsp.target = env;
@@ -880,7 +920,11 @@ impl MixerState {
         let jingle_active = self.voices.iter().any(|v| v.category == SoundCategory::Jingle && !v.is_fading_out() && !v.paused);
 
         let mut had_music_any = false;
-        let music_audible = !self.user.muted && !self.fast_forward_muted && self.user.master > 0.001 && self.user.music > 0.005;
+        let music_audible = !self.user.muted
+            && !self.bg_muted
+            && !self.fast_forward_muted
+            && self.user.master > 0.001
+            && self.user.music > 0.005;
 
         for f in 0..frames {
             for idx in 0..5 {
@@ -1098,11 +1142,20 @@ impl MixerState {
             }
             self.beat_tracker.process_sample(music_mono, has_music_frame, dt);
 
+            // Smooth ~15 ms background-mute envelope (silences both dry voices and
+            // reverb tails cleanly on Alt+Tab without audible clicks or pops).
+            let bg_target = if self.bg_muted { 0.0 } else { 1.0 };
+            if self.bg_gain < bg_target {
+                self.bg_gain = (self.bg_gain + dt * 65.0).min(bg_target);
+            } else if self.bg_gain > bg_target {
+                self.bg_gain = (self.bg_gain - dt * 65.0).max(bg_target);
+            }
+
             // Apply biome environmental Schroeder reverb + underwater low-pass filter,
-            // then gentle soft-limiter to prevent digital clipping on loud mixes.
+            // background-mute envelope, then gentle soft-limiter to prevent digital clipping.
             let (fx_l, fx_r) = self.env_dsp.process_frame(sum_l, sum_r, rev_l, rev_r, dt);
-            let out_l = soft_clip(fx_l);
-            let out_r = soft_clip(fx_r);
+            let out_l = soft_clip(fx_l * self.bg_gain);
+            let out_r = soft_clip(fx_r * self.bg_gain);
 
             let base = f * channels;
             if channels == 1 {
@@ -1759,6 +1812,8 @@ pub struct AudioEngine {
     ambient_actor_last: HashMap<(u32, ActorId), std::time::Instant>,
     /// Last pushed acoustic environment (only sends `MixerOp` on change).
     last_env: AudioEnvironment,
+    /// Separate window-focus background mute flag (independent of `AudioSettings::muted`).
+    bg_muted: bool,
     /// Live player-in-water surface state so Rayman's animation footstep events
     /// (`Play_SWs_Rm*`, `Play_SRs_Rm*`, `Play_SLs_RmLanding`) route directly to
     /// `FIXE.HXC`'s real studio-recorded water branches (keys 13 & 14).
@@ -1874,6 +1929,7 @@ impl AudioEngine {
             ambient_group_last: HashMap::new(),
             ambient_actor_last: HashMap::new(),
             last_env: AudioEnvironment::DRY,
+            bg_muted: false,
             player_in_water: false,
             player_water_deep: false,
             water_step_left: false,
@@ -2061,6 +2117,21 @@ impl AudioEngine {
 
     pub fn set_user_settings(&mut self, user: AudioSettings) {
         self.send_op(MixerOp::SetUserSettings(user));
+    }
+
+    /// Mutes or unmutes audio while the window is unfocused (Alt+Tab) without
+    /// modifying the player's saved [`AudioSettings::muted`] preference.
+    pub fn set_background_muted(&mut self, muted: bool) {
+        if self.bg_muted != muted {
+            self.bg_muted = muted;
+            self.send_op(MixerOp::SetBackgroundMuted(muted));
+        }
+    }
+
+    /// Returns whether audio is currently muted due to window focus loss.
+    #[allow(dead_code)]
+    pub fn is_background_muted(&self) -> bool {
+        self.bg_muted
     }
 
     pub fn set_environment(&mut self, env: AudioEnvironment) {
@@ -3460,7 +3531,7 @@ mod tests {
 
     #[test]
     fn low_master_volume_preserves_quiet_sfx_gems_and_powerdown_jingles() {
-        let user = AudioSettings { master: 0.05, music: 0.8, sfx: 1.0, voice: 1.0, muted: false };
+        let user = AudioSettings { master: 0.05, music: 0.8, sfx: 1.0, voice: 1.0, muted: false, ..AudioSettings::default() };
         let cases = [
             ("yellow_gem_Diamond01", SoundCategory::Sound, 0.546f32),
             ("green_gem_Diamond03", SoundCategory::Sound, 0.626),
@@ -3510,7 +3581,7 @@ mod tests {
         }
 
         // Even at master=0.01 (1%), quiet 0.31-gain SFX must still mix cleanly instead of hard-gating to 0.
-        let tiny_user = AudioSettings { master: 0.01, music: 0.5, sfx: 0.5, voice: 0.5, muted: false };
+        let tiny_user = AudioSettings { master: 0.01, music: 0.5, sfx: 0.5, voice: 0.5, muted: false, ..AudioSettings::default() };
         let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
         let in_flight = Arc::new(Mutex::new(HashMap::new()));
         let beat = Arc::new(MusicBeatShared::default());
@@ -3675,7 +3746,7 @@ mod tests {
         let bank = SoundBank::load_for_level(&data_dir, "knaar_30").expect("load knaar_30 bank");
         let archives = AudioArchives::open(&data_dir).expect("open audio archives");
         let cache = Mutex::new(HashMap::new());
-        let user = AudioSettings { master: 0.05, music: 0.8, sfx: 1.0, voice: 1.0, muted: false };
+        let user = AudioSettings { master: 0.05, music: 0.8, sfx: 1.0, voice: 1.0, muted: false, ..AudioSettings::default() };
         let cases = [
             ("Play_OI_Diamond01", 0x0055_0015u32, SoundCategory::Sound),
             ("Play_OI_Diamond02", 0x0055_0016, SoundCategory::Sound),
@@ -4078,5 +4149,83 @@ mod tests {
         mixer.mix_into(&mut silent, 2);
         let silent_peak = silent.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert_eq!(silent_peak, 0.0, "mixer must stay completely silent after timer expiry (peak={silent_peak})");
+    }
+
+    #[test]
+    fn background_mute_silences_smoothly_and_survives_user_settings_updates() {
+        let snap = Arc::new(Mutex::new(AudioSnapshot::default()));
+        let in_flight = Arc::new(Mutex::new(HashMap::new()));
+        let beat = Arc::new(MusicBeatShared::default());
+        let user = AudioSettings::default();
+        let mut mixer = MixerState::new(48_000.0, user, snap, in_flight, beat);
+
+        mixer.add_voice(Voice {
+            handle: 1,
+            event_id: 0x0045_0001,
+            target_uuid: (3, 1),
+            category: SoundCategory::Music,
+            actor: None,
+            position: None,
+            rolloff: DEFAULT_ROLLOFF,
+            playlist: vec![PlaylistSegment {
+                wav_uuid: (3, 1),
+                audio: test_tone(48_000, 48_000, 16_000),
+                gain_linear: 1.0,
+                looping: true,
+            }],
+            segment_idx: 0,
+            loop_start_idx: 0,
+            loop_playlist: true,
+            is_ambiance_bed: false,
+            semaphore: None,
+            pitch_ratio: 1.0,
+            cursor: 0.0,
+            fade_gain: 1.0,
+            fade_target: 1.0,
+            fade_rate: 300.0,
+            paused: false,
+        });
+
+        // Unmuted baseline produces strong output.
+        let mut buf = vec![0.0f32; 256 * 2];
+        mixer.mix_into(&mut buf, 2);
+        let peak_on = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak_on > 0.25, "expected audible baseline (peak={peak_on})");
+
+        // Mute in background -> ramps cleanly to exact silence within ~20 ms without touching `user.muted`.
+        mixer.apply_op(MixerOp::SetBackgroundMuted(true));
+        let mut ramp = vec![0.0f32; 1024 * 2];
+        mixer.mix_into(&mut ramp, 2);
+        buf.fill(0.0);
+        mixer.mix_into(&mut buf, 2);
+        assert!(buf.iter().all(|&s| s == 0.0), "background mute must silence audio completely");
+        assert!(!mixer.user.muted, "background mute must NOT alter saved AudioSettings::muted");
+
+        // Updating user settings while background-muted must keep audio silenced.
+        let louder = AudioSettings { master: 1.0, music: 1.0, sfx: 1.0, voice: 1.0, muted: false, ..AudioSettings::default() };
+        mixer.apply_op(MixerOp::SetUserSettings(louder));
+        buf.fill(0.0);
+        mixer.mix_into(&mut buf, 2);
+        assert!(buf.iter().all(|&s| s == 0.0), "SetUserSettings must respect active bg_muted");
+
+        // Unmuting on refocus smoothly restores audio.
+        mixer.apply_op(MixerOp::SetBackgroundMuted(false));
+        mixer.mix_into(&mut ramp, 2);
+        buf.fill(0.0);
+        mixer.mix_into(&mut buf, 2);
+        let peak_restored = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(peak_restored > 0.25, "refocus unmute must restore audio cleanly (peak={peak_restored})");
+    }
+
+    #[test]
+    fn load_sound_bank_cached_matches_direct_load() {
+        let Some(data_dir) = r3_data::install::guess() else { return };
+        let direct = SoundBank::load_for_level(&data_dir, "wood_10").expect("direct load wood_10");
+        let cached_first = load_sound_bank_cached(&data_dir, "wood_10").expect("cached load 1 wood_10");
+        let cached_second = load_sound_bank_cached(&data_dir, "wood_10").expect("cached load 2 wood_10");
+        assert_eq!(cached_first.events.len(), direct.events.len());
+        assert_eq!(cached_first.waves.len(), direct.waves.len());
+        assert_eq!(cached_second.events.len(), direct.events.len());
+        assert_eq!(cached_second.waves.len(), direct.waves.len());
     }
 }

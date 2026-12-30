@@ -144,6 +144,104 @@
       ]
     },
     {
+      "id": "show_perf_graph",
+      "label": "Performance Graph",
+      "help": "Rolling 64-frame frametime graph, 1% low, and GPU/DLSS info (Shift+F3).",
+      "group": "Display",
+      "defaults": { "display/show_perf_graph": "false" },
+      "choices": [
+        { "label": "Off", "set": { "display/show_perf_graph": "false" } },
+        { "label": "On", "set": { "display/show_perf_graph": "true", "display/show_fps": "true" } }
+      ]
+    },
+    {
+      "id": "hud_safe_zone",
+      "label": "HUD Safe Zone",
+      "help": "Keep HUD elements centered inside 21:9 or 16:9 on ultrawide monitors.",
+      "group": "Display",
+      "defaults": { "display/hud_safe_zone": "\"edge\"" },
+      "choices": [
+        { "label": "Screen Edge", "set": { "display/hud_safe_zone": "\"edge\"" } },
+        { "label": "21:9 Ultrawide", "set": { "display/hud_safe_zone": "\"ultrawide21x9\"" } },
+        { "label": "16:9 Standard", "set": { "display/hud_safe_zone": "\"standard16x9\"" } }
+      ]
+    },
+    {
+      "id": "brightness",
+      "label": "Brightness",
+      "help": "Display gamma calibration (default 1.00).",
+      "group": "Display",
+      "defaults": { "display/brightness": "1.00" },
+      "slider": {
+        "key": "display/brightness",
+        "min": 0.6,
+        "max": 1.5,
+        "step": 0.05,
+        "format": "%.2f"
+      }
+    },
+    {
+      "id": "contrast",
+      "label": "Contrast",
+      "help": "Display contrast calibration (default 1.00).",
+      "group": "Display",
+      "defaults": { "display/contrast": "1.00" },
+      "slider": {
+        "key": "display/contrast",
+        "min": 0.75,
+        "max": 1.35,
+        "step": 0.05,
+        "format": "%.2f"
+      }
+    },
+    {
+      "id": "pause_on_focus_loss",
+      "label": "Auto-Pause on Focus Loss",
+      "help": "Automatically pause gameplay when Alt-Tabbing to another window.",
+      "group": "Display",
+      "defaults": { "display/pause_on_focus_loss": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/pause_on_focus_loss": "true" } },
+        { "label": "Off", "set": { "display/pause_on_focus_loss": "false" } }
+      ]
+    },
+    {
+      "id": "speedrun_hud",
+      "label": "Speedrun / Score-Attack HUD",
+      "help": "Show live Stage & Campaign IGT timers and Combo Timer decay bar.",
+      "group": "Display",
+      "defaults": { "display/speedrun_hud": "false" },
+      "choices": [
+        { "label": "Off", "set": { "display/speedrun_hud": "false" } },
+        { "label": "On", "set": { "display/speedrun_hud": "true" } }
+      ]
+    },
+    {
+      "id": "camera_distance",
+      "label": "Camera Distance",
+      "help": "Third-person follow camera pullback multiplier (default 1.00).",
+      "group": "Display",
+      "defaults": { "display/camera_distance": "1.00" },
+      "slider": {
+        "key": "display/camera_distance",
+        "min": 0.75,
+        "max": 1.45,
+        "step": 0.05,
+        "format": "%.2f"
+      }
+    },
+    {
+      "id": "camera_auto_center",
+      "label": "Camera Auto-Center",
+      "help": "Gently swing the follow camera behind Rayman while running.",
+      "group": "Display",
+      "defaults": { "display/camera_auto_center": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/camera_auto_center": "true" } },
+        { "label": "Off", "set": { "display/camera_auto_center": "false" } }
+      ]
+    },
+    {
       "id": "graphics_mode",
       "label": "Graphics Mode",
       "help": "Switch between Remastered shaders and Classic 2003 rendering (F1 anytime in-game).",
@@ -376,6 +474,17 @@
       ]
     },
     {
+      "id": "mute_in_background",
+      "label": "Mute in Background",
+      "help": "Automatically silence game audio while the window is unfocused.",
+      "group": "Audio",
+      "defaults": { "audio/mute_in_background": "true" },
+      "choices": [
+        { "label": "On", "set": { "audio/mute_in_background": "true" } },
+        { "label": "Off", "set": { "audio/mute_in_background": "false" } }
+      ]
+    },
+    {
       "id": "master_volume",
       "label": "Master Volume",
       "group": "Audio",
@@ -451,6 +560,16 @@
       ]
     },
     {
+      "id": "mouse_invert_x",
+      "label": "Invert Mouse X",
+      "group": "Controls",
+      "defaults": { "mouse/invert_x": "false" },
+      "choices": [
+        { "label": "Normal", "set": { "mouse/invert_x": "false" } },
+        { "label": "Inverted", "set": { "mouse/invert_x": "true" } }
+      ]
+    },
+    {
       "id": "controller_sensitivity",
       "label": "Controller Look Sensitivity",
       "group": "Controls",
@@ -484,6 +603,29 @@
       "choices": [
         { "label": "Normal", "set": { "controller/invert_y": "false" } },
         { "label": "Inverted", "set": { "controller/invert_y": "true" } }
+      ]
+    },
+    {
+      "id": "controller_invert_x",
+      "label": "Invert Controller X",
+      "group": "Controls",
+      "defaults": { "controller/invert_x": "false" },
+      "choices": [
+        { "label": "Normal", "set": { "controller/invert_x": "false" } },
+        { "label": "Inverted", "set": { "controller/invert_x": "true" } }
+      ]
+    },
+    {
+      "id": "controller_prompt_style",
+      "label": "Button Prompt Style",
+      "help": "Override auto-detected Xbox, PlayStation, or Nintendo button prompts.",
+      "group": "Controls",
+      "defaults": { "controller/prompt_style": "\"auto\"" },
+      "choices": [
+        { "label": "Auto", "set": { "controller/prompt_style": "\"auto\"" } },
+        { "label": "Xbox", "set": { "controller/prompt_style": "\"xbox\"" } },
+        { "label": "PlayStation", "set": { "controller/prompt_style": "\"playstation\"" } },
+        { "label": "Nintendo", "set": { "controller/prompt_style": "\"nintendo\"" } }
       ]
     },
     {

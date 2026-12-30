@@ -271,7 +271,7 @@ fn install_ffmpeg_blocking() -> Result<(), String> {
         let _ = std::fs::remove_file(&zip_path);
 
         let dl_ok = Command::new("curl.exe")
-            .args(["-fSL", "--connect-timeout", "15", "--max-time", "600", "-o"])
+            .args(["-fsSL", "--connect-timeout", "15", "--max-time", "600", "-o"])
             .arg(&zip_path)
             .arg(URL)
             .creation_flags(CREATE_NO_WINDOW)
@@ -344,7 +344,7 @@ fn install_ffmpeg_blocking() -> Result<(), String> {
         let _ = std::fs::remove_file(&archive);
 
         let dl_ok = Command::new("curl")
-            .args(["-fSL", "--connect-timeout", "15", "--max-time", "600", "-o"])
+            .args(["-fsSL", "--connect-timeout", "15", "--max-time", "600", "-o"])
             .arg(&archive)
             .arg(url)
             .status()
@@ -751,7 +751,13 @@ impl VideoPlayer {
     /// Opens and starts streaming a `.bik` video cutscene with language-matched audio.
     pub fn open(data_dir: &Path, filename: &str, language_index: usize, master_volume: f32) -> Option<Self> {
         let path = resolve_bik_path(data_dir, filename)?;
-        let (width, height, fps, audio_streams) = match probe_bik(&path) {
+        Self::open_file(&path, filename, language_index, master_volume)
+    }
+
+    /// Opens and starts streaming a `.bik` video file directly from `path`
+    /// (used by Extras → Cutscene Theater as well as in-game FMVs).
+    pub fn open_file(path: &Path, label: &str, language_index: usize, master_volume: f32) -> Option<Self> {
+        let (width, height, fps, audio_streams) = match probe_bik(path) {
             Some(info) => info,
             None => {
                 log::warn!("video: ffprobe failed or missing for `{}` (skipping cutscene)", path.display());
@@ -761,7 +767,7 @@ impl VideoPlayer {
         let frame_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
         let mut child = match tool_command("ffmpeg")
             .args(["-v", "error", "-i"])
-            .arg(&path)
+            .arg(path)
             .args(["-map", "0:v:0", "-an", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -808,7 +814,7 @@ impl VideoPlayer {
 
         let (audio_stream, audio_thread) = if audio_streams > 0 {
             let track = if language_index < audio_streams { language_index } else { 0 };
-            start_video_audio(&path, track, master_volume, stop.clone(), audio_child.clone())
+            start_video_audio(path, track, master_volume, stop.clone(), audio_child.clone())
         } else {
             (None, None)
         };
@@ -821,7 +827,7 @@ impl VideoPlayer {
         );
 
         Some(Self {
-            filename: filename.to_string(),
+            filename: label.to_string(),
             width,
             height,
             fps,

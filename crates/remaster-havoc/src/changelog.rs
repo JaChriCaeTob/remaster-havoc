@@ -48,6 +48,42 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.14.0",
+        title: "Instant Lazy Startup, Branded Loading Screens, Cutscene Theater & Soundtrack Jukebox, Fairy Council Menu Ambiance & Major QOL Suite",
+        date: "2026-12-30",
+        summary: "Makes the Main Menu responsive immediately via lazy background shader compilation, adds branded animated loading screens, Cutscene Theater & Soundtrack Jukebox with live 16-band equalizer, Fairy Council menu BGM + animated blurred bokeh background, 9 QOL upgrades (ultrawide HUD safe zone, brightness/contrast, auto-pause & background mute, speedrun HUD, camera tuning, rolling 3-slot checkpoints, expanded Shift+F3 perf graph), dynamic auto-sizing UI layout & scroll safezones, and RecompLauncher/FFmpeg/load-time hardening.",
+        highlights: &[
+            "Instant Main Menu startup via lazy background shader compilation, parallel two-phase GPU pipeline init, persistent GPU shader cache, cached texture index & shared FIXE.HXC sound cache, lazy RT-GI surfels, and branded animated loading screens.",
+            "New Extras Cutscene Theater (.bik browser) & Soundtrack Jukebox (live 16-band spectrum equalizer, pure-vector controls, scrollable world filter strip), plus Fairy Council Main Menu music (Play_MIt_Con_01IntroA_00) and an animated Gaussian-blurred Fairy Council bokeh background.",
+            "Major QOL & UI Polish: Auto-Pause on focus loss + Background Mute, Ultrawide HUD safe zone (21:9 / 16:9), Brightness & Contrast calibration, Controller Invert-X & Prompt Style, Camera Distance & Auto-Center, Score-Attack/Speedrun HUD, Rolling 3-slot Stage Checkpoints, Shift+F3 64-frame Performance HUD, Clear Shader Cache, dynamic auto-sizing settings rows, universal ScrollArea safezones, and RecompLauncher Windows path & FFmpeg download fixes.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Fairy Council Main Menu Ambiance (ui/menu_bg.rs, ui/extras_gallery.rs): Streams Rayman 3's Fairy Council Entrance theme (Play_MIt_Con_01IntroA_00) seamlessly off the UI thread with smooth fade-in, live volume/mute sync, and automatic handoff to gameplay, cutscenes, and the Jukebox — paired with a velvety Gaussian-blurred animated Fairy Council background, drifting aurora clouds, and multi-depth bokeh fireflies in both Dark and Light modes.",
+                    "Extras Cutscene Theater & Soundtrack Jukebox (ui/extras_gallery.rs): Browse and play all discovered .bik story & bonus cutscenes in fullscreen, or listen to Rayman 3's original DARE .HXC world soundtracks with a live 16-band bandpass spectrum equalizer, seekable progress bar, pure-vector transport controls, and a bounded scrollable world filter strip with smooth gradient edge fades.",
+                    "Branded Animated Loading Screens (ui/loading.rs, assets/banner.png): Full-bleed branded loading screens with smooth Ken Burns drift, animated Lum progress bar, live stage/shader counters, and localized gameplay tips during lazy shader waits and level loading.",
+                    "Major Quality-of-Life Suite (settings.rs, hud.rs, hud_classic.rs, post.wgsl, viewer.rs, save.rs, fps.rs): Added Auto-Pause on focus loss & Mute in background, Ultrawide HUD safe zone (Edge / 21:9 / 16:9), Brightness & Contrast post-FX calibration, Mouse/Controller Invert-X & manual Xbox/PlayStation/Nintendo prompt style override, Camera Distance & Auto-Center, Score-Attack / Speedrun HUD (Stage & Campaign IGT + live combo decay bar), Rolling 3-slot Stage Checkpoints, Expanded Shift+F3 64-frame frametime graph with 1% low & GPU/DLSS telemetry, and a Clear Shader Cache button.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Instant Non-Blocking Startup & Faster Level Loading (main.rs, render/mod.rs, render/level.rs, audio.rs, data.rs): Deferred GPU pipeline compilation to a parallel background worker so the Main Menu opens immediately (only showing the branded loading screen if you launch a level before shaders finish), parallelized level geometry/AI/sound loading, cached the CNT texture index and FIXE.HXC sound bank, and made RT-GI surfels build lazily on demand when Modern lighting is toggled on.",
+                    "Dynamic Auto-Sizing Settings & Universal UI Safezones (ui/mod.rs, ui/theme.rs, ui/progress.rs, ui/changelog_ui.rs, viewer.rs): Added 8px all-around scroll safezone padding so focus rings and borders never clip against viewports, and rewrote settings, cheats, and keybind rows to dynamically expand vertically and wrap segmented controls cleanly across all 5 languages and UI scales.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Missing Monospace Glyphs & Jukebox Overflow (ui/theme.rs, ui/extras_gallery.rs): Registered bundled UI fonts into egui 0.38's FontFamily::Monospace so timestamps and Shift+F3 readouts never render tofu rectangles, replaced Unicode transport symbols with crisp vector icons, and bounded the Jukebox world bar and Back button cleanly within the panel.",
+                    "RecompLauncher Windows TOML Paths & FFmpeg Installer (settings.rs, video.rs, render/pipeline_cache.rs): Escaped Windows backslashes cleanly as forward slashes with automatic self-healing for malformed game_dir lines, hardened FFmpeg downloads with curl -fsSL + HTTP status checks, and hardened GPU shader cache validation.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.13.1",
         title: "Modular Graphics Toggles, Decoupled Modern Lighting & Optical Shock Rocket Shockwave",
         date: "2026-12-30",

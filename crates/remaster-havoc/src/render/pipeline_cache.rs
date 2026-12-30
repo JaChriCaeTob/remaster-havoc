@@ -197,6 +197,42 @@ fn prune_old_caches(dir: &Path, keep: &Path) {
     }
 }
 
+/// Removes all `.bin` GPU shader pipeline cache files in `cache_dir()`.
+/// Returns the number of removed files (`Ok(0)` if the cache directory does not exist).
+#[allow(dead_code)]
+pub fn clear_shader_cache() -> Result<usize, String> {
+    let Some(dir) = cache_dir() else {
+        return Ok(0);
+    };
+    clear_shader_cache_in(&dir)
+}
+
+fn clear_shader_cache_in(dir: &Path) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("read shader cache dir {}: {e}", dir.display())),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read shader cache entry in {}: {e}", dir.display()))?;
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+        {
+            std::fs::remove_file(&p)
+                .map_err(|e| format!("remove shader cache {}: {e}", p.display()))?;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log::info!("GPU shader cache: cleared {} file(s) from {}", removed, dir.display());
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +245,42 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, 0);
+    }
+
+    #[test]
+    fn clear_shader_cache_removes_only_bin_files_and_handles_missing_dir() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "remaster_havoc_shader_cache_test_{}_{}",
+            std::process::id(),
+            uniq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Missing directory cleanly returns Ok(0).
+        assert_eq!(clear_shader_cache_in(&dir), Ok(0));
+
+        std::fs::create_dir_all(&dir).expect("create temp shader cache dir");
+        let bin_a = dir.join("vulkan_a.bin");
+        let bin_b = dir.join("vulkan_b.BIN");
+        let keep_txt = dir.join("notes.txt");
+        let keep_dir = dir.join("nested.bin");
+        std::fs::write(&bin_a, b"cache-a").expect("write a.bin");
+        std::fs::write(&bin_b, b"cache-b").expect("write b.BIN");
+        std::fs::write(&keep_txt, b"keep").expect("write notes.txt");
+        std::fs::create_dir_all(&keep_dir).expect("create nested.bin dir");
+
+        assert_eq!(clear_shader_cache_in(&dir), Ok(2));
+        assert!(!bin_a.exists());
+        assert!(!bin_b.exists());
+        assert!(keep_txt.exists());
+        assert!(keep_dir.exists());
+
+        // Second clear finds nothing left to remove.
+        assert_eq!(clear_shader_cache_in(&dir), Ok(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

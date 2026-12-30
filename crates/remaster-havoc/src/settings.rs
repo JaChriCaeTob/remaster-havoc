@@ -75,13 +75,32 @@ impl Language {
     }
 }
 
+fn serialize_portable_path<S>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match path {
+        Some(p) => {
+            // Always serialize with forward slashes so TOML emits standard double-quoted
+            // strings (`"C:/..."`) instead of single-quoted literal strings (`'C:\...'`),
+            // keeping full compatibility with external launchers (e.g. RecompLauncher) that
+            // patch `game_dir` in-place.
+            let normalized = p.to_string_lossy().replace('\\', "/");
+            serializer.serialize_some(&normalized)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The game's data folder (`Gamedatabin`), or the game folder containing it.
+    #[serde(serialize_with = "serialize_portable_path")]
     pub game_dir: Option<PathBuf>,
     /// Folder with reworked textures; unset means the default
     /// (`~/.local/share/remaster-havoc/rework` on Linux).
+    #[serde(serialize_with = "serialize_portable_path")]
     pub rework_dir: Option<PathBuf>,
     pub language: Language,
     pub display: Display,
@@ -460,6 +479,18 @@ impl Default for UpdateSettings {
     }
 }
 
+/// Manual button-prompt icon style override for gamepads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptStyle {
+    /// Detect automatically from controller USB/BT device name.
+    #[default]
+    Auto,
+    Xbox,
+    PlayStation,
+    Nintendo,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ControllerSettings {
@@ -469,6 +500,10 @@ pub struct ControllerSettings {
     pub deadzone: f32,
     /// Invert vertical Right Stick camera & Shock Rocket pitch.
     pub invert_y: bool,
+    /// Invert horizontal Right Stick camera orbit yaw.
+    pub invert_x: bool,
+    /// Button prompt icon style (`auto`, `xbox`, `playstation`, `nintendo`).
+    pub prompt_style: PromptStyle,
     /// Enable controller force-feedback rumble on punches, hits, landings, and boosts.
     pub rumble: bool,
     /// Controller rumble intensity (`0.0..=1.0`).
@@ -481,6 +516,8 @@ impl Default for ControllerSettings {
             camera_sensitivity: 1.0,
             deadzone: 0.15,
             invert_y: false,
+            invert_x: false,
+            prompt_style: PromptStyle::Auto,
             rumble: true,
             rumble_strength: 0.75,
         }
@@ -495,12 +532,36 @@ pub struct AudioSettings {
     pub sfx: f32,
     pub voice: f32,
     pub muted: bool,
+    /// Automatically mute audio while the game window is unfocused in the background.
+    pub mute_in_background: bool,
 }
 
 impl Default for AudioSettings {
     fn default() -> Self {
-        Self { master: 1.0, music: 0.8, sfx: 1.0, voice: 1.0, muted: false }
+        Self {
+            master: 1.0,
+            music: 0.8,
+            sfx: 1.0,
+            voice: 1.0,
+            muted: false,
+            mute_in_background: true,
+        }
     }
+}
+
+/// Ultrawide HUD horizontal safe-zone framing for 21:9 & 32:9 displays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HudSafeZone {
+    /// Anchor HUD elements across the full display width.
+    #[default]
+    Edge,
+    /// Constrain HUD elements inside a centered 21:9 frame on super-ultrawide displays.
+    #[serde(alias = "21:9")]
+    Ultrawide21x9,
+    /// Constrain HUD elements inside a centered 16:9 frame on ultrawide displays.
+    #[serde(alias = "16:9")]
+    Standard16x9,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -572,6 +633,22 @@ pub struct Display {
     pub rt_shadows: bool,
     /// Hybrid screen-space + world-space ray-traced reflections at any angle.
     pub rt_reflections: bool,
+    /// Ultrawide HUD safe-zone margin (`edge`, `ultrawide21x9`, `standard16x9`).
+    pub hud_safe_zone: HudSafeZone,
+    /// Display brightness / gamma multiplier (`0.60..=1.50`, default `1.0`).
+    pub brightness: f32,
+    /// Display contrast multiplier (`0.75..=1.35`, default `1.0`).
+    pub contrast: f32,
+    /// Automatically pause active gameplay when the window loses focus (Alt+Tab).
+    pub pause_on_focus_loss: bool,
+    /// Third-person orbit camera pullback multiplier (`0.75..=1.45`, default `1.0`).
+    pub camera_distance: f32,
+    /// Gently re-center the orbit camera behind Rayman while running.
+    pub camera_auto_center: bool,
+    /// Optional Score-Attack / Speedrun HUD showing Combo Timer bar, Stage Score/Rank & IGT.
+    pub speedrun_hud: bool,
+    /// Expanded performance HUD with rolling 64-frame frametime graph & GPU/DLSS info (`Shift+F3`).
+    pub show_perf_graph: bool,
 }
 
 /// Backward-compatible TOML deserializer for [`Display`] that seamlessly migrates
@@ -607,6 +684,14 @@ struct DisplayRaw {
     rt_gi: bool,
     rt_shadows: bool,
     rt_reflections: bool,
+    hud_safe_zone: HudSafeZone,
+    brightness: f32,
+    contrast: f32,
+    pause_on_focus_loss: bool,
+    camera_distance: f32,
+    camera_auto_center: bool,
+    speedrun_hud: bool,
+    show_perf_graph: bool,
 }
 
 impl Default for DisplayRaw {
@@ -640,6 +725,14 @@ impl Default for DisplayRaw {
             rt_gi: d.rt_gi,
             rt_shadows: d.rt_shadows,
             rt_reflections: d.rt_reflections,
+            hud_safe_zone: d.hud_safe_zone,
+            brightness: d.brightness,
+            contrast: d.contrast,
+            pause_on_focus_loss: d.pause_on_focus_loss,
+            camera_distance: d.camera_distance,
+            camera_auto_center: d.camera_auto_center,
+            speedrun_hud: d.speedrun_hud,
+            show_perf_graph: d.show_perf_graph,
         }
     }
 }
@@ -675,6 +768,14 @@ impl From<DisplayRaw> for Display {
             rt_gi: raw.rt_gi,
             rt_shadows: raw.rt_shadows,
             rt_reflections: raw.rt_reflections,
+            hud_safe_zone: raw.hud_safe_zone,
+            brightness: raw.brightness,
+            contrast: raw.contrast,
+            pause_on_focus_loss: raw.pause_on_focus_loss,
+            camera_distance: raw.camera_distance,
+            camera_auto_center: raw.camera_auto_center,
+            speedrun_hud: raw.speedrun_hud,
+            show_perf_graph: raw.show_perf_graph,
         }
     }
 }
@@ -1143,6 +1244,14 @@ impl Default for Display {
             rt_gi: false,
             rt_shadows: false,
             rt_reflections: false,
+            hud_safe_zone: HudSafeZone::Edge,
+            brightness: 1.0,
+            contrast: 1.0,
+            pause_on_focus_loss: true,
+            camera_distance: 1.0,
+            camera_auto_center: true,
+            speedrun_hud: false,
+            show_perf_graph: false,
         }
     }
 }
@@ -1161,6 +1270,90 @@ fn toml_has_language_key(text: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Repairs a single mangled path assignment line such as RecompLauncher's in-place
+/// overwrite of a single-quoted Windows path with spaces:
+/// `game_dir = "C:/Program Files (x86)/.../Rayman 3" Files (x86)/...\Gamedatabin'`
+/// -> `game_dir = "C:/Program Files (x86)/.../Rayman 3"`.
+fn repair_mangled_path_line(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let key = if trimmed.starts_with("game_dir") {
+        "game_dir"
+    } else if trimmed.starts_with("rework_dir") {
+        "rework_dir"
+    } else {
+        return None;
+    };
+    let rest = trimmed[key.len()..].trim_start();
+    let after_eq = rest.strip_prefix('=')?.trim_start();
+    if !after_eq.starts_with('"') {
+        return None;
+    }
+    let bytes = after_eq.as_bytes();
+    let mut i = 1usize;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let tail = after_eq[i + 1..].trim();
+            if !tail.is_empty() && !tail.starts_with('#') {
+                return Some(format!("{key} = {}", &after_eq[..=i]));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Attempts to recover a corrupted `settings.toml` without wiping unrelated user settings.
+/// First repairs mangled `game_dir`/`rework_dir` lines; if parsing still fails, drops
+/// only the individual offending key line(s) (never `[section]` headers) up to 4 times.
+fn recover_corrupted_toml(text: &str) -> Option<(Settings, String)> {
+    let mut lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+    let mut changed = false;
+    for line in &mut lines {
+        if let Some(fixed) = repair_mangled_path_line(line) {
+            *line = fixed;
+            changed = true;
+        }
+    }
+    if changed {
+        let candidate = lines.join("\n");
+        if let Ok(parsed) = toml::from_str::<Settings>(&candidate) {
+            return Some((parsed, candidate));
+        }
+    }
+    for _ in 0..4 {
+        let candidate = lines.join("\n");
+        let Err(err) = toml::from_str::<Settings>(&candidate) else {
+            return Some((toml::from_str::<Settings>(&candidate).ok()?, candidate));
+        };
+        let Some(span) = err.span() else { break };
+        let mut offset = 0usize;
+        let mut bad_idx = None;
+        for (idx, l) in lines.iter().enumerate() {
+            let next = offset + l.len() + 1;
+            if span.start <= next {
+                bad_idx = Some(idx);
+                break;
+            }
+            offset = next;
+        }
+        let Some(idx) = bad_idx else { break };
+        let t = lines[idx].trim();
+        if t.is_empty() || t.starts_with('[') {
+            break;
+        }
+        lines[idx].clear();
+    }
+    let final_text = lines.join("\n");
+    toml::from_str::<Settings>(&final_text).ok().map(|s| (s, final_text))
+}
+
 impl Settings {
     pub fn rework(&self) -> Rework {
         Rework::new(self.rework_dir.clone().unwrap_or_else(Rework::default_root))
@@ -1173,6 +1366,9 @@ impl Settings {
         self.display.ui_scale = clamp_finite(self.display.ui_scale, 1.0, 0.75, 2.0);
         self.display.fov_deg = clamp_finite(self.display.fov_deg, 65.0, 50.0, 105.0);
         self.display.render_scale = clamp_finite(self.display.render_scale, 1.0, 0.50, 1.0);
+        self.display.brightness = clamp_finite(self.display.brightness, 1.0, 0.60, 1.50);
+        self.display.contrast = clamp_finite(self.display.contrast, 1.0, 0.75, 1.35);
+        self.display.camera_distance = clamp_finite(self.display.camera_distance, 1.0, 0.75, 1.45);
         self.audio.master = clamp_finite(self.audio.master, 1.0, 0.0, 1.0);
         self.audio.music = clamp_finite(self.audio.music, 0.8, 0.0, 1.0);
         self.audio.sfx = clamp_finite(self.audio.sfx, 1.0, 0.0, 1.0);
@@ -1220,10 +1416,31 @@ impl Settings {
                     parsed
                 }
                 Err(e) => {
-                    log::warn!("{}: {e}; using defaults", p.display());
-                    let mut defaults = Self::default();
-                    apply_initial_language(&mut defaults, game_dir_hint);
-                    defaults
+                    if let Some((mut recovered, clean_text)) = recover_corrupted_toml(&text) {
+                        log::warn!(
+                            "{}: recovered settings after TOML parse error ({e}); re-saving cleanly",
+                            p.display()
+                        );
+                        if !toml_has_language_key(&clean_text) {
+                            let effective_game_dir = recovered
+                                .game_dir
+                                .as_deref()
+                                .filter(|d| d.exists() || game_dir_hint.is_none())
+                                .or(game_dir_hint)
+                                .map(std::path::Path::to_path_buf);
+                            apply_initial_language(&mut recovered, effective_game_dir.as_deref());
+                        }
+                        recovered.sanitize();
+                        if let Ok(rewritten) = toml::to_string_pretty(&recovered) {
+                            let _ = crate::save::write_atomic(p, &rewritten);
+                        }
+                        recovered
+                    } else {
+                        log::warn!("{}: {e}; using defaults", p.display());
+                        let mut defaults = Self::default();
+                        apply_initial_language(&mut defaults, game_dir_hint);
+                        defaults
+                    }
                 }
             },
             None => {
@@ -1571,6 +1788,67 @@ dlss = "dlaa"
         assert_eq!(loaded.game_dir, Some(game_dir));
         assert_eq!(loaded.language, Language::Spanish);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_paths_serialize_with_forward_slashes_and_double_quotes() {
+        let mut s = Settings::default();
+        s.game_dir = Some(PathBuf::from(
+            r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\Rayman 3 Hoodlum Havoc\Gamedatabin",
+        ));
+        s.rework_dir = Some(PathBuf::from(r"D:\RECOMP-LAUNCHER\remaster-havoc\rework"));
+        let toml_text = toml::to_string_pretty(&s).expect("serialize");
+        assert!(
+            toml_text.contains(
+                "game_dir = \"C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3 Hoodlum Havoc/Gamedatabin\""
+            ),
+            "expected double-quoted forward-slash game_dir, got:\n{toml_text}"
+        );
+        assert!(
+            toml_text.contains("rework_dir = \"D:/RECOMP-LAUNCHER/remaster-havoc/rework\""),
+            "expected double-quoted forward-slash rework_dir, got:\n{toml_text}"
+        );
+        assert!(!toml_text.contains("game_dir = '"), "must never emit single-quoted TOML literal path");
+        let parsed: Settings = toml::from_str(&toml_text).expect("round-trip");
+        assert_eq!(
+            parsed.game_dir.as_deref().and_then(|p| p.to_str()),
+            Some("C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3 Hoodlum Havoc/Gamedatabin")
+        );
+    }
+
+    #[test]
+    fn corrupted_recomplauncher_game_dir_line_recovers_all_settings() {
+        let mangled = r#"game_dir = "C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3 Hoodlum Havoc" Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3 Hoodlum Havoc\Gamedatabin'
+language = "spanish"
+
+[display]
+fullscreen = true
+fov_deg = 82.0
+dlss = "dlaa"
+
+[audio]
+master = 0.65
+"#;
+        let root = temp_settings_dir("recover-recomplauncher");
+        let file = root.join("settings.toml");
+        std::fs::write(&file, mangled).expect("write mangled settings");
+
+        let loaded = Settings::load_from_path_with_hint(Some(&file), None);
+        assert_eq!(
+            loaded.game_dir.as_deref().and_then(|p| p.to_str()),
+            Some("C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/games/Rayman 3 Hoodlum Havoc")
+        );
+        assert_eq!(loaded.language, Language::Spanish);
+        assert!(loaded.display.fullscreen);
+        assert!((loaded.display.fov_deg - 82.0).abs() < 1e-4);
+        assert_eq!(loaded.display.dlss, DlssMode::Dlaa);
+        assert!((loaded.audio.master - 0.65).abs() < 1e-4);
+
+        let healed = std::fs::read_to_string(&file).expect("read healed settings");
+        let reparsed: Settings = toml::from_str(&healed).expect("healed settings must parse cleanly");
+        assert_eq!(reparsed.language, Language::Spanish);
+        assert!(reparsed.display.fullscreen);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

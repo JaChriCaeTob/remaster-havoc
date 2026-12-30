@@ -35,8 +35,8 @@ use crate::render::lighting::Lighting;
 use crate::render::lights::LevelLights;
 use crate::render::wind::{self, Wind, WindUniform};
 use crate::settings::{
-    AudioSettings, BindAction, BindKey, Display, DlssMode, FpsCap, GraphicsQuality, KeyBindings, Language, LightShadows, MouseSettings,
-    Settings, ThemeMode,
+    AudioSettings, BindAction, BindKey, Display, DlssMode, FpsCap, GraphicsQuality, HudSafeZone,
+    KeyBindings, Language, LightShadows, MouseSettings, PromptStyle, Settings, ThemeMode,
 };
 use crate::play::{Keys, Play};
 use crate::water_activity::WaterActivity;
@@ -44,7 +44,10 @@ use crate::render::characters::CharacterSceneData;
 use crate::render::environment::Environment;
 use crate::render::level::TextureLookup;
 use crate::render::post::PostOverrides;
-use crate::render::{CameraUniform, FlyCamera, LevelScene, LevelSceneData, Renderer};
+use crate::render::{
+    CameraUniform, FlyCamera, LevelLoadProgress, LevelLoadStage, LevelScene, LevelSceneData,
+    Renderer,
+};
 use crate::ui::theme::*;
 
 /// Whether this level view belongs to a persistent campaign save slot or is
@@ -333,6 +336,23 @@ pub struct LevelView {
     ach_events: AchievementEvents,
     /// Prevents cheat-equipped suits from counting toward `all_powerups`.
     cheat_equipped_suit: Option<u8>,
+    /// Live multi-stage level-loading progress tracker shared with the loader thread.
+    load_progress: Arc<LevelLoadProgress>,
+    /// Timestamp when asynchronous level loading started (drives loading screen animations).
+    load_started: Instant,
+    /// Reusable full-bleed branded animated loading screen.
+    loading_screen: crate::ui::loading::BrandedLoadingScreen,
+    /// Deterministic tip index picked when opening the stage.
+    tip_seed: usize,
+    /// In-Game Time spent actively playing the current stage (paused in menus/photo/FMVs).
+    stage_elapsed_secs: f64,
+    /// Display brightness & contrast calibration mirrored from `Display` settings.
+    calibration_brightness: f32,
+    calibration_contrast: f32,
+    /// True while the window is unfocused and `audio.mute_in_background` is enabled.
+    background_muted: bool,
+    /// Transient feedback note after clicking Clear Shader Cache in Pause Settings.
+    shader_cache_note: Option<(String, Instant)>,
 }
 
 impl LevelView {
@@ -343,6 +363,7 @@ impl LevelView {
         mut save: SaveState,
         session: PlaySession,
         language: Language,
+        build_gi: bool,
     ) -> LevelView {
         let (tx, rx) = channel();
         let dir = data.dir.clone();
@@ -351,16 +372,44 @@ impl LevelView {
         if let PlaySession::Campaign { revisit_env, .. } = session {
             save.record_stage_entered(name, revisit_env != 0);
         }
-        let archives: Vec<_> = data.archives.iter().filter(|(n, _)| n.starts_with("tex32")).cloned().collect();
+        let archives = data.tex32_archives.clone();
+        let tex32_index = data.tex32_index.clone();
+        let load_progress = Arc::new(LevelLoadProgress::new());
+        let worker_progress = load_progress.clone();
         let level_name = name.to_owned();
         let worker_archives = archives.clone();
         let worker_assets = assets.clone();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            let result = load(&dir, &level_name, &worker_archives, &worker_assets, language)
-                .map(|(data, hud_images, camera, sound)| Loaded { data, hud_images, camera, sound, took: start.elapsed() });
-            let _ = tx.send(result);
-        });
+        let name_hash = name
+            .bytes()
+            .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+        let epoch_mix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| (d.as_secs() / 5) as usize);
+        let tip_seed = name_hash.wrapping_add(epoch_mix);
+        std::thread::Builder::new()
+            .name("level-loader".into())
+            .spawn(move || {
+                let start = Instant::now();
+                let result = load_with_progress(
+                    &dir,
+                    &level_name,
+                    &worker_archives,
+                    Some(&tex32_index),
+                    &worker_assets,
+                    language,
+                    build_gi,
+                    Some(worker_progress.as_ref()),
+                )
+                .map(|(data, hud_images, camera, sound)| Loaded {
+                    data,
+                    hud_images,
+                    camera,
+                    sound,
+                    took: start.elapsed(),
+                });
+                let _ = tx.send(result);
+            })
+            .expect("spawn level-loader thread");
         LevelView {
             name: name.to_owned(),
             state: State::Loading(rx),
@@ -451,6 +500,15 @@ impl LevelView {
             last_fog_eye: Vec3::ZERO,
             ach_events: AchievementEvents::default(),
             cheat_equipped_suit: None,
+            load_progress,
+            load_started: Instant::now(),
+            loading_screen: crate::ui::loading::BrandedLoadingScreen::new(),
+            tip_seed,
+            stage_elapsed_secs: 0.0,
+            calibration_brightness: 1.0,
+            calibration_contrast: 1.0,
+            background_muted: false,
+            shader_cache_note: None,
         }
     }
 
@@ -461,6 +519,7 @@ impl LevelView {
         data: &GameData,
         assets: Arc<Assets>,
         language: Language,
+        build_gi: bool,
     ) -> LevelView {
         let level_name = data
             .levels
@@ -481,6 +540,7 @@ impl LevelView {
             SaveState::default(),
             session,
             language,
+            build_gi,
         );
         view.initial_save = None;
         view.pending_quicksave = Some(qs);
@@ -1064,6 +1124,34 @@ impl LevelView {
         self.paused
     }
 
+    /// Automatically opens the Pause Menu when the OS window loses focus
+    /// during active play (never interrupts Photo Mode, FMVs, or loading).
+    pub fn pause_on_focus_loss(&mut self) {
+        if self.play.is_some()
+            && !self.paused
+            && !self.photo.active
+            && !self.sk8_skip_prompt
+            && self.active_video.is_none()
+            && matches!(self.state, State::Ready(_))
+        {
+            self.paused = true;
+            self.pause_settings_open = false;
+            self.pause_cheats_open = false;
+            self.pause_note = None;
+            self.cheat_note = None;
+            self.pause_focus = 0;
+        }
+    }
+
+    /// Smoothly mutes or unmutes level audio while the window is unfocused
+    /// without altering the player's saved `audio.muted` preference.
+    pub fn set_background_muted(&mut self, muted: bool) {
+        self.background_muted = muted;
+        if let Some(audio) = &mut self.audio {
+            audio.set_background_muted(muted);
+        }
+    }
+
     /// Raw mouse motion, in counts.
     pub fn mouse_motion(&mut self, dx: f32, dy: f32, mouse: MouseSettings) {
         if self.photo.active || self.paused || self.sk8_skip_prompt || self.active_video.is_some() {
@@ -1165,10 +1253,16 @@ impl LevelView {
                 music_beat,
                 music_bass,
                 music_fx,
+                brightness: self.calibration_brightness,
+                contrast: self.calibration_contrast,
             };
         }
         let Some(scene) = self.scene() else {
-            return PostOverrides::default();
+            return PostOverrides {
+                brightness: self.calibration_brightness,
+                contrast: self.calibration_contrast,
+                ..PostOverrides::default()
+            };
         };
         if let Some(play) = &self.play {
             if play.is_first_person() && play.fp_zoom() > 1.25 {
@@ -1180,6 +1274,8 @@ impl LevelView {
                     music_beat,
                     music_bass,
                     music_fx,
+                    brightness: self.calibration_brightness,
+                    contrast: self.calibration_contrast,
                 };
             }
         }
@@ -1194,12 +1290,16 @@ impl LevelView {
                 music_beat,
                 music_bass,
                 music_fx,
+                brightness: self.calibration_brightness,
+                contrast: self.calibration_contrast,
             };
         }
         PostOverrides {
             music_beat,
             music_bass,
             music_fx,
+            brightness: self.calibration_brightness,
+            contrast: self.calibration_contrast,
             ..PostOverrides::default()
         }
     }
@@ -1297,6 +1397,8 @@ impl LevelView {
     /// Uploads a finished load, and reloads textures whose rework PNG changed.
     pub fn update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, assets: &Arc<Assets>, display: &Display, audio_settings: AudioSettings, language: Language) {
         self.ambient_ripples = display.effective_ambient_ripples();
+        self.calibration_brightness = display.brightness;
+        self.calibration_contrast = display.contrast;
         let lang_changed = self.language != language;
         self.language = language;
         let now = Instant::now();
@@ -1313,6 +1415,9 @@ impl LevelView {
                 if let Some(audio) = &mut self.audio {
                     audio.set_language(language.lang_tag());
                 }
+            }
+            if display.effective_ray_tracing().any() && !scene.gi_surfels_ready() {
+                scene.ensure_gi_surfels(device);
             }
             scene.set_features(device, queue, renderer, display.effective_features());
             scene.set_shadows(display.effective_character_shadows());
@@ -1402,8 +1507,11 @@ impl LevelView {
                     }
                     self.ach_events.save_snapshot = Some(world.save_state().clone());
                 }
-                if matches!(self.session, PlaySession::Campaign { .. }) && self.play.is_some() && sim_dt > 0.0 {
-                    world.game_flow.save.play_time_secs += sim_dt as f64;
+                if self.play.is_some() && sim_dt > 0.0 {
+                    self.stage_elapsed_secs += sim_dt as f64;
+                    if matches!(self.session, PlaySession::Campaign { .. }) {
+                        world.game_flow.save.play_time_secs += sim_dt as f64;
+                    }
                 }
                 if world.sk8_skip_prompt_pending && self.play.is_some() && !self.sk8_skip_prompt && self.active_video.is_none() {
                     world.sk8_skip_prompt_pending = false;
@@ -1546,7 +1654,9 @@ impl LevelView {
         if let State::Loading(rx) = &self.state {
             match rx.try_recv() {
                 Ok(Ok(loaded)) => {
-                    let mut scene = LevelScene::upload(device, queue, renderer, loaded.data);
+                    let want_gi = display.effective_ray_tracing().any();
+                    let mut scene = LevelScene::upload_with_options(device, queue, renderer, loaded.data, want_gi);
+                    self.load_progress.finish();
                     scene.set_features(device, queue, renderer, display.effective_features());
                     scene.set_shadows(display.effective_character_shadows());
                     scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
@@ -1583,7 +1693,13 @@ impl LevelView {
                     let climate = Climates::load(&assets.rework.wind_file()).for_level(&self.name);
                     log::info!("{}: wind strength {:.2}, turbulence {:.2}", self.name, climate.strength, climate.turbulence);
                     self.wind = Some(Wind::new(wind::seed_of(&self.name), self.camera.position, climate));
-                    self.audio = loaded.sound.map(|(bank, archives)| AudioEngine::start(&self.data_dir, bank, archives, audio_settings, self.language.lang_tag()));
+                    self.audio = loaded.sound.map(|(bank, archives)| {
+                        let mut engine = AudioEngine::start(&self.data_dir, bank, archives, audio_settings, self.language.lang_tag());
+                        if self.background_muted {
+                            engine.set_background_muted(true);
+                        }
+                        engine
+                    });
                     if let (Some(audio), Some(world)) = (&self.audio, scene.world_mut()) {
                         audio.sync_bank_info(world);
                         world.set_language(self.language.fix_name());
@@ -1730,7 +1846,12 @@ impl LevelView {
     /// paused in Photo Mode.
     pub fn sync_display(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, display: &Display) {
         self.ambient_ripples = display.effective_ambient_ripples();
+        self.calibration_brightness = display.brightness;
+        self.calibration_contrast = display.contrast;
         let State::Ready(scene) = &mut self.state else { return };
+        if display.effective_ray_tracing().any() && !scene.gi_surfels_ready() {
+            scene.ensure_gi_surfels(device);
+        }
         scene.set_features(device, queue, renderer, display.effective_features());
         scene.set_shadows(display.effective_character_shadows());
         scene.set_lights(queue, display.effective_dynamic_lights(), display.effective_light_shadow_slots());
@@ -1978,6 +2099,39 @@ impl LevelView {
         }
 
         let lang = settings.language;
+
+        if matches!(self.state, State::Loading(_)) {
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc || pad.east_pressed {
+                return (Some(ViewAction::Close { save: None }), settings_changed);
+            }
+            let is_dev_playground = self.name.eq_ignore_ascii_case(crate::render::dev_playground::DEV_PLAYGROUND_LEVEL);
+            let display_name = localize_stage_title(&self.name, lang);
+            let headline = if is_dev_playground {
+                "Loading Dev Model Showcase Playground…".to_owned()
+            } else {
+                format!(
+                    "{} {display_name}…",
+                    t(lang, "Loading", "Chargement de", "Cargando", "Caricamento di", "Lade")
+                )
+            };
+            let snap = self.load_progress.snapshot();
+            let stage_label = snap.stage.label(lang);
+            let tip = crate::ui::loading::localized_tip(lang, self.tip_seed);
+            self.loading_screen.draw(
+                ui,
+                &crate::ui::loading::LoadingScreenParams {
+                    lang,
+                    headline: &headline,
+                    stage_label,
+                    subtitle: tip,
+                    progress: Some(snap.fraction()),
+                    elapsed_secs: self.load_started.elapsed().as_secs_f32(),
+                    show_cancel_hint: true,
+                },
+            );
+            return (action, settings_changed);
+        }
 
         // Fullscreen Bink (`.bik`) video cutscene playback (Doctor Otto/Roméo/Art Rytus, world FMVs).
         if self.active_video.is_some() {
@@ -2456,7 +2610,11 @@ impl LevelView {
                 } else {
                     None
                 };
-                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp), classic_arg, lang);
+                let hud_opts = crate::hud::HudOptions {
+                    safe_zone: settings.display.hud_safe_zone,
+                    speedrun: None,
+                };
+                crate::hud::draw(&painter, screen, &hud, false, world.cinemascope, toast, None, None, &self.hud_textures, Some(vp), classic_arg, lang, &hud_opts);
                 if !world.cinemascope && !scene.secret_finder_targets().is_empty() {
                     crate::hud::draw_secret_finder_guides(
                         &painter,
@@ -2469,7 +2627,8 @@ impl LevelView {
                     );
                 }
                 if !self.stat_popups.is_empty() {
-                    crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, false, world.cinemascope, classic_hud_on, lang);
+                    let safe_frame = crate::hud::hud_safe_rect(screen, settings.display.hud_safe_zone);
+                    crate::hud::draw_stat_popups(&painter, safe_frame, &self.stat_popups, &hud, false, world.cinemascope, classic_hud_on, lang);
                     ui.ctx().request_repaint();
                 }
             }
@@ -2829,6 +2988,7 @@ impl LevelView {
             self.bring_player_to(at);
         }
         let Some(play) = self.play.as_mut() else { return (None, false) };
+        play.set_camera_prefs(settings.display.camera_distance, settings.display.camera_auto_center);
         let [mouse_dx, mouse_dy] = play.take_mouse_delta();
         let State::Ready(scene) = &mut self.state else {
             self.play = None;
@@ -3129,7 +3289,7 @@ impl LevelView {
 
         let screen = ui.max_rect();
         let painter = ui.painter().clone();
-        if ui.input(|i| i.key_pressed(Key::F3) && i.modifiers.shift) {
+        if ui.input(|i| i.key_pressed(Key::F3) && i.modifiers.ctrl) {
             self.show_debug_hud = !self.show_debug_hud;
         }
         let cinemascope = scene.world().is_some_and(|w| w.cinemascope);
@@ -3293,7 +3453,15 @@ impl LevelView {
             } else {
                 None
             };
-            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp), classic_arg, lang);
+            let hud_opts = crate::hud::HudOptions {
+                safe_zone: settings.display.hud_safe_zone,
+                speedrun: settings.display.speedrun_hud.then(|| crate::hud::SpeedrunHudInfo {
+                    stage_time_secs: self.stage_elapsed_secs,
+                    campaign_time_secs: world.save_state().play_time_secs,
+                    stage_name: localize_stage_title(&self.name, lang),
+                }),
+            };
+            crate::hud::draw(&painter, screen, &hud, true, cinemascope, toast, skip_hint, now_fp.then_some(fp_zoom), &self.hud_textures, Some(vp), classic_arg, lang, &hud_opts);
             if !cinemascope && !scene.secret_finder_targets().is_empty() {
                 crate::hud::draw_secret_finder_guides(
                     &painter,
@@ -3306,7 +3474,8 @@ impl LevelView {
                 );
             }
             if !self.stat_popups.is_empty() {
-                crate::hud::draw_stat_popups(&painter, screen, &self.stat_popups, &hud, true, cinemascope, classic_hud_on, lang);
+                let safe_frame = crate::hud::hud_safe_rect(screen, settings.display.hud_safe_zone);
+                crate::hud::draw_stat_popups(&painter, safe_frame, &self.stat_popups, &hud, true, cinemascope, classic_hud_on, lang);
                 ui.ctx().request_repaint();
             }
         }
@@ -5061,7 +5230,8 @@ impl LevelView {
                             .max_height(body_max_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let row_w = (card_inner_w - 14.0).max(260.0);
+                                scroll_safe_frame().show(ui, |ui| {
+                                let row_w = (card_inner_w - 30.0).max(240.0);
                                 ui.set_width(row_w);
                                 match self.pause_settings_tab {
                                     0 => {
@@ -5284,6 +5454,190 @@ impl LevelView {
                                             f,
                                             |ui| {
                                                 toggle(ui, &mut settings.display.show_fps);
+                                            },
+                                        );
+
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.display.show_perf_graph = !settings.display.show_perf_graph;
+                                            if settings.display.show_perf_graph {
+                                                settings.display.show_fps = true;
+                                            }
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Performance graph", "Graphe de perf.", "Gráfico de rend.", "Grafico prestaz.", "Leistungsgraph"),
+                                            t(
+                                                lang,
+                                                "64-frame frametime graph, 1% low & GPU/DLSS readout (Shift+F3).",
+                                                "Graphe sur 64 images, 1 % bas et GPU/DLSS (Maj+F3).",
+                                                "Gráfico de 64 fotogramas, 1% bajo y GPU/DLSS (Mayús+F3).",
+                                                "Grafico 64 frame, 1% low e GPU/DLSS (Maiusc+F3).",
+                                                "64-Frame-Frametimegraph, 1%-Low & GPU/DLSS (Shift+F3).",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                if toggle(ui, &mut settings.display.show_perf_graph).changed() && settings.display.show_perf_graph {
+                                                    settings.display.show_fps = true;
+                                                }
+                                            },
+                                        );
+
+                                        let f = nav.slot();
+                                        let sz_opts = [
+                                            (i18n::hud_safe_zone_label(HudSafeZone::Edge, lang), HudSafeZone::Edge),
+                                            (i18n::hud_safe_zone_label(HudSafeZone::Ultrawide21x9, lang), HudSafeZone::Ultrawide21x9),
+                                            (i18n::hud_safe_zone_label(HudSafeZone::Standard16x9, lang), HudSafeZone::Standard16x9),
+                                        ];
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = sz_opts.map(|(_, v)| v);
+                                            cycle_option(&mut settings.display.hud_safe_zone, &vals, d);
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "HUD safe zone", "Zone sûre HUD", "Zona segura HUD", "Area sicura HUD", "HUD-Randzone"),
+                                            t(
+                                                lang,
+                                                "Keep HUD anchored inside 21:9 or 16:9 on ultrawide screens.",
+                                                "Centre le HUD en 21:9 ou 16:9 sur écrans ultra-larges.",
+                                                "Centra el HUD en 21:9 o 16:9 en pantallas ultrapanorámicas.",
+                                                "Centra l'HUD in 21:9 o 16:9 su schermi ultrawide.",
+                                                "Hält das HUD auf Ultrawide-Monitoren innerhalb von 21:9 oder 16:9.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                segmented(ui, &mut settings.display.hud_safe_zone, &sz_opts);
+                                            },
+                                        );
+
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.display.brightness, d * 0.05, 0.60, 1.50);
+                                        }
+                                        pause_range_slider_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Brightness", "Luminosité", "Brillo", "Luminosità", "Helligkeit"),
+                                            t(
+                                                lang,
+                                                "Display gamma calibration (default 100%).",
+                                                "Calibrage gamma de l'affichage (100 % par défaut).",
+                                                "Calibración gamma de pantalla (100% por defecto).",
+                                                "Calibrazione gamma schermo (predefinito 100%).",
+                                                "Gamma-Kalibrierung der Anzeige (Standard 100%).",
+                                            ),
+                                            &mut settings.display.brightness,
+                                            0.60..=1.50,
+                                            f,
+                                        );
+
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.display.contrast, d * 0.05, 0.75, 1.35);
+                                        }
+                                        pause_range_slider_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Contrast", "Contraste", "Contraste", "Contrasto", "Kontrast"),
+                                            t(
+                                                lang,
+                                                "Image contrast calibration (default 100%).",
+                                                "Calibrage du contraste de l'image (100 % par défaut).",
+                                                "Calibración del contraste de imagen (100% por defecto).",
+                                                "Calibrazione del contrasto immagine (predefinito 100%).",
+                                                "Kontrastkalibrierung des Bildes (Standard 100%).",
+                                            ),
+                                            &mut settings.display.contrast,
+                                            0.75..=1.35,
+                                            f,
+                                        );
+
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.display.pause_on_focus_loss = !settings.display.pause_on_focus_loss;
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Pause on focus loss", "Pause hors fenêtre", "Pausar al cambiar", "Pausa fuori focus", "Pause bei Fokusverlust"),
+                                            t(
+                                                lang,
+                                                "Automatically pause gameplay when Alt-Tabbing away.",
+                                                "Met le jeu en pause automatiquement si la fenêtre perd le focus.",
+                                                "Pausa automáticamente la partida al salir de la ventana.",
+                                                "Mette in pausa automaticamente cambiando finestra.",
+                                                "Pausiert das Spiel automatisch beim Wechseln des Fensters.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.display.pause_on_focus_loss);
+                                            },
+                                        );
+
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.display.speedrun_hud = !settings.display.speedrun_hud;
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Speedrun / Score HUD", "HUD Speedrun / Score", "HUD Speedrun / Puntos", "HUD Speedrun / Punti", "Speedrun- / Punkte-HUD"),
+                                            t(
+                                                lang,
+                                                "Live Stage & Campaign IGT timer plus Combo decay bar.",
+                                                "Chrono niveau/campagne et barre de combo en direct.",
+                                                "Cronómetro de fase/campaña y barra de combo en vivo.",
+                                                "Timer livello/campagna e barra combo dal vivo.",
+                                                "Live-Level-/Kampagnenzeit sowie Kombo-Timer-Leiste.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.display.speedrun_hud);
+                                            },
+                                        );
+
+                                        let f = nav.slot();
+                                        if let Some(d) = f.slider_delta() {
+                                            step_f32(&mut settings.display.camera_distance, d * 0.05, 0.75, 1.45);
+                                        }
+                                        pause_range_slider_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Camera distance", "Distance caméra", "Distancia cámara", "Distanza camera", "Kameraabstand"),
+                                            t(
+                                                lang,
+                                                "Third-person follow camera pullback (default 100%).",
+                                                "Recul de la caméra à la 3e personne (100 % par défaut).",
+                                                "Distancia de la cámara en 3.ª persona (100% defecto).",
+                                                "Distanza telecamera in terza persona (100% predefinito).",
+                                                "Abstand der Verfolgerkamera (Standard 100%).",
+                                            ),
+                                            &mut settings.display.camera_distance,
+                                            0.75..=1.45,
+                                            f,
+                                        );
+
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.display.camera_auto_center = !settings.display.camera_auto_center;
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Camera auto-center", "Recentrage caméra", "Autocentrado cámara", "Centratura camera", "Kamera-Autozentrierung"),
+                                            t(
+                                                lang,
+                                                "Gently swing camera behind Rayman while running.",
+                                                "Replace doucement la caméra derrière Rayman en courant.",
+                                                "Gira suavemente la cámara tras Rayman al correr.",
+                                                "Ruota dolcemente la camera dietro Rayman correndo.",
+                                                "Schwenkt die Kamera beim Laufen sanft hinter Rayman.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.display.camera_auto_center);
                                             },
                                         );
 
@@ -5818,6 +6172,67 @@ impl LevelView {
                                                 }
                                             }
                                         });
+
+                                        ui.add_space(6.0);
+                                        let f = nav.slot();
+                                        let clear_note = self
+                                            .shader_cache_note
+                                            .as_ref()
+                                            .filter(|(_, at)| at.elapsed().as_secs_f32() < 5.0)
+                                            .map(|(m, _)| m.as_str())
+                                            .unwrap_or_else(|| {
+                                                t(
+                                                    lang,
+                                                    "Remove cached GPU shaders to rebuild cleanly on next launch.",
+                                                    "Supprime le cache de shaders GPU pour le reconstruire au prochain lancement.",
+                                                    "Elimina la caché de shaders GPU para reconstruirla al reiniciar.",
+                                                    "Elimina la cache shader GPU per ricostruirla al prossimo avvio.",
+                                                    "Löscht gespeicherte GPU-Shader für einen sauberen Neuaufbau beim nächsten Start.",
+                                                )
+                                            });
+                                        let mut clear_clicked = f.activate;
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Shader cache", "Cache de shaders", "Caché de shaders", "Cache shader", "Shader-Cache"),
+                                            clear_note,
+                                            f,
+                                            |ui| {
+                                                let r = ui.button(t(
+                                                    lang,
+                                                    "Clear Shader Cache",
+                                                    "Vider le cache",
+                                                    "Limpiar caché",
+                                                    "Svuota cache",
+                                                    "Shader-Cache leeren",
+                                                ));
+                                                if r.clicked() {
+                                                    clear_clicked = true;
+                                                }
+                                            },
+                                        );
+                                        if clear_clicked {
+                                            let msg = match crate::render::pipeline_cache::clear_shader_cache() {
+                                                Ok(0) => t(
+                                                    lang,
+                                                    "Shader cache is already empty.",
+                                                    "Le cache de shaders est déjà vide.",
+                                                    "La caché de shaders ya está vacía.",
+                                                    "La cache shader è già vuota.",
+                                                    "Shader-Cache ist bereits leer.",
+                                                )
+                                                .to_owned(),
+                                                Ok(n) => match lang {
+                                                    Language::English => format!("Cleared {n} shader cache file(s)."),
+                                                    Language::French => format!("{n} fichier(s) de cache supprimé(s)."),
+                                                    Language::Spanish => format!("{n} archivo(s) de caché eliminados."),
+                                                    Language::Italian => format!("{n} file di cache eliminati."),
+                                                    Language::German => format!("{n} Shader-Cache-Datei(en) gelöscht."),
+                                                },
+                                                Err(e) => e,
+                                            };
+                                            self.shader_cache_note = Some((msg, Instant::now()));
+                                        }
                                     }
                                     2 => {
                                         let f = nav.slot();
@@ -5839,6 +6254,27 @@ impl LevelView {
                                             f,
                                             |ui| {
                                                 toggle(ui, &mut settings.audio.muted);
+                                            },
+                                        );
+                                        let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.audio.mute_in_background = !settings.audio.mute_in_background;
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Mute in background", "Muet en arrière-plan", "Silenciar en segundo plano", "Muto in background", "Im Hintergrund stumm"),
+                                            t(
+                                                lang,
+                                                "Automatically silence game audio while unfocused.",
+                                                "Coupe automatiquement le son lorsque la fenêtre perd le focus.",
+                                                "Silencia el audio automáticamente al salir de la ventana.",
+                                                "Silenzia automaticamente l'audio quando la finestra perde il focus.",
+                                                "Schaltet Spielaudio automatisch stumm, wenn das Fenster im Hintergrund ist.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.audio.mute_in_background);
                                             },
                                         );
                                         let f = nav.slot();
@@ -6074,6 +6510,55 @@ impl LevelView {
                                             },
                                         );
                                         let f = nav.slot();
+                                        if f.toggled() {
+                                            settings.controller.invert_x = !settings.controller.invert_x;
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Invert controller X", "Inverser manette X", "Invertir mando X", "Inverti controller X", "Controller X umkehren"),
+                                            t(
+                                                lang,
+                                                "Invert horizontal Right Stick camera orbit.",
+                                                "Inverse l'axe horizontal du stick droit.",
+                                                "Invierte el eje horizontal del stick derecho.",
+                                                "Inverte l'asse orizzontale dello stick destro.",
+                                                "Horizontale Achse des rechten Sticks umkehren.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                toggle(ui, &mut settings.controller.invert_x);
+                                            },
+                                        );
+                                        let f = nav.slot();
+                                        let prompt_opts = [
+                                            (i18n::prompt_style_label(PromptStyle::Auto, lang), PromptStyle::Auto),
+                                            (i18n::prompt_style_label(PromptStyle::Xbox, lang), PromptStyle::Xbox),
+                                            ("PS", PromptStyle::PlayStation),
+                                            ("Switch", PromptStyle::Nintendo),
+                                        ];
+                                        if let Some(d) = f.cycle_delta() {
+                                            let vals = prompt_opts.map(|(_, v)| v);
+                                            cycle_option(&mut settings.controller.prompt_style, &vals, d);
+                                        }
+                                        pause_setting_row(
+                                            ui,
+                                            row_w,
+                                            t(lang, "Button prompts", "Icônes boutons", "Iconos de botones", "Icone pulsanti", "Tastensymbole"),
+                                            t(
+                                                lang,
+                                                "Override detected controller icon family.",
+                                                "Force la famille d'icônes de manette affichée.",
+                                                "Anula la familia de iconos del mando detectado.",
+                                                "Forza lo stile delle icone del controller.",
+                                                "Überschreibt die erkannten Controller-Symbole.",
+                                            ),
+                                            f,
+                                            |ui| {
+                                                segmented(ui, &mut settings.controller.prompt_style, &prompt_opts);
+                                            },
+                                        );
+                                        let f = nav.slot();
                                         if let Some(d) = f.slider_delta() {
                                             step_f32(&mut settings.controller.deadzone, d * 0.02, 0.05, 0.35);
                                         }
@@ -6289,6 +6774,7 @@ impl LevelView {
                                         }
                                     }
                                 }
+                                });
                             });
                         ui.add_space(8.0);
                         let hint = if pad.connected {
@@ -6539,7 +7025,8 @@ impl LevelView {
                             .max_height(body_max_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let row_w = (card_inner_w - 14.0).max(260.0);
+                                scroll_safe_frame().show(ui, |ui| {
+                                let row_w = (card_inner_w - 30.0).max(240.0);
                                 ui.set_width(row_w);
                                 let rows: [(&str, &str, &mut bool); TOGGLE_COUNT] = [
                                     (
@@ -6818,6 +7305,7 @@ impl LevelView {
                                             }
                                         }
                                     }
+                                });
                                 });
                             });
                     });
@@ -7218,7 +7706,31 @@ pub(crate) fn load(
     assets: &Assets,
     language: Language,
 ) -> Result<(LevelSceneData, HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>, FlyCamera, Option<(SoundBank, AudioArchives)>), String> {
-    let index = texture_index(archives);
+    load_with_progress(dir, name, archives, None, assets, language, true, None)
+}
+
+/// Multi-stage parallel level loader with cached texture index, concurrent audio
+/// bank loading (`FIXE.HXC` shared cache), optional lazy RT-GI surfel building,
+/// and live atomic stage updates for the branded loading screen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_with_progress(
+    dir: &std::path::Path,
+    name: &str,
+    archives: &[(String, Arc<CntArchive>)],
+    cached_index: Option<&HashMap<String, (usize, usize)>>,
+    assets: &Assets,
+    language: Language,
+    build_gi: bool,
+    progress: Option<&LevelLoadProgress>,
+) -> Result<(LevelSceneData, HashMap<r3_data::level::memory::Ptr, crate::hud::HudSpriteImage>, FlyCamera, Option<(SoundBank, AudioArchives)>), String> {
+    let owned_index;
+    let index = match cached_index {
+        Some(idx) => idx,
+        None => {
+            owned_index = texture_index(archives);
+            &owned_index
+        }
+    };
     let mut resolve = |path: &str| match index.get(path) {
         Some(&(a, e)) => {
             let (archive_name, archive) = &archives[a];
@@ -7232,84 +7744,133 @@ pub(crate) fn load(
         }
         None => TextureLookup { source: None, images: None },
     };
+    if let Some(p) = progress {
+        p.set(0, LevelLoadStage::ReadingLevel);
+    }
     let modern = ModernMaterials::load(&assets.rework.materials_file());
     let mesh_rework = crate::rework_mesh::MeshReworkIndex::scan(&assets.rework.meshes_dir());
     if name.eq_ignore_ascii_case(crate::render::dev_playground::DEV_PLAYGROUND_LEVEL) {
-        let (data, camera) = crate::render::dev_playground::build_dev_playground(dir, &modern, &mesh_rework, &mut resolve)?;
+        if let Some(p) = progress {
+            p.set(2, LevelLoadStage::GeometryAndTextures);
+        }
+        let (mut data, camera) = crate::render::dev_playground::build_dev_playground(dir, &modern, &mesh_rework, &mut resolve)?;
+        if let Some(p) = progress {
+            p.set(4, LevelLoadStage::BuildingLighting);
+        }
+        data.prepare_for_upload_with_gi(build_gi);
+        if let Some(p) = progress {
+            p.set(5, LevelLoadStage::UploadingGpu);
+        }
         return Ok((data, HashMap::new(), camera, None));
     }
-    let level = Level::load(dir, name).map_err(|e| e.to_string())?;
-    let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
-    if !mesh_rework.is_empty() {
-        log::info!("{}: loaded {} reworked mesh override(s) from {}", level.name, mesh_rework.len(), assets.rework.meshes_dir().display());
-    }
-    let mut data = LevelSceneData::build_with_rework(&level, &geo, &modern, &mesh_rework, &mut resolve);
-    // Free raw CPA static geometry before reading characters & AI scripts to lower peak load RAM.
-    drop(geo);
-    let characters = Characters::read(&level).map_err(|e| e.to_string())?;
-    // the scripts that drive the characters; without them the characters just play their animations
-    data.world = match Ai::read(&level) {
-        Ok(ai) => Some(World::new_with_language(&level, Arc::new(ai), &characters, language.fix_name())),
-        Err(e) => {
-            log::warn!("{}: the characters' scripts can't be read: {e}", level.name);
-            None
-        }
-    };
-    data.rebuild_camera_collision();
-    // the materials the scripts' effects draw with (the trails of Rayman's fist)
-    let mut effect_materials: Vec<_> = data.world.as_ref().map(|w| w.ai().references().visual_materials.into_iter().collect()).unwrap_or_default();
-    effect_materials.sort();
-    for at in effect_materials {
-        match Material::read(&level.memory, at) {
-            Ok(m) => {
-                let index = data.add_material(&level, Some(&m), None, &modern, &mut resolve);
-                data.effect_materials.insert(at, index);
+
+    // Load the level's sound bank (using the shared `FIXE.HXC` cache) and audio
+    // archives concurrently with level parsing, geometry, characters, and AI.
+    std::thread::scope(|s| {
+        let sound_handle = s.spawn(move || {
+            match (crate::audio::load_sound_bank_cached(dir, name), AudioArchives::open(dir)) {
+                (Ok(bank), Ok(archives)) => Some((bank, archives)),
+                (Err(e), _) | (_, Err(e)) => {
+                    log::warn!("{name}: audio unavailable ({e})");
+                    None
+                }
             }
-            Err(e) => log::debug!("{}: visual material {at:?}: {e}", level.name),
-        }
-    }
-    let mut hud_images = HashMap::new();
-    for (&at, &mat_idx) in &data.effect_materials {
-        let mat = &data.materials[mat_idx];
-        let Some(layer) = mat.layers.first() else { continue };
-        let tex = &data.textures[layer.texture];
-        let Some(mip0) = tex.data.mips.first() else { continue };
-        if tex.data.width == 0 || tex.data.height == 0 || mip0.len() != (tex.data.width * tex.data.height * 4) as usize {
-            continue;
-        }
-        let mut rgba = mip0.clone();
-        // Additive / light UI sprites often carry an opaque black background with
-        // alpha = 255; derive smooth alpha from luminance so black edges stay transparent.
-        if (mat.additive || tex.light) && tex.data.alpha == crate::render::texture::AlphaUse::None {
-            for px in rgba.chunks_exact_mut(4) {
-                let luma = px[0].max(px[1]).max(px[2]);
-                px[3] = luma;
-            }
-        }
-        hud_images.insert(at, crate::hud::HudSpriteImage {
-            width: tex.data.width as usize,
-            height: tex.data.height as usize,
-            rgba,
         });
-    }
-    let characters = CharacterSceneData::build_with_rework(&level, characters, &mut data, &modern, &mesh_rework, &mut resolve);
-    data.characters = characters;
-    let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
-    data.environment = Environment::new(&sectors);
-    data.characters.set_lighting(Lighting::new(&sectors));
-    data.lights = LevelLights::new_with_flames_and_lamps(&sectors, &data.flames, &data.hanging_lamps);
-    // Pre-build packed GPU vertices, 2D water tris, and RT-GI surfels right here on the
-    // background loader thread so main-thread `LevelScene::upload` has near-zero CPU stall.
-    data.prepare_for_upload();
-    let camera = start_camera(&level, &data);
-    let sound = match (SoundBank::load_for_level(dir, name), AudioArchives::open(dir)) {
-        (Ok(bank), Ok(archives)) => Some((bank, archives)),
-        (Err(e), _) | (_, Err(e)) => {
-            log::warn!("{}: audio unavailable ({e})", level.name);
-            None
+
+        let level = Level::load(dir, name).map_err(|e| e.to_string())?;
+        if let Some(p) = progress {
+            p.set(1, LevelLoadStage::GeometryAndTextures);
         }
-    };
-    Ok((data, hud_images, camera, sound))
+        let geo = StaticGeometry::read(&level).map_err(|e| e.to_string())?;
+        if !mesh_rework.is_empty() {
+            log::info!("{}: loaded {} reworked mesh override(s) from {}", level.name, mesh_rework.len(), assets.rework.meshes_dir().display());
+        }
+        let mut data = LevelSceneData::build_with_rework(&level, &geo, &modern, &mesh_rework, &mut resolve);
+        // Free raw CPA static geometry before reading characters & AI scripts to lower peak load RAM.
+        drop(geo);
+
+        if let Some(p) = progress {
+            p.set(2, LevelLoadStage::CharactersAndAi);
+        }
+        // Parse character geometries/skeletons and AI script graphs in parallel.
+        let level_ref = &level;
+        let (characters_res, ai_res) = std::thread::scope(|inner| {
+            let h_ai = inner.spawn(move || Ai::read(level_ref));
+            let ch = Characters::read(level_ref);
+            let ai = h_ai.join().expect("AI reader worker panicked");
+            (ch, ai)
+        });
+        let characters = characters_res.map_err(|e| e.to_string())?;
+        // the scripts that drive the characters; without them the characters just play their animations
+        data.world = match ai_res {
+            Ok(ai) => Some(World::new_with_language(&level, Arc::new(ai), &characters, language.fix_name())),
+            Err(e) => {
+                log::warn!("{}: the characters' scripts can't be read: {e}", level.name);
+                None
+            }
+        };
+        data.rebuild_camera_collision();
+        // the materials the scripts' effects draw with (the trails of Rayman's fist)
+        let mut effect_materials: Vec<_> = data.world.as_ref().map(|w| w.ai().references().visual_materials.into_iter().collect()).unwrap_or_default();
+        effect_materials.sort();
+        for at in effect_materials {
+            match Material::read(&level.memory, at) {
+                Ok(m) => {
+                    let index = data.add_material(&level, Some(&m), None, &modern, &mut resolve);
+                    data.effect_materials.insert(at, index);
+                }
+                Err(e) => log::debug!("{}: visual material {at:?}: {e}", level.name),
+            }
+        }
+        let mut hud_images = HashMap::new();
+        for (&at, &mat_idx) in &data.effect_materials {
+            let mat = &data.materials[mat_idx];
+            let Some(layer) = mat.layers.first() else { continue };
+            let tex = &data.textures[layer.texture];
+            let Some(mip0) = tex.data.mips.first() else { continue };
+            if tex.data.width == 0 || tex.data.height == 0 || mip0.len() != (tex.data.width * tex.data.height * 4) as usize {
+                continue;
+            }
+            let mut rgba = mip0.clone();
+            // Additive / light UI sprites often carry an opaque black background with
+            // alpha = 255; derive smooth alpha from luminance so black edges stay transparent.
+            if (mat.additive || tex.light) && tex.data.alpha == crate::render::texture::AlphaUse::None {
+                for px in rgba.chunks_exact_mut(4) {
+                    let luma = px[0].max(px[1]).max(px[2]);
+                    px[3] = luma;
+                }
+            }
+            hud_images.insert(at, crate::hud::HudSpriteImage {
+                width: tex.data.width as usize,
+                height: tex.data.height as usize,
+                rgba,
+            });
+        }
+        let characters = CharacterSceneData::build_with_rework(&level, characters, &mut data, &modern, &mesh_rework, &mut resolve);
+        data.characters = characters;
+
+        if let Some(p) = progress {
+            p.set(3, LevelLoadStage::BuildingLighting);
+        }
+        let sectors = Sector::read_all(&level.memory, &level.scene).map_err(|e| e.to_string())?;
+        data.environment = Environment::new(&sectors);
+        data.characters.set_lighting(Lighting::new(&sectors));
+        data.lights = LevelLights::new_with_flames_and_lamps(&sectors, &data.flames, &data.hanging_lamps);
+        // Pre-build packed GPU vertices, 2D water tris, and (only when RT is on)
+        // static RT-GI surfels off the main thread so `LevelScene::upload` has near-zero CPU stall.
+        data.prepare_for_upload_with_gi(build_gi);
+        let camera = start_camera(&level, &data);
+
+        if let Some(p) = progress {
+            p.set(4, LevelLoadStage::LoadingAudio);
+        }
+        let sound = sound_handle.join().unwrap_or(None);
+
+        if let Some(p) = progress {
+            p.set(5, LevelLoadStage::UploadingGpu);
+        }
+        Ok((data, hud_images, camera, sound))
+    })
 }
 
 /// Texture paths (lower case) to archive and entry index.
@@ -7386,7 +7947,20 @@ fn pause_cheat_toggle_row(
     lang: Language,
 ) -> bool {
     let p = current();
-    let row_h = 43.0;
+    let pad_x = 8.0;
+    let pad_y = 8.0;
+    let text_gap = 3.0;
+    let ctrl_w = 112.0;
+    let text_col_w = (row_w - ctrl_w - pad_x - 14.0).max(110.0);
+    let label_col = if *value || focused { p.accent } else { p.ink };
+    let label_galley = ui
+        .painter()
+        .layout(label.to_owned(), semibold(14.5), label_col, text_col_w);
+    let note_galley = ui
+        .painter()
+        .layout(note.to_owned(), body(11.5), p.ink_muted, text_col_w);
+    let text_h = label_galley.size().y + text_gap + note_galley.size().y;
+    let row_h = (text_h + pad_y * 2.0).max(46.0);
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
     if focused {
         ui.painter().rect_filled(row.shrink2(egui::vec2(0.0, 2.0)), 6.0, p.surface_hi.gamma_multiply(0.55));
@@ -7395,17 +7969,15 @@ fn pause_cheat_toggle_row(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
         egui::Stroke::new(1.0, p.divider),
     );
-    let split = row.max.x - 124.0;
-    let text = egui::Rect::from_min_max(row.min + egui::vec2(6.0, 0.0), egui::pos2(split - 10.0, row.max.y));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-        ui.add_space(3.0);
-        ui.label(
-            egui::RichText::new(label)
-                .font(semibold(14.5))
-                .color(if *value || focused { p.accent } else { p.ink }),
-        );
-        ui.label(egui::RichText::new(note).font(body(11.5)).color(p.ink_muted));
-    });
+    let text_top = row.center().y - text_h * 0.5;
+    let label_h = label_galley.size().y;
+    ui.painter().galley(egui::pos2(row.min.x + pad_x, text_top), label_galley, label_col);
+    ui.painter().galley(
+        egui::pos2(row.min.x + pad_x, text_top + label_h + text_gap),
+        note_galley,
+        p.ink_muted,
+    );
+    let split = row.max.x - ctrl_w;
     let ctrl = egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max - egui::vec2(4.0, 0.0));
     let mut hovered = false;
     ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
@@ -7437,25 +8009,7 @@ fn pause_setting_row(
     focus: crate::ui::SlotFocus,
     control: impl FnOnce(&mut egui::Ui),
 ) {
-    let p = current();
-    let row_h = 54.0;
-    let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
-    focus.paint_row_bg(ui, row);
-    let split = row.min.x + row.width() * 0.46;
-    ui.painter().line_segment(
-        [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
-        egui::Stroke::new(1.0, p.divider),
-    );
-    let text = egui::Rect::from_min_max(row.min + egui::vec2(10.0, 0.0), egui::pos2(split - 14.0, row.max.y));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(text).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(label).font(semibold(15.0)).color(if focus.highlight { p.accent } else { p.ink }));
-        ui.label(egui::RichText::new(note).font(body(12.5)).color(p.ink_muted));
-    });
-    let ctrl = egui::Rect::from_min_max(egui::pos2(split, row.min.y), row.max);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::left_to_right(egui::Align::Center)), control);
-    ui.advance_cursor_after_rect(row);
-    ui.add_space(6.0);
+    crate::ui::dynamic_setting_row(ui, row_w, 0.46, label, 15.0, note, 12.5, 56.0, focus, control);
 }
 
 fn pause_slider_row(ui: &mut egui::Ui, row_w: f32, label: &str, note: &str, value: &mut f32, focus: crate::ui::SlotFocus) {
@@ -7486,44 +8040,57 @@ fn pause_range_slider_row(
 
 fn pause_control_row(ui: &mut egui::Ui, row_w: f32, label: &str, pad_binding: &str, kb_binding: &str) {
     let p = current();
-    let row_h = 34.0;
+    let c1_w = (row_w * 0.40 - 12.0).max(90.0);
+    let c2_w = (row_w * 0.32 - 20.0).max(80.0);
+    let c3_w = (row_w * 0.28 - 20.0).max(70.0);
+    let g_lbl = ui.painter().layout(label.to_owned(), body(13.5), p.ink, c1_w);
+    let g_pad = ui.painter().layout(pad_binding.to_owned(), semibold(12.5), p.accent, c2_w);
+    let g_kb = ui.painter().layout(kb_binding.to_owned(), semibold(12.5), p.ink_muted, c3_w);
+    let row_h = g_lbl.size().y
+        .max(g_pad.size().y + 8.0)
+        .max(g_kb.size().y + 8.0)
+        .max(24.0)
+        + 10.0;
     let row = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(row_w, row_h));
     ui.painter().line_segment(
         [egui::pos2(row.min.x, row.max.y), egui::pos2(row.max.x, row.max.y)],
         egui::Stroke::new(1.0, p.divider.gamma_multiply(0.85)),
     );
-    let col1 = row.min.x + row.width() * 0.42;
+    let col1 = row.min.x + row.width() * 0.40;
     let col2 = row.min.x + row.width() * 0.72;
-    let left = egui::Rect::from_min_max(row.min, egui::pos2(col1 - 8.0, row.max.y));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(left).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        ui.label(egui::RichText::new(label).font(body(13.5)).color(p.ink));
-    });
-    let mid = egui::Rect::from_min_max(egui::pos2(col1, row.min.y), egui::pos2(col2 - 8.0, row.max.y));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-        if pad_binding == "—" {
-            ui.label(egui::RichText::new("—").font(body(13.0)).color(p.ink_muted.gamma_multiply(0.55)));
-        } else {
-            egui::Frame::NONE
-                .fill(p.surface)
-                .stroke(if p.dark { egui::Stroke::NONE } else { egui::Stroke::new(1.0, p.border) })
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(pad_binding).font(semibold(12.5)).color(p.accent));
-                });
+    ui.painter().galley(
+        egui::pos2(row.min.x + 4.0, row.center().y - g_lbl.size().y * 0.5),
+        g_lbl,
+        p.ink,
+    );
+    if pad_binding == "—" {
+        ui.painter().text(
+            egui::pos2(col1, row.center().y),
+            egui::Align2::LEFT_CENTER,
+            "—",
+            body(13.0),
+            p.ink_muted.gamma_multiply(0.55),
+        );
+    } else {
+        let pill_sz = g_pad.size() + egui::vec2(16.0, 6.0);
+        let pill_r = egui::Rect::from_min_size(
+            egui::pos2(col1, row.center().y - pill_sz.y * 0.5),
+            pill_sz,
+        );
+        ui.painter().rect_filled(pill_r, 6.0, p.surface);
+        if !p.dark {
+            ui.painter().rect_stroke(pill_r, 6.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         }
-    });
-    let right = egui::Rect::from_min_max(egui::pos2(col2, row.min.y), row.max);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-        egui::Frame::NONE
-            .fill(if p.dark { p.recessed } else { p.card })
-            .stroke(egui::Stroke::new(1.0, p.border))
-            .corner_radius(6.0)
-            .inner_margin(egui::Margin::symmetric(8, 3))
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new(kb_binding).font(semibold(12.5)).color(p.ink_muted));
-            });
-    });
+        ui.painter().galley(pill_r.min + egui::vec2(8.0, 3.0), g_pad, p.accent);
+    }
+    let kb_sz = g_kb.size() + egui::vec2(16.0, 6.0);
+    let kb_r = egui::Rect::from_min_size(
+        egui::pos2((row.max.x - 4.0 - kb_sz.x).max(col2), row.center().y - kb_sz.y * 0.5),
+        kb_sz,
+    );
+    ui.painter().rect_filled(kb_r, 6.0, if p.dark { p.recessed } else { p.card });
+    ui.painter().rect_stroke(kb_r, 6.0, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    ui.painter().galley(kb_r.min + egui::vec2(8.0, 3.0), g_kb, p.ink_muted);
     ui.advance_cursor_after_rect(row);
     ui.add_space(2.0);
 }
