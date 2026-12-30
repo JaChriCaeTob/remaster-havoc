@@ -717,6 +717,10 @@ impl Renderer {
         self.render_scale = if scale.is_finite() { scale.clamp(0.50, 1.0) } else { 1.0 };
     }
 
+    pub fn ray_tracing(&self) -> crate::settings::RayTracingConfig {
+        self.ray_tracing
+    }
+
     pub fn set_ray_tracing(&mut self, rt: crate::settings::RayTracingConfig) {
         if self.ray_tracing != rt {
             self.ray_tracing = rt;
@@ -955,13 +959,21 @@ impl Renderer {
         post_overrides: post::PostOverrides,
     ) -> Vec<wgpu::CommandBuffer> {
         let mut extra_cmds = Vec::new();
-        let dlss_active_mode = self.active_dlss_mode(scene.modern());
+        let feat = scene.features();
+        let rt_cfg = self.ray_tracing;
+        let use_hdr_pipeline = feat.any() || rt_cfg.any();
+        let run_ao_pass = feat.updated_textures
+            || feat.modern_water_glass
+            || feat.modern_foliage_cloth
+            || feat.modern_vfx
+            || rt_cfg.any();
+        let dlss_active_mode = self.active_dlss_mode(use_hdr_pipeline);
         let (render_size, samples, jitter_px, mip_bias) = if let Some(mode) = dlss_active_mode {
             let rsz = self.dlss.optimal_render_size(size, mode);
             let (j, bias) = self.dlss.next_jitter(rsz, size);
             (rsz, 1u32, j, bias)
         } else {
-            let scale = if scene.modern() { self.render_scale.clamp(0.50, 1.0) } else { 1.0 };
+            let scale = if use_hdr_pipeline { self.render_scale.clamp(0.50, 1.0) } else { 1.0 };
             let rsz = if (scale - 1.0).abs() < 0.005 {
                 size
             } else {
@@ -985,13 +997,28 @@ impl Renderer {
         let main_frustum = camera::Frustum::from_view_proj(unjittered_vp);
         let has_vis = scene.visible_sectors_into(eye, &mut self.vis_sectors);
         let vis_opt = has_vis.then_some(&self.vis_sectors);
-        cam.time[1] = if scene.modern() { 1.0 } else { 0.0 };
+        // Bitmask encoded in `cam.time[1]`:
+        //   bit 0 (1): modern HDR lighting / RT pipeline active
+        //   bit 1 (2): planar reflection / monitor pass (OR'd in `water.rs`)
+        //   bit 2 (4): updated textures & surface detail (POM, bump, micro-grain, wetness, sparkle)
+        //   bit 3 (8): modern foliage/cloth interactive snow/sand footprint deformation
+        let mut mode_bits = 0u32;
+        if use_hdr_pipeline {
+            mode_bits |= 1;
+        }
+        if feat.updated_textures {
+            mode_bits |= 4;
+        }
+        if feat.modern_foliage_cloth {
+            mode_bits |= 8;
+        }
+        cam.time[1] = mode_bits as f32;
         cam.eye[3] = mip_bias;
         let mut underwater = false;
         cam.water_boxes = [[0.0; 4]; 4];
         cam.water_zs = [-1.0e9; 4];
         cam.water_mask_rect = [0.0; 4];
-        if scene.modern() {
+        if feat.modern_water_glass {
             let (volumes, vol_count, used_collision_fallback) = scene.nearby_water_volumes_with_mask(eye, vis_opt);
             if !used_collision_fallback {
                 cam.water_mask_rect = scene.water_mask_rect();
@@ -1078,8 +1105,10 @@ impl Renderer {
         if !has_water {
             self.water.release_reflection();
         }
-        if !scene.modern() {
+        if !run_ao_pass {
             self.ao.release_targets();
+        }
+        if !feat.modern_vfx {
             self.godrays.release_targets();
             self.flame.release_targets();
         }
@@ -1094,7 +1123,6 @@ impl Renderer {
         let refl_frustum = mirrored_cam.map(|mc| camera::Frustum::from_view_proj(glam::Mat4::from_cols_array_2d(&mc.view_proj)));
 
         // characters' + static world/foliage sun shadows first: every pass below reads the maps
-        let rt_cfg = if scene.modern() { self.ray_tracing } else { crate::settings::RayTracingConfig::OFF };
         let world_focus = scene.shadow_focus(eye);
         let target_sun = scene.sun_at(world_focus);
         let dt = scene.last_dt();
@@ -1122,7 +1150,7 @@ impl Renderer {
                 next
             }
         };
-        self.shadow.render(queue, encoder, scene, &cam, eye, world_sun, vis_opt, time);
+        self.shadow.render(queue, encoder, scene, &cam, eye, world_sun, use_hdr_pipeline, vis_opt, time);
         ts!(3);
         self.lights.render(queue, encoder, scene, eye, &main_frustum, refl_frustum.as_ref(), time, dt, rt_cfg);
         ts!(4);
@@ -1209,7 +1237,8 @@ impl Renderer {
         let split = self.order.iter().position(|&i| scene.draws[i].blend.is_blended()).unwrap_or(self.order.len());
         let mut has_non_glass_crystal = false;
         let mut has_glass = false;
-        let mut has_heat_haze = false;
+        let mut has_post_blend_emissive = false;
+        let mut has_post_blend_refract = false;
         let mut has_solid_mirror = false;
         for &i in &self.order[split..] {
             let d = &scene.draws[i];
@@ -1217,8 +1246,10 @@ impl Renderer {
                 continue;
             }
             if d.blend == Blend::Crystal {
-                if scene.is_heat_haze_draw(i) || scene.is_vortex_tornado_draw(i) {
-                    has_heat_haze = true;
+                if scene.is_post_blend_refract_draw(i) {
+                    has_post_blend_refract = true;
+                } else if scene.is_post_blend_emissive_vfx_draw(i) {
+                    has_post_blend_emissive = true;
                 } else if scene.is_glass_draw(i) {
                     has_glass = true;
                 } else {
@@ -1248,6 +1279,7 @@ impl Renderer {
         // the depth is kept for SSAO, SSGI, SSR, water, and depth-based effects.
         // In modern 4× MSAA mode, resolve `targets.color` into `targets.opaque_resolved` right on the
         // opaque pass end; in 1× DLSS mode, copy `color_tex -> opaque_resolved_tex` once for half-res SSGI/SSR.
+        let need_opaque_resolve = run_ao_pass || need_scene_refract;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level opaque"),
@@ -1255,13 +1287,13 @@ impl Renderer {
                     Some(wgpu::RenderPassColorAttachment {
                         view: &targets.color,
                         depth_slice: None,
-                        resolve_target: (scene.modern() && samples > 1).then_some(&targets.opaque_resolved),
+                        resolve_target: (need_opaque_resolve && samples > 1).then_some(&targets.opaque_resolved),
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
                         view: &targets.mat,
                         depth_slice: None,
-                        resolve_target: (scene.modern() && samples > 1).then_some(&targets.mat_resolved),
+                        resolve_target: (run_ao_pass && samples > 1).then_some(&targets.mat_resolved),
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                     }),
                 ],
@@ -1280,23 +1312,27 @@ impl Renderer {
             self.fur.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, samples, time);
             self.scatter.draw(&mut pass, self.shadow.receive_group(shadow_receive_idx), scene, eye, vis_opt, &main_frustum, samples, self.quality.scatter_distance_scale());
         }
-        if scene.modern() && samples == 1 {
-            encoder.copy_texture_to_texture(
-                targets.color_tex.as_image_copy(),
-                targets.opaque_resolved_tex.as_image_copy(),
-                render_extent,
-            );
-            encoder.copy_texture_to_texture(
-                targets.mat_tex.as_image_copy(),
-                targets.mat_resolved_tex.as_image_copy(),
-                render_extent,
-            );
+        if samples == 1 {
+            if need_opaque_resolve {
+                encoder.copy_texture_to_texture(
+                    targets.color_tex.as_image_copy(),
+                    targets.opaque_resolved_tex.as_image_copy(),
+                    render_extent,
+                );
+            }
+            if run_ao_pass {
+                encoder.copy_texture_to_texture(
+                    targets.mat_tex.as_image_copy(),
+                    targets.mat_resolved_tex.as_image_copy(),
+                    render_extent,
+                );
+            }
         }
         ts!(7);
 
         // screen-space ambient occlusion, contact shadows, Hybrid RT-GI, RT Shadows, and
         // glossy floor SSR / Hybrid RT Reflections over the opaque scene before crystals/blended/water.
-        if scene.modern() {
+        if run_ao_pass {
             if rt_cfg.any() {
                 let mut dyn_pr = [[0.0f32; 4]; lights::MAX_DYNAMIC_LIGHTS];
                 let mut dyn_ci = [[0.0f32; 4]; lights::MAX_DYNAMIC_LIGHTS];
@@ -1505,8 +1541,8 @@ impl Renderer {
                     let d = &scene.draws[i];
                     if d.blend != Blend::Crystal
                         || scene.is_glass_draw(i)
-                        || scene.is_heat_haze_draw(i)
-                        || scene.is_vortex_tornado_draw(i)
+                        || scene.is_post_blend_emissive_vfx_draw(i)
+                        || scene.is_post_blend_refract_draw(i)
                     {
                         continue;
                     }
@@ -1597,8 +1633,8 @@ impl Renderer {
                     let d = &scene.draws[i];
                     if d.blend != Blend::Crystal
                         || !scene.is_glass_draw(i)
-                        || scene.is_heat_haze_draw(i)
-                        || scene.is_vortex_tornado_draw(i)
+                        || scene.is_post_blend_emissive_vfx_draw(i)
+                        || scene.is_post_blend_refract_draw(i)
                     {
                         continue;
                     }
@@ -1622,8 +1658,12 @@ impl Renderer {
         ts!(9);
 
         self.outline.prepare(device, queue, scene, time);
+        if has_post_blend_emissive {
+            self.crystal.prepare(device, queue, &cam, render_size, &targets.opaque_resolved, targets.gen);
+        }
 
-        // blended geometry, water, and 3D volumetric flames over opaque; depth is read-only; resolves into HDR buffer
+        // blended geometry, water, 3D volumetric flames, and post-glass emissive VFX cores over opaque;
+        // depth is read-only; resolves into HDR buffer
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("level blended"),
@@ -1633,7 +1673,7 @@ impl Renderer {
                     resolve_target: (samples > 1).then_some(&targets.resolved),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
-                        store: if samples > 1 && !has_heat_haze { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        store: if samples > 1 && !has_post_blend_refract { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &targets.depth, depth_ops: None, stencil_ops: None }),
@@ -1680,13 +1720,41 @@ impl Renderer {
             self.flame.draw_flares(&mut pass, &self.camera.group, samples);
             self.particles.draw(&mut pass, particle_preset, samples);
             self.rain.draw(&mut pass, samples);
+            if has_post_blend_emissive {
+                if let Some(emissive_group) = self.crystal.active_bind_group() {
+                    pass.set_bind_group(0, &self.camera.group, &[]);
+                    pass.set_bind_group(2, emissive_group, &[]);
+                    let mut em_cull = None;
+                    let mut em_mat = None;
+                    let mut em_buf = None;
+                    for &i in &self.order[split..] {
+                        let d = &scene.draws[i];
+                        if d.blend != Blend::Crystal || !scene.is_post_blend_emissive_vfx_draw(i) {
+                            continue;
+                        }
+                        if !set_buffer(&mut pass, scene, d, &mut em_buf) {
+                            continue;
+                        }
+                        if em_cull != Some(d.cull) {
+                            pass.set_pipeline(self.crystal.heat_haze_pipeline(d.cull, samples));
+                            em_cull = Some(d.cull);
+                        }
+                        if em_mat != Some(d.material) {
+                            pass.set_bind_group(1, scene.materials[d.material].bind_group(time), &[]);
+                            em_mat = Some(d.material);
+                        }
+                        pass.draw(d.vertices.clone(), d.mover_slot..(d.mover_slot + 1));
+                    }
+                }
+            }
             pass.set_bind_group(0, &self.camera.group, &[]);
             self.outline.draw(&mut pass, scene, samples);
         }
-        // Stage 3: 3D depth-tested optical heat haze (factory molten lava, directional
-        // `ago_steamfire` jets, Shock Rocket exhaust plumes both docked and flying)
-        // refracting the complete blended HDR scene (including lava & fire) seamlessly.
-        if has_heat_haze {
+        // Stage 3: Post-blend depth-tested refractive VFX (shockwaves, sniper Doppler cones,
+        // volumetric ghost trails, optical heat haze, 3D vortex cyclones, and soap/arcane bubbles)
+        // refracting the complete Stage-2-glass + blended HDR scene (glass floors, water, fireballs,
+        // smoke, and glowing plasma cores) cleanly with zero dark backdrop patches.
+        if has_post_blend_refract {
             let src_tex = if samples == 1 {
                 &targets.color_tex
             } else {
@@ -1698,9 +1766,9 @@ impl Renderer {
                 render_extent,
             );
             self.crystal.prepare(device, queue, &cam, render_size, &targets.opaque_resolved, targets.gen);
-            if let Some(haze_group) = self.crystal.active_bind_group() {
+            if let Some(refract_group) = self.crystal.active_bind_group() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("level heat haze"),
+                    label: Some("level post-blend refract"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &targets.color,
                         depth_slice: None,
@@ -1720,13 +1788,13 @@ impl Renderer {
                     multiview_mask: None,
                 });
                 pass.set_bind_group(0, &self.camera.group, &[]);
-                pass.set_bind_group(2, haze_group, &[]);
+                pass.set_bind_group(2, refract_group, &[]);
                 let mut current_cull = None;
                 let mut current_mat = None;
                 let mut buffer = None;
                 for &i in &self.order[split..] {
                     let d = &scene.draws[i];
-                    if d.blend != Blend::Crystal || !(scene.is_heat_haze_draw(i) || scene.is_vortex_tornado_draw(i)) {
+                    if d.blend != Blend::Crystal || !scene.is_post_blend_refract_draw(i) {
                         continue;
                     }
                     if !set_buffer(&mut pass, scene, d, &mut buffer) {
@@ -1748,7 +1816,7 @@ impl Renderer {
 
         // Quarter-resolution volumetric god rays & biome light shafts bilaterally composited onto HDR resolved
         let targets = self.targets.as_ref().unwrap();
-        if scene.modern() && self.quality.godrays_enabled() {
+        if feat.modern_vfx && self.quality.godrays_enabled() {
             if let Some((half_depth, half_depth_gen)) = self.ao.half_depth_view() {
                 self.godrays.render(
                     device,
@@ -1816,7 +1884,8 @@ impl Renderer {
             post_hdr,
             post_gen,
             target,
-            scene.modern(),
+            use_hdr_pipeline,
+            feat.modern_vfx,
             post_overrides,
             &self.heat_buf,
         );
@@ -1861,7 +1930,10 @@ fn draw_list(
     for &i in order {
         let d = &scene.draws[i];
         let mat_idx = if mirrored { d.reflection_material.unwrap_or(d.material) } else { d.material };
-        if scene.is_heat_haze_material(mat_idx) || scene.is_vortex_tornado_material(mat_idx) {
+        if scene.is_heat_haze_material(mat_idx)
+            || scene.is_vortex_tornado_material(mat_idx)
+            || scene.is_shockwave_material(mat_idx)
+        {
             continue;
         }
         if !set_buffer(pass, scene, d, &mut buffer) {

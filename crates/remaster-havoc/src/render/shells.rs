@@ -181,7 +181,7 @@ impl ShellPass {
         rt_gi: bool,
     ) {
         self.prepared.clear();
-        if !scene.modern() || scene.shell_draws.is_empty() {
+        if !scene.features().modern_foliage_cloth || scene.shell_draws.is_empty() {
             return;
         }
         let (player_xyz, heli, player_active) = scene.player_grass_interaction();

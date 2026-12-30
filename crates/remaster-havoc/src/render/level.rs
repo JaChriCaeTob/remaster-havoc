@@ -6242,10 +6242,8 @@ pub struct LevelScene {
     arcane_dissolve_stage: f32,
     /// The materials made from each visual material.
     by_source: HashMap<Ptr, Vec<usize>>,
-    /// Modern looks from `materials.toml` are drawn.
-    modern: bool,
-    /// Redesigned built-in & custom `.obj` models are drawn when modern mode is active.
-    updated_models: bool,
+    /// Active independent visual feature toggles (all off in Classic 2003 mode).
+    features: crate::settings::RenderFeatures,
     /// Cloth in the wind, with the vertices it moves.
     cloths: Vec<ClothRuntime>,
     /// Active non-permanent cobweb tear/push impulses (`MAX_WEB_TEARS` slots, smoothly self-healing).
@@ -6511,8 +6509,7 @@ impl Mover {
         delta: Mat4,
         visible: bool,
         bird_time: Option<f32>,
-        modern: bool,
-        updated_models: bool,
+        features: crate::settings::RenderFeatures,
         scratch: &mut Vec<Vertex>,
     ) -> usize {
         if let Some(slot) = self.gpu_slot {
@@ -6521,10 +6518,11 @@ impl Mover {
             }
             for part in &self.parts {
                 let show = visible
-                    && !(modern && (part.is_cauldron_legacy || part.is_flame))
-                    && !(!modern && part.modern_only);
+                    && !(features.modern_water_glass && part.is_cauldron_legacy)
+                    && !(features.modern_vfx && part.is_flame)
+                    && !(!features.modern_water_glass && part.modern_only);
                 let active_range = if show {
-                    if modern && updated_models {
+                    if features.modern_models {
                         part.modern_range.clone().unwrap_or_else(|| part.vertices.clone())
                     } else {
                         part.vertices.clone()
@@ -6545,10 +6543,11 @@ impl Mover {
         let mut cpu_verts = 0usize;
         for part in &self.parts {
             let show = visible
-                && !(modern && (part.is_cauldron_legacy || part.is_flame))
-                && !(!modern && part.modern_only);
+                && !(features.modern_water_glass && part.is_cauldron_legacy)
+                && !(features.modern_vfx && part.is_flame)
+                && !(!features.modern_water_glass && part.modern_only);
             let Some((rest, modern_rest)) = part.cpu_rest.as_ref() else { continue };
-            let (dst_range, src_rest) = match (part.modern_range.as_ref(), modern_rest.as_deref(), modern && updated_models) {
+            let (dst_range, src_rest) = match (part.modern_range.as_ref(), modern_rest.as_deref(), features.modern_models) {
                 (Some(m_range), Some(m_rest), true) => (m_range, m_rest),
                 _ => (&part.vertices, rest.as_slice()),
             };
@@ -7359,8 +7358,7 @@ impl LevelScene {
             scroll_on,
             arcane_dissolve_stage: 0.0,
             by_source,
-            modern: true,
-            updated_models: true,
+            features: crate::settings::RenderFeatures::ALL,
             cloths,
             web_tears: [WebTearSlot::default(); super::deform::MAX_WEB_TEARS],
             web_tear_cursor: 0,
@@ -7564,13 +7562,13 @@ impl LevelScene {
     /// Puts the objects scripts moved where they are now.
     fn update_movers(&mut self, queue: &wgpu::Queue) {
         let Some(world) = self.world.as_ref() else { return };
-        let bird_time = self.modern.then_some(self.elapsed);
+        let bird_time = self.features.modern_foliage_cloth.then_some(self.elapsed);
         let mut any_moved = false;
         let mut updated = 0usize;
         let mut verts_written = 0usize;
         for m in &mut self.movers {
             let spo = &world.spos[m.spo];
-            if spo.version != m.seen || (self.modern && m.has_birds && spo.visible()) {
+            if spo.version != m.seen || (self.features.modern_foliage_cloth && m.has_birds && spo.visible()) {
                 m.seen = spo.version;
                 verts_written += m.place(
                     queue,
@@ -7580,8 +7578,7 @@ impl LevelScene {
                     spo.delta(),
                     spo.visible(),
                     bird_time,
-                    self.modern,
-                    self.updated_models,
+                    self.features,
                     &mut self.scratch_mover_verts,
                 );
                 updated += 1;
@@ -7612,6 +7609,7 @@ impl LevelScene {
     }
 
     fn rebuild_materials(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer) {
+        let feat = self.features;
         self.materials = self
             .data
             .materials
@@ -7621,7 +7619,7 @@ impl LevelScene {
                 let uniform = &self.uniforms[i];
                 let offset = self.offsets[i];
                 let scroll_mul = if self.scroll_on[i] { 1.0 } else { 0.0 };
-                let blend = blend_of(m, &self.data.textures, self.modern);
+                let blend = blend_of_features(m, &self.data.textures, feat);
                 let scroll1 = m.layers.get(1).map_or([0.0; 2], |l| l.scroll);
                 let p0 = self.data.textures[m.layers[0].texture].path.as_str();
                 let (water, water2, liquid_foam) = if let Some(hh) = m.heat_haze() {
@@ -7672,7 +7670,7 @@ impl LevelScene {
                         None,
                     ),
                     (None, None, None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
-                    (None, None, None, None, None, None, None, Some(cw), _, _, _) if self.modern => (
+                    (None, None, None, None, None, None, None, Some(cw), _, _, _) if feat.updated_textures => (
                         [cw.density, cw.sway, 0.0, 0.0],
                         [4.0, if cw.trampoline { 1.0 } else { 0.0 }, 0.0, 0.0],
                         None,
@@ -7687,26 +7685,33 @@ impl LevelScene {
                         )
                     }
                     (None, None, None, None, None, None, None, None, None, Some(sf), _) => (
-                        [sf.pom, sf.sss, sf.wetness, sf.deform],
-                        [0.0, sf.sss_color[0], sf.sss_color[1], sf.sss_color[2]],
+                        [
+                            if feat.updated_textures { sf.pom } else { 0.0 },
+                            if feat.updated_textures { sf.sss } else { 0.0 },
+                            if feat.updated_textures { sf.wetness } else { 0.0 },
+                            if feat.modern_foliage_cloth { sf.deform } else { 0.0 },
+                        ],
+                        if feat.updated_textures { [0.0, sf.sss_color[0], sf.sss_color[1], sf.sss_color[2]] } else { [0.0; 4] },
                         None,
                     ),
-                    // Foliage automatically receives lush warm-green backlit subsurface scattering.
-                    (None, None, None, None, None, None, None, None, None, None, Some(_)) => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
+                    // Foliage automatically receives lush warm-green backlit subsurface scattering when Updated Textures is on.
+                    (None, None, None, None, None, None, None, None, None, None, Some(_)) if feat.updated_textures => ([0.0, 0.72, 0.0, 0.0], [0.0, 0.68, 0.96, 0.26], None),
+                    (None, None, None, None, None, None, None, None, None, None, Some(_)) => ([0.0; 4], [0.0; 4], None),
                     (None, None, None, None, None, None, None, None, None, None, None) => match (m.shell(), m.pbr_character(), m.insect_wing()) {
-                        (Some(sh), _, _) if !sh.velvet => {
+                        (Some(sh), _, _) if !sh.velvet && feat.updated_textures => {
                             let is_stone_moss = p0.contains("road") || p0.contains("stone") || p0.contains("pave") || p0.contains("dalle");
                             let pom = if is_stone_moss { 0.034 } else { 0.014 };
                             ([pom, 0.35, 0.0, 0.0], [0.0, 0.68, 0.96, 0.28], None)
                         }
-                        (Some(_), _, _) => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
-                        (None, Some(pbr), _) if self.modern => (m.pbr_sss(), [9.0, pbr.emissive_boost, pbr.normal_strength, 0.0], None),
-                        (None, None, Some(w)) if self.modern => {
+                        (Some(_), _, _) if feat.updated_textures => ([0.016, 0.0, 0.0, 0.0], [0.0; 4], None),
+                        (Some(_), _, _) => ([0.0; 4], [0.0; 4], None),
+                        (None, Some(pbr), _) if feat.updated_textures || feat.modern_models => (m.pbr_sss(), [9.0, pbr.emissive_boost, pbr.normal_strength, 0.0], None),
+                        (None, None, Some(w)) if feat.updated_textures || feat.modern_models => {
                             let has_pbr_tex1 = if m.layers.len() > 1 { 1.0 } else { 0.0 };
                             ([w.opacity, w.vein_opacity, w.iridescence, has_pbr_tex1], [10.0, 0.0, w.normal_strength, 0.0], None)
                         }
                         _ => {
-                            if let Some(mt) = m.metal().filter(|_| self.modern) {
+                            if let Some(mt) = m.metal().filter(|_| feat.updated_textures) {
                                 ([mt.color[0], mt.color[1], mt.color[2], mt.specular], [11.0, mt.polish, mt.patina, 0.0], None)
                             } else {
                                 ([0.0; 4], [0.0; 4], None)
@@ -7715,16 +7720,16 @@ impl LevelScene {
                     },
                     }
                 };
-                let sparkle = m.surface().map_or(0.0, |sf| sf.sparkle);
+                let sparkle = if feat.updated_textures { m.surface().map_or(0.0, |sf| sf.sparkle) } else { 0.0 };
                 let refl_scale = reflection_scale(m, &self.data.textures);
-                let is_arcane_dissolve = self.modern
+                let is_arcane_dissolve = feat.modern_vfx
                     && blend == Blend::Alpha
                     && (p0 == "sfx/gradiant.gf"
                         || p0 == "sfx/gradiant.tga"
                         || p0 == "sfx/pafgradiant.gf"
                         || p0 == "sfx/pafgradiant.tga");
                 let mut water2 = water2;
-                if self.modern && m.glitch_wall && blend != Blend::Water && blend != Blend::Crystal {
+                if feat.modern_vfx && m.glitch_wall && blend != Blend::Water && blend != Blend::Crystal {
                     water2[0] = 2.0;
                 }
                 if is_arcane_dissolve {
@@ -7734,7 +7739,7 @@ impl LevelScene {
                     water2[0] = 8.0;
                     water2[1] = if p0.contains("pafgradiant") { 1.0 } else { 0.0 };
                 }
-                if self.modern && blend == Blend::Additive {
+                if feat.modern_vfx && blend == Blend::Additive {
                     if p0 == "lande/lan_effetour02.gf" {
                         // Procedural twinkling spectral starfield/spirit-lights (`moor_60` ghost chamber).
                         water2[0] = 5.0;
@@ -7755,7 +7760,7 @@ impl LevelScene {
                     foam
                 } else {
                     match m.foliage() {
-                        Some(f) if self.modern => [f.sway, f.flutter, 0.0, 0.0],
+                        Some(f) if feat.modern_foliage_cloth => [f.sway, f.flutter, 0.0, 0.0],
                         _ => [0.0; 4],
                     }
                 };
@@ -7808,7 +7813,7 @@ impl LevelScene {
                         group(slot, l1)
                     })
                     .collect();
-                let fur = if self.modern { m.fur() } else { None };
+                let fur = if feat.modern_models { m.fur() } else { None };
                 GpuMaterial { bind_groups, frame_ends, skin_groups, active_skin: self.skins[i], blend, fur }
             })
             .collect();
@@ -7822,20 +7827,32 @@ impl LevelScene {
             .iter()
             .enumerate()
             .map(|(idx, d)| {
+                let modern_only_on = if self.data.materials[d.material].heat_haze().is_some() {
+                    feat.modern_vfx
+                } else {
+                    feat.modern_water_glass
+                };
                 let hidden_static = (d.initially_hidden && !mover_draws.contains(&idx))
-                    || (d.is_flame && self.modern)
-                    || (d.is_cauldron_legacy && self.modern)
-                    || (d.modern_only && !self.modern);
-                let active_material = if self.modern && self.updated_models {
-                    d.modern_material.or(d.diamond_material).unwrap_or(d.material)
-                } else if self.modern {
+                    || (d.is_flame && feat.modern_vfx)
+                    || (d.is_cauldron_legacy && feat.modern_water_glass)
+                    || (d.modern_only && !modern_only_on);
+                let use_modern_mat = if d.modern_vertices.is_some() {
+                    feat.modern_models
+                } else {
+                    feat.updated_textures
+                };
+                let active_material = if use_modern_mat {
+                    d.modern_material
+                        .or_else(|| feat.modern_water_glass.then_some(d.diamond_material).flatten())
+                        .unwrap_or(d.material)
+                } else if feat.modern_water_glass {
                     d.diamond_material.unwrap_or(d.material)
                 } else {
                     d.material
                 };
                 let active_vertices = if hidden_static {
                     0..0
-                } else if self.modern && self.updated_models {
+                } else if feat.modern_models {
                     d.modern_vertices.clone().unwrap_or_else(|| d.vertices.clone())
                 } else {
                     d.vertices.clone()
@@ -7847,10 +7864,10 @@ impl LevelScene {
                     cull: self.data.materials[active_material].cull
                         && !d.double_sided
                         && self.data.materials[active_material].cloth().is_none()
-                        && !(self.modern && self.data.materials[active_material].cobweb().is_some())
-                        && !(self.modern && self.data.materials[active_material].liquid_glass().is_some())
-                        && !(self.modern && self.data.materials[active_material].rune_shield().is_some())
-                        && !(self.modern && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[active_material].layers[0].texture].path)),
+                        && !(feat.updated_textures && self.data.materials[active_material].cobweb().is_some())
+                        && !(feat.modern_water_glass && self.data.materials[active_material].liquid_glass().is_some())
+                        && !(feat.modern_vfx && self.data.materials[active_material].rune_shield().is_some())
+                        && !(feat.modern_vfx && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[active_material].layers[0].texture].path)),
                     dynamic: false,
                     mover_slot: self.mover_slot_of_draw.get(&idx).copied().unwrap_or(0),
                     sector: d.sector,
@@ -7864,7 +7881,7 @@ impl LevelScene {
                 }
             })
             .collect();
-        if self.modern {
+        if feat.modern_water_glass {
             // Suppress redundant stacked horizontal water planes while keeping
             // draw indices intact for movers:
             // 1. A coarse sub-surface water quad 0.02–1.5 units beneath a
@@ -8095,7 +8112,7 @@ impl LevelScene {
             }
             self.trampoline_wave_cooldown = (self.trampoline_wave_cooldown - dt).max(0.0);
         }
-        if self.modern && !self.data.trampoline_web_bounds.is_empty() {
+        if self.features.updated_textures && !self.data.trampoline_web_bounds.is_empty() {
             if let Some(w) = self.world.as_ref() {
                 if let Some(main_id) = w.main_actor {
                     let a = &w.actors[main_id];
@@ -8124,7 +8141,7 @@ impl LevelScene {
                 }
             }
         }
-        if self.modern && !self.data.cobweb_bounds.is_empty() && !pushers.is_empty() {
+        if self.features.updated_textures && !self.data.cobweb_bounds.is_empty() && !pushers.is_empty() {
             for &(p_pos, p_vel, p_rad) in &pushers {
                 let pad = Vec3::splat(p_rad + 0.35);
                 let hits_web = self
@@ -8152,11 +8169,13 @@ impl LevelScene {
                 continue;
             }
             let world_centre = delta.transform_point3(c.piece.cloth.centre());
-            let active = self.modern && (wind.steady[3] != 0.0 || !pushers.is_empty()) && world_centre.distance(eye) < CLOTH_RANGE;
+            let active = self.features.modern_foliage_cloth
+                && (wind.steady[3] != 0.0 || !pushers.is_empty())
+                && world_centre.distance(eye) < CLOTH_RANGE;
             if !active {
-                // modern off or moving SPO out of cloth range: return to authored pose
+                // cloth physics off or moving SPO out of cloth range: return to authored pose
                 // (transformed by live SPO delta), once.
-                if !c.at_rest && (!self.modern || c.spo.is_some()) {
+                if !c.at_rest && (!self.features.modern_foliage_cloth || c.spo.is_some()) {
                     c.piece.cloth.reset();
                     c.at_rest = true;
                     Self::write_cloth(queue, &self.vertex_buffer, c, delta);
@@ -8223,7 +8242,7 @@ impl LevelScene {
     pub fn web_tear_uniforms(&self) -> ([[f32; 4]; super::deform::MAX_WEB_TEARS], [[f32; 4]; super::deform::MAX_WEB_TEARS]) {
         let mut pos_arr = [[0.0f32; 4]; super::deform::MAX_WEB_TEARS];
         let mut dir_arr = [[0.0f32; 4]; super::deform::MAX_WEB_TEARS];
-        if !self.modern {
+        if !self.features.updated_textures {
             return (pos_arr, dir_arr);
         }
         for (i, s) in self.web_tears.iter().enumerate() {
@@ -8259,7 +8278,7 @@ impl LevelScene {
     pub fn web_wave_uniforms(&self) -> ([[f32; 4]; super::deform::MAX_WEB_WAVES], [[f32; 4]; super::deform::MAX_WEB_WAVES]) {
         let mut pos_arr = [[-1.0f32; 4]; super::deform::MAX_WEB_WAVES];
         let mut amp_arr = [[0.0f32; 4]; super::deform::MAX_WEB_WAVES];
-        if !self.modern {
+        if !self.features.updated_textures {
             return (pos_arr, amp_arr);
         }
         for (i, s) in self.trampoline_waves.iter().enumerate() {
@@ -8329,7 +8348,7 @@ impl LevelScene {
         self.prev_boiling_time = time;
         for b in &mut self.boiling {
             let offset = b.vertices.start as u64 * std::mem::size_of::<GpuVertex>() as u64;
-            if !self.modern {
+            if !self.features.modern_water_glass {
                 if !b.at_rest {
                     b.at_rest = true;
                     let packed: Vec<GpuVertex> = b.rest.iter().map(GpuVertex::from_vertex).collect();
@@ -8538,14 +8557,16 @@ impl LevelScene {
         }
         for (at, &[u, v]) in &world.texture_offsets {
             for &i in self.by_source.get(at).into_iter().flatten() {
-                let is_dissolve = self.modern
+                let is_dissolve = self.features.modern_vfx
                     && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[i].layers[0].texture].path);
                 if self.offsets[i] != [u, v] || (is_dissolve && stage_changed) {
                     self.offsets[i] = [u, v];
                     let offset_z = if is_dissolve {
                         dissolve_stage
-                    } else {
+                    } else if self.features.updated_textures {
                         self.data.materials[i].surface().map_or(0.0, |s| s.sparkle)
+                    } else {
+                        0.0
                     };
                     let refl_scale = reflection_scale(&self.data.materials[i], &self.data.textures);
                     // V runs the other way after the row flip
@@ -8606,12 +8627,14 @@ impl LevelScene {
                 .unwrap_or([0.0, 0.0]);
             if self.offsets[i] != want_offset {
                 self.offsets[i] = want_offset;
-                let is_dissolve = self.modern
+                let is_dissolve = self.features.modern_vfx
                     && is_arcane_dissolve_tex(&self.data.textures[self.data.materials[i].layers[0].texture].path);
                 let offset_z = if is_dissolve {
                     dissolve_stage
-                } else {
+                } else if self.features.updated_textures {
                     self.data.materials[i].surface().map_or(0.0, |s| s.sparkle)
+                } else {
+                    0.0
                 };
                 let refl_scale = reflection_scale(&self.data.materials[i], &self.data.textures);
                 queue.write_buffer(
@@ -8801,7 +8824,7 @@ impl LevelScene {
         let use_gpu_skin = self.skin_pool.is_some();
         // Step 2D spring-pendulum slosh physics only for visible nearby characters
         // when modern mode is active and the level actually contains liquid-glass materials.
-        let has_liquid_glass = self.modern && self.has_liquid_glass;
+        let has_liquid_glass = self.features.modern_water_glass && self.has_liquid_glass;
         if has_liquid_glass {
             if let Some(world) = self.world.as_ref() {
                 for (idx, _rt) in self.characters.iter().enumerate() {
@@ -9160,8 +9183,7 @@ impl LevelScene {
             &self.characters,
             eye,
             up,
-            self.modern,
-            self.updated_models,
+            self.features,
             self.rayman_wetness,
             has_liquid_glass.then_some(&slosh_map),
             (!sf.force_pose_rts.is_empty()).then_some(&sf.force_pose_rts),
@@ -9182,7 +9204,7 @@ impl LevelScene {
         }
         let t_fx0 = prof.then(std::time::Instant::now);
         if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
-            let mut sprites = world.effects.sprites_with_options(self.modern);
+            let mut sprites = world.effects.sprites_with_options(self.features.modern_vfx);
             if world.camera.mode == 1 {
                 // In first-person look mode, suppress close-range self-attached particles
                 // (e.g. powerup hand sparkles/flames right inside Rayman's head/hands volume).
@@ -9231,8 +9253,7 @@ impl LevelScene {
                     &cheap_rts,
                     eye,
                     up,
-                    self.modern,
-                    self.updated_models,
+                    self.features,
                     0.0,
                     None,
                     None,
@@ -9254,7 +9275,7 @@ impl LevelScene {
             // because `effects::lockjaw_chains` replaces them with true repeatable 3D
             // interlocking forged-metal chain links cut to exact live length!
             let filtered_sprites: Vec<r3_sim::effects::Sprite>;
-            let sprites_ref: &[r3_sim::effects::Sprite] = if self.modern
+            let sprites_ref: &[r3_sim::effects::Sprite] = if self.features.modern_models
                 && world.effects.beams.iter().any(|b| b.kind == 10999 || b.kind == 10020)
             {
                 filtered_sprites = sprites
@@ -9288,7 +9309,7 @@ impl LevelScene {
                 &mut vertices,
                 &mut posed,
             );
-            if self.modern && world.effects.beams.iter().any(|b| b.kind == 10999 || b.kind == 10020) {
+            if self.features.modern_models && world.effects.beams.iter().any(|b| b.kind == 10999 || b.kind == 10020) {
                 super::effects::lockjaw_chains(
                     &world.effects.beams,
                     world.effects.elapsed,
@@ -9297,7 +9318,7 @@ impl LevelScene {
                     &mut posed,
                 );
             }
-            if self.modern && !world.effects.beams.is_empty() {
+            if self.features.modern_water_glass && !world.effects.beams.is_empty() {
                 super::effects::sorcerer_bubbles(
                     &world.effects.beams,
                     world.effects.elapsed,
@@ -9306,7 +9327,7 @@ impl LevelScene {
                     &mut posed,
                 );
             }
-            if self.modern && !world.effects.boss_shields.is_empty() {
+            if self.features.modern_water_glass && !world.effects.boss_shields.is_empty() {
                 super::effects::boss_bubble_shields(
                     &world.effects.boss_shields,
                     world.effects.elapsed,
@@ -9315,7 +9336,7 @@ impl LevelScene {
                     &mut posed,
                 );
             }
-            if self.modern && !world.effects.shockwaves.is_empty() {
+            if self.features.modern_vfx && !world.effects.shockwaves.is_empty() {
                 super::effects::shockwave_domes(
                     &world.effects.shockwaves,
                     self.data.shockwave_refract_material,
@@ -9323,7 +9344,7 @@ impl LevelScene {
                     &mut posed,
                 );
             }
-            if self.modern && !world.effects.particles.is_empty() {
+            if self.features.modern_vfx && !world.effects.particles.is_empty() {
                 super::heat_haze::fire_jet_heat_haze_draws(
                     &world.effects.particles,
                     &self.data.effect_materials,
@@ -9345,7 +9366,7 @@ impl LevelScene {
                     &mut posed,
                 );
             }
-            if self.modern {
+            if self.features.modern_vfx {
                 if let (Some(rid), Some(rocket_state)) = (world.shock_rocket_actor(), world.shock_rocket_state()) {
                     let rocket_m = world.display_transform(rid, self.sim_time, SIM_STEP);
                     super::heat_haze::rocket_exhaust_haze_draws(
@@ -9361,7 +9382,7 @@ impl LevelScene {
                     );
                 }
             }
-            if self.modern
+            if self.features.modern_vfx
                 && (!world.effects.beams.is_empty()
                     || !world.effects.magic_bursts.is_empty()
                     || !world.effects.lightning_rings.is_empty()
@@ -9394,20 +9415,20 @@ impl LevelScene {
         // Glistening water droplets dripping off Rayman after climbing out of water
         // (hidden in first-person look mode so drops never pop across the camera lens).
         let in_fp = self.world.as_ref().is_some_and(|w| w.camera.mode == 1);
-        if self.modern && !in_fp && !self.rayman_in_water && self.rayman_wetness > 0.12 {
+        if self.features.modern_water_glass && !in_fp && !self.rayman_in_water && self.rayman_wetness > 0.12 {
             if let (Some(pos), Some(drop_mat)) = (player_now, self.data.water_droplet_material) {
                 super::effects::wet_drips(pos, self.rayman_wetness, self.elapsed, drop_mat, eye, right, up, &mut vertices, &mut posed);
             }
         }
         // 3D water splashes (pool plunges & waterfall curtain breakthroughs).
-        if self.modern && !self.active_splashes.is_empty() {
+        if self.features.modern_water_glass && !self.active_splashes.is_empty() {
             if let Some(drop_mat) = self.data.water_droplet_material {
                 super::effects::water_splashes(&self.active_splashes, drop_mat, eye, right, up, &mut vertices, &mut posed);
             }
         }
         // Real 3D cauldron effects above our custom waterline: rising glossy translucent
         // emerald potion bubbles, synchronized 3D blister pop droplets, and curling green steam.
-        if self.modern && !self.boiling.is_empty() {
+        if self.features.modern_water_glass && !self.boiling.is_empty() {
             if let (Some(water_mat), Some(steam_mat)) = (self.data.cauldron_water_material, self.data.cauldron_steam_material) {
                 for b in &self.boiling {
                     let visible = match (has_vis, b.sector) {
@@ -9433,9 +9454,9 @@ impl LevelScene {
             }
         }
         // Orient static `look_at != 0` billboard IPOs toward the camera every frame
-        // (skipping torch flames in modern mode where 3D volumetric flames replace them).
+        // (skipping torch flames when volumetric 3D flames replace them).
         for sb in &self.data.static_billboards {
-            if sb.is_flame && self.modern {
+            if sb.is_flame && self.features.modern_vfx {
                 continue;
             }
             let spo = self.world.as_ref().and_then(|w| w.spo_for_node(sb.node).map(|s| &w.spos[s]));
@@ -9614,8 +9635,10 @@ impl LevelScene {
                     material: d.material,
                     blend,
                     cull: !d.force_double_sided
-                        && !(self.modern && self.data.materials[d.material].liquid_glass().is_some())
-                        && (self.data.materials[d.material].cull || (self.modern && self.data.materials[d.material].bubble().is_some())),
+                        && !(self.features.modern_water_glass && self.data.materials[d.material].liquid_glass().is_some())
+                        && (self.data.materials[d.material].cull
+                            || ((self.features.modern_water_glass || self.features.modern_models || self.features.modern_vfx)
+                                && self.data.materials[d.material].bubble().is_some())),
                     dynamic: true,
                     mover_slot: 0,
                     sector: None,
@@ -9741,7 +9764,7 @@ impl LevelScene {
             if skip_water && d.blend == Blend::Water {
                 continue;
             }
-            if d.reflection_only && !reflection_pass && (!self.modern || d.reflection_material.is_none()) {
+            if d.reflection_only && !reflection_pass && (!self.features.modern_water_glass || d.reflection_material.is_none()) {
                 continue;
             }
             if d.no_reflection && reflection_pass {
@@ -9818,7 +9841,7 @@ impl LevelScene {
     }
 
     pub fn triangles(&self) -> usize {
-        if self.modern { self.data.modern_triangles } else { self.data.triangles }
+        if self.features.modern_models { self.data.modern_triangles } else { self.data.triangles }
     }
 
     /// Approximate GPU VRAM footprint of this level's static & dynamic buffers and textures `(geo_bytes, tex_bytes, dyn_bytes)`.
@@ -9845,37 +9868,52 @@ impl LevelScene {
         self.data.environment.fog_at(eye)
     }
 
+    pub fn features(&self) -> crate::settings::RenderFeatures {
+        self.features
+    }
+
     pub fn modern(&self) -> bool {
-        self.modern
+        self.features.any()
     }
 
     #[allow(dead_code)]
     pub fn updated_models(&self) -> bool {
-        self.updated_models
+        self.features.modern_models
     }
 
-    /// Switches modern materials on or off.
-    pub fn set_modern(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, on: bool) {
-        if self.modern != on {
-            self.modern = on;
+    /// Switches all independent modern visual features cleanly live.
+    pub fn set_features(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut Renderer,
+        features: crate::settings::RenderFeatures,
+    ) {
+        if self.features != features {
+            self.features = features;
             self.rebuild_materials(device, queue, renderer);
             for m in &mut self.movers {
                 m.seen = u32::MAX;
             }
             self.update_movers(queue);
         }
+    }
+
+    /// Switches all modern visual features on or off at once (preserving existing test/bench callers).
+    pub fn set_modern(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, on: bool) {
+        let next = if on {
+            crate::settings::RenderFeatures::ALL
+        } else {
+            crate::settings::RenderFeatures::CLASSIC
+        };
+        self.set_features(device, queue, renderer, next);
     }
 
     /// Switches redesigned built-in and custom `.obj` models on or off live.
     pub fn set_updated_models(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: &mut Renderer, on: bool) {
-        if self.updated_models != on {
-            self.updated_models = on;
-            self.rebuild_materials(device, queue, renderer);
-            for m in &mut self.movers {
-                m.seen = u32::MAX;
-            }
-            self.update_movers(queue);
-        }
+        let mut next = self.features;
+        next.modern_models = on;
+        self.set_features(device, queue, renderer, next);
     }
 
     /// Showcase metadata for the Dev Model Showcase Playground (empty in normal levels).
@@ -9963,29 +10001,12 @@ impl LevelScene {
         self.water_surface_at(p.extend(ref_z), f32::INFINITY).map(|(_, z)| z)
     }
 
-    /// True when draw `index` is a 3D optical heat-haze distortion mesh (`crystal.wgsl`
-    /// mode 8), rendered in Stage 3 (`level heat haze`) right after `level blended` so
-    /// molten lava, directional fire jets, and Shock Rocket exhaust refract the full scene.
-    pub fn is_heat_haze_draw(&self, index: usize) -> bool {
-        self.draws
-            .get(index)
-            .is_some_and(|d| self.data.materials[d.material].heat_haze().is_some())
-    }
-
     /// True when material `mat_idx` is `ModernLook::HeatHaze` (omitted from planar reflections).
     pub fn is_heat_haze_material(&self, mat_idx: usize) -> bool {
         self.data
             .materials
             .get(mat_idx)
             .is_some_and(|m| m.heat_haze().is_some())
-    }
-
-    /// True when draw `index` is a volumetric 3D Vortex cyclone (`crystal.wgsl` mode 9),
-    /// rendered in Stage 3 (`ALPHA_BLENDING`, `depth_write = false`, reading `scene_bg`).
-    pub fn is_vortex_tornado_draw(&self, index: usize) -> bool {
-        self.draws
-            .get(index)
-            .is_some_and(|d| self.data.materials[d.material].vortex_tornado().is_some())
     }
 
     /// True when material `mat_idx` is `ModernLook::VortexTornado` (omitted from planar reflections).
@@ -9996,15 +10017,52 @@ impl LevelScene {
             .is_some_and(|m| m.vortex_tornado().is_some())
     }
 
+    /// True when material `mat_idx` is `ModernLook::Shockwave` (pure optical/VFX shell
+    /// omitted from planar reflections where `crystal.wgsl` does not run).
+    pub fn is_shockwave_material(&self, mat_idx: usize) -> bool {
+        self.data
+            .materials
+            .get(mat_idx)
+            .is_some_and(|m| m.shockwave().is_some())
+    }
+
+    /// True when draw `index` is a glowing alpha-blended VFX core rendered at the end
+    /// of `level blended` (after Stage-2 glass floors/windows and BEFORE Stage 3 captures
+    /// `scene_bg`, so Stage-3 `DopplerCone` refracts both glass floors AND glowing cores):
+    /// - Bay #33 `YAM_CagProjectile` incandescent `CorePlasma` (`iridescence == -2.0`)
+    /// - Bay #33 `YAM_CagProjectile` `PlasmaNoseAura` (`iridescence == -2.25`)
+    pub fn is_post_blend_emissive_vfx_draw(&self, index: usize) -> bool {
+        self.draws.get(index).is_some_and(|d| {
+            self.data.materials[d.material]
+                .bubble()
+                .is_some_and(|b| b.iridescence <= -1.5 && b.iridescence > -2.5)
+        })
+    }
+
+    /// True when draw `index` runs in Stage 3 (`level post-blend refract`, `ALPHA_BLENDING`,
+    /// `depth_write = false`), sampling the complete post-Stage-2-glass + post-`level blended`
+    /// HDR backdrop (`targets.opaque_resolved`). Routing shockwaves, sniper Doppler cones,
+    /// volumetric ghost trails, heat haze, 3D vortex cyclones, and standalone soap/arcane
+    /// bubbles here ensures they refract Stage-2 Doctor's Office glass floors (`ptz_vitrail01.gf`),
+    /// water, alpha geometry, and explosion fireballs/smoke seamlessly with ZERO dark patches.
+    pub fn is_post_blend_refract_draw(&self, index: usize) -> bool {
+        self.draws.get(index).is_some_and(|d| {
+            let m = &self.data.materials[d.material];
+            m.heat_haze().is_some()
+                || m.vortex_tornado().is_some()
+                || m.shockwave().is_some()
+                || m.bubble().is_some_and(|b| b.iridescence >= 0.0)
+        })
+    }
+
     /// Whether draw `index` runs in Stage 2 (`level glass`) of the crystal pass so
-    /// glass panes, diamond platforms, expanding blast shockwaves, and Reflux's rune
-    /// magic-wall shields refract Reflux, his 25u bubble, and volumetric fireballs right behind them.
+    /// glass panes, stained-glass floors, glacial ice, diamond platforms, and Reflux's
+    /// rune magic-wall shields refract Stage-1 gems, trapped air bubbles, and flames behind them.
     pub fn is_glass_draw(&self, index: usize) -> bool {
         self.draws.get(index).is_some_and(|d| {
             let m = &self.data.materials[d.material];
             m.glass().is_some()
                 || m.crystal().is_some_and(|c| c.diamond)
-                || m.shockwave().is_some()
                 || m.rune_shield().is_some()
         })
     }
@@ -10050,9 +10108,6 @@ impl LevelScene {
     ) {
         *pos_radius = [[0.0; 4]; super::lights::MAX_DYNAMIC_LIGHTS];
         *color_intensity = [[0.0; 4]; super::lights::MAX_DYNAMIC_LIGHTS];
-        if !self.modern {
-            return;
-        }
         let Some(world) = self.world.as_ref().filter(|_| self.ai_on) else {
             return;
         };
@@ -10144,9 +10199,6 @@ impl LevelScene {
     /// sit on top of an active CPA sector point light (`<= 2.4u`) are skipped to prevent
     /// double-lighting.
     pub fn collect_gi_flame_lights(&self, eye: Vec3, time: f32, out: &mut Vec<(Vec3, Vec3, f32)>) {
-        if !self.modern {
-            return;
-        }
         let max_dist2 = 68.0f32 * 68.0f32;
         // (palette, pos_sum, count, col_base, max_rad, seed_sum)
         let mut clusters: Vec<(u32, Vec3, u32, Vec3, f32, f32)> = Vec::with_capacity(16);
@@ -10527,20 +10579,24 @@ impl LevelScene {
 
     /// Glossy floor SSR strength tuned to the current level's materials (cached at load).
     pub fn ssr_strength(&self) -> f32 {
-        if self.modern { self.cached_ssr_strength } else { 0.0 }
+        if self.features.updated_textures || self.features.modern_water_glass {
+            self.cached_ssr_strength
+        } else {
+            0.0
+        }
     }
 
     pub fn has_deform(&self) -> bool {
-        self.modern && self.has_deform
+        self.features.modern_foliage_cloth && self.has_deform
     }
 
     pub fn last_dt(&self) -> f32 {
         self.last_dt
     }
 
-    /// Biome-tuned Volumetric God Ray preset (off when modern materials are disabled).
+    /// Biome-tuned Volumetric God Ray preset (off when Modern effects & atmosphere are disabled).
     pub fn godray_preset(&self, underwater: bool) -> GodRayPreset {
-        if !self.modern {
+        if !self.features.modern_vfx {
             return GodRayPreset { tint: [0.0; 3], strength: 0.0, stained_glass: 0.0, world_weight: 0.0, sun_weight: 0.0 };
         }
         if underwater {
@@ -10575,9 +10631,9 @@ impl LevelScene {
         }
     }
 
-    /// Biome-tuned sky-occluded atmospheric rain & puddle preset (dry when modern is off).
+    /// Biome-tuned sky-occluded atmospheric rain & puddle preset (dry when Modern effects & atmosphere are off).
     pub fn rain_preset(&self) -> super::rain::RainPreset {
-        if !self.modern {
+        if !self.features.modern_vfx {
             return super::rain::RainPreset::DRY;
         }
         super::rain::rain_preset_for_level(&self.data.level_name)
@@ -10592,11 +10648,11 @@ impl LevelScene {
         self.lights.id
     }
 
-    /// Biome-tuned GPU Compute Atmospheric Particle preset (off when modern materials are disabled).
+    /// Biome-tuned GPU Compute Atmospheric Particle preset (off when Modern effects & atmosphere are disabled).
     /// Each Rayman 3 world gets its own distinct silhouette, motion physics, density, and palette
     /// instead of repeating green fireflies across every outdoor biome.
     pub fn particle_preset(&self, underwater: bool) -> ParticlePreset {
-        if !self.modern {
+        if !self.features.modern_vfx {
             return ParticlePreset { kind: 0, color_a: [0.0; 3], color_b: [0.0; 3], intensity: 0.0, density: 0.0 };
         }
         if underwater {
@@ -10850,7 +10906,7 @@ impl LevelScene {
         out: &mut Vec<super::flame::FlameInstance>,
     ) {
         out.clear();
-        if !self.modern {
+        if !self.features.modern_vfx {
             return;
         }
         for &raw in &self.data.flames {
@@ -11025,7 +11081,7 @@ impl LevelScene {
         out: &mut Vec<super::flame::GodrayBeamInstance>,
     ) {
         out.clear();
-        if !self.modern {
+        if !self.features.modern_vfx {
             return;
         }
         for &raw in &self.data.godray_beams {
@@ -11092,7 +11148,7 @@ impl LevelScene {
         out: &mut Vec<super::flame::LensFlareInstance>,
     ) {
         out.clear();
-        if !self.modern {
+        if !self.features.modern_vfx {
             return;
         }
         for &raw in &self.data.lens_flares {
@@ -11129,7 +11185,7 @@ impl LevelScene {
     /// active Shock Rocket thrusters. Zero allocations in cool/steady scenes.
     pub fn heat_emitters_into(&self, eye: Vec3, view_proj: Mat4, vis: Option<&VisibleSectors>, out: &mut Vec<[f32; 4]>) {
         out.clear();
-        if !self.modern {
+        if !self.features.modern_vfx {
             return;
         }
         let mut top: [(f32, [f32; 4]); super::post::MAX_HEAT_EMITTERS] = [(0.0, [0.0; 4]); super::post::MAX_HEAT_EMITTERS];
@@ -11510,29 +11566,51 @@ fn key_peeking_eye_alpha(images: &mut [Image]) {
 }
 
 pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool) -> Blend {
-    if modern && (m.cobweb().is_some() || m.insect_wing().is_some()) {
+    let features = if modern {
+        crate::settings::RenderFeatures::ALL
+    } else {
+        crate::settings::RenderFeatures::CLASSIC
+    };
+    blend_of_features(m, textures, features)
+}
+
+pub(crate) fn blend_of_features(m: &MaterialData, textures: &[TextureSlot], features: crate::settings::RenderFeatures) -> Blend {
+    if (features.updated_textures && m.cobweb().is_some())
+        || ((features.modern_models || features.updated_textures) && m.insect_wing().is_some())
+    {
         return Blend::Alpha;
     }
     if is_peeking_eye_tex(&textures[m.layers[0].texture].path) && textures[m.layers[0].texture].transparent {
         return Blend::Alpha;
     }
-    if modern && is_arcane_dissolve_tex(&textures[m.layers[0].texture].path) {
+    if features.modern_vfx && is_arcane_dissolve_tex(&textures[m.layers[0].texture].path) {
         return Blend::Alpha;
     }
     if m.water().is_some_and(|w| w.portal && w.waves == 0.0)
         || is_polished_reflective_floor(m, textures)
-        || (modern && m.water().is_some())
+        || (features.modern_water_glass && m.water().is_some())
     {
         return Blend::Water;
     }
     // 3D soap bubbles, blast shockwaves, Reflux's multi-color rune magic-wall
     // shields, optical heat-haze meshes, and volumetric Vortex cyclones stay ahead of the additive guard.
-    if modern
-        && (m.bubble().is_some()
-            || m.shockwave().is_some()
-            || m.rune_shield().is_some()
-            || m.heat_haze().is_some()
-            || m.vortex_tornado().is_some())
+    let bubble_on = m.bubble().is_some_and(|b| {
+        if b.iridescence < 0.0 {
+            features.modern_models || features.modern_vfx
+        } else {
+            features.modern_water_glass
+        }
+    });
+    let shockwave_on = m.shockwave().is_some_and(|sw| {
+        if sw.strength < 0.0 {
+            features.modern_models || features.modern_vfx
+        } else {
+            features.modern_vfx
+        }
+    });
+    if bubble_on
+        || shockwave_on
+        || (features.modern_vfx && (m.rune_shield().is_some() || m.heat_haze().is_some() || m.vortex_tornado().is_some()))
     {
         return Blend::Crystal;
     }
@@ -11540,7 +11618,11 @@ pub(crate) fn blend_of(m: &MaterialData, textures: &[TextureSlot], modern: bool)
     if m.additive || first.light {
         return Blend::Additive;
     }
-    if modern && (m.crystal().is_some() || m.glass().is_some() || m.gold().is_some() || m.liquid_glass().is_some()) {
+    let ice_on = features.modern_models && m.glass().is_some_and(|g| g.imperfections < -0.5);
+    if ice_on
+        || (features.modern_water_glass
+            && (m.crystal().is_some() || m.glass().is_some() || m.gold().is_some() || m.liquid_glass().is_some()))
+    {
         return Blend::Crystal;
     }
     if m.weighted {
@@ -12474,8 +12556,7 @@ mod tests {
             &rt,
             boss_eye,
             Vec3::Z,
-            true,
-            true,
+            crate::settings::RenderFeatures::ALL,
             0.0,
             None,
             None,
@@ -16824,6 +16905,259 @@ mod tests {
                 if f >= 4 { sum += ms; }
             }
             eprintln!("[PERF] sea_10 std avg GPU={:.2}ms", sum / 4.0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn modular_graphics_toggles_rt_only_verify() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let Some(save_dir) = std::env::var_os("RH_VERIFY_MODULAR_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&save_dir);
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("device");
+        let (w, h) = (1280u32, 720u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("modular verify color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        let empty_wi = crate::render::water::WaterInput::default();
+        let bpr = ((w * 4 + 255) / 256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("modular verify readback"),
+            size: (bpr * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let render_and_read = |renderer: &mut crate::render::Renderer,
+                               scene: &mut LevelScene,
+                               cam: &crate::render::FlyCamera,
+                               frames: usize,
+                               save_name: &str|
+         -> Vec<u8> {
+            for f in 0..frames {
+                let t = 2.0 + f as f32 / 60.0;
+                scene.update_characters(&device, &queue, 0.0, cam, false);
+                let mut u = crate::render::CameraUniform {
+                    view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [t, 0.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.0, 0.0, 0.0, 1.0],
+                    clip: [0.0, 0.0, 0.0, -1.0],
+                    wind: crate::render::wind::WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                u.set_fog(scene.fog_at(cam.position));
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("modular verify") });
+                let pre = renderer.draw(&device, &queue, &mut enc, &color_view, (w, h), scene, &u, &empty_wi, crate::render::post::PostOverrides::default());
+                if f + 1 == frames {
+                    enc.copy_texture_to_buffer(
+                        color_tex.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &readback,
+                            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+                        },
+                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    );
+                }
+                queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let raw = slice.get_mapped_range().unwrap();
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h as usize {
+                let src = &raw[y * bpr as usize..y * bpr as usize + (w * 4) as usize];
+                rgba[y * (w * 4) as usize..(y + 1) * (w * 4) as usize].copy_from_slice(src);
+            }
+            drop(raw);
+            readback.unmap();
+            let _ = crate::capture::save_png(&device, &queue, &color_tex, &save_dir.join(save_name));
+            rgba
+        };
+
+        let mean_diff = |a: &[u8], b: &[u8]| -> f64 {
+            let mut sum = 0u64;
+            let n = a.len() / 4;
+            for i in 0..n {
+                for c in 0..3 {
+                    sum += a[i * 4 + c].abs_diff(b[i * 4 + c]) as u64;
+                }
+            }
+            sum as f64 / (n as f64 * 3.0)
+        };
+        let mean_luma = |a: &[u8]| -> f64 {
+            let mut sum = 0.0f64;
+            let n = a.len() / 4;
+            for i in 0..n {
+                sum += 0.299 * a[i * 4] as f64 + 0.587 * a[i * 4 + 1] as f64 + 0.114 * a[i * 4 + 2] as f64;
+            }
+            sum / n as f64
+        };
+
+        let rt_all = crate::settings::RayTracingConfig { gi: true, shadows: true, reflections: true };
+        let rt_off = crate::settings::RayTracingConfig::OFF;
+
+        // 1. Intro_10 outdoor scene: Classic 2003 vs Original 2003 + RT-only vs Full Remastered + RT
+        {
+            let level = r3_data::level::Level::load(&dir, "Intro_10").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            let chars = r3_data::level::character::Characters::read(&level).unwrap();
+            let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+            let world = r3_sim::World::new(&level, ai, &chars);
+            let is_rayman = |at| level.scene.nodes.iter().any(|n| n.at == at && n.title().eq_ignore_ascii_case("rayman"));
+            let cam = if let Some((_, t)) = level.header.fix_character_placements.iter().find(|(at, _)| is_rayman(*at)) {
+                let pos = Vec3::from(t.position());
+                let facing = -Vec3::new(t.columns[1][0], t.columns[1][1], 0.0).normalize_or(Vec3::X);
+                crate::render::FlyCamera::looking_at(
+                    pos - facing * 8.0 + Vec3::Z * 3.8,
+                    pos + facing * 12.0 + Vec3::Z * 1.2,
+                )
+            } else {
+                crate::render::FlyCamera::new(Vec3::ZERO, 0.0, 0.0)
+            };
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames_and_lamps(&sectors, &data.flames, &data.hanging_lamps);
+            data.characters = crate::render::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+            data.world = Some(world);
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+
+            renderer.set_ray_tracing(rt_off);
+            scene.set_features(&device, &queue, &mut renderer, crate::settings::RenderFeatures::CLASSIC);
+            scene.set_shadows(true);
+            scene.set_lights(&queue, true, 0);
+            renderer.cancel_era_transition();
+            let px_classic = render_and_read(&mut renderer, &mut scene, &cam, 4, "intro10_01_classic2003.png");
+
+            renderer.set_ray_tracing(rt_all);
+            scene.set_features(&device, &queue, &mut renderer, crate::settings::RenderFeatures::CLASSIC);
+            scene.set_shadows(true);
+            scene.set_lights(&queue, true, 6);
+            renderer.cancel_era_transition();
+            let px_rt_only = render_and_read(&mut renderer, &mut scene, &cam, 10, "intro10_02_orig2003_rt_only.png");
+
+            renderer.set_ray_tracing(rt_all);
+            scene.set_features(&device, &queue, &mut renderer, crate::settings::RenderFeatures::ALL);
+            scene.set_shadows(true);
+            scene.set_lights(&queue, true, 6);
+            renderer.cancel_era_transition();
+            let px_full_rt = render_and_read(&mut renderer, &mut scene, &cam, 10, "intro10_03_remastered_rt.png");
+
+            let d_rt_vs_classic = mean_diff(&px_classic, &px_rt_only);
+            let d_full_vs_rt_only = mean_diff(&px_rt_only, &px_full_rt);
+            eprintln!(
+                "[MODULAR] Intro_10 luma: classic={:.1}, orig+RT={:.1}, full+RT={:.1} | diff(classic,orig+RT)={:.2}, diff(orig+RT,full+RT)={:.2}",
+                mean_luma(&px_classic),
+                mean_luma(&px_rt_only),
+                mean_luma(&px_full_rt),
+                d_rt_vs_classic,
+                d_full_vs_rt_only
+            );
+            assert!(mean_luma(&px_rt_only) > 15.0, "Intro_10 orig+RT must not render black");
+            assert!(d_rt_vs_classic > 3.0, "Intro_10 orig+RT must visibly differ from Classic 2003 (got {d_rt_vs_classic:.2})");
+            assert!(d_full_vs_rt_only > 3.0, "Intro_10 Full Remastered+RT must visibly differ from orig+RT (got {d_full_vs_rt_only:.2})");
+        }
+
+        // 2. Swamp_50 indoor mansion hall: Classic 2003 vs Original 2003 + RT-only vs Full Remastered + RT
+        {
+            let level = r3_data::level::Level::load(&dir, "Swamp_50").unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+            let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+            data.environment = Environment::new(&sectors);
+            data.lights = LevelLights::new_with_flames_and_lamps(&sectors, &data.flames, &data.hanging_lamps);
+            let cam = crate::render::FlyCamera::new(Vec3::new(-10.3, -23.8, -9.3), 163.0f32.to_radians(), -1.0f32.to_radians());
+            let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+            scene.set_character_ai(false);
+
+            renderer.set_ray_tracing(rt_off);
+            scene.set_features(&device, &queue, &mut renderer, crate::settings::RenderFeatures::CLASSIC);
+            scene.set_shadows(true);
+            scene.set_lights(&queue, true, 0);
+            renderer.cancel_era_transition();
+            let px_classic = render_and_read(&mut renderer, &mut scene, &cam, 4, "swamp50_01_classic2003.png");
+
+            renderer.set_ray_tracing(rt_all);
+            scene.set_features(&device, &queue, &mut renderer, crate::settings::RenderFeatures::CLASSIC);
+            scene.set_shadows(true);
+            scene.set_lights(&queue, true, 6);
+            renderer.cancel_era_transition();
+            let px_rt_only = render_and_read(&mut renderer, &mut scene, &cam, 10, "swamp50_02_orig2003_rt_only.png");
+
+            renderer.set_ray_tracing(rt_all);
+            scene.set_features(&device, &queue, &mut renderer, crate::settings::RenderFeatures::ALL);
+            scene.set_shadows(true);
+            scene.set_lights(&queue, true, 6);
+            renderer.cancel_era_transition();
+            let px_full_rt = render_and_read(&mut renderer, &mut scene, &cam, 10, "swamp50_03_remastered_rt.png");
+
+            let d_rt_vs_classic = mean_diff(&px_classic, &px_rt_only);
+            let d_full_vs_rt_only = mean_diff(&px_rt_only, &px_full_rt);
+            eprintln!(
+                "[MODULAR] Swamp_50 luma: classic={:.1}, orig+RT={:.1}, full+RT={:.1} | diff(classic,orig+RT)={:.2}, diff(orig+RT,full+RT)={:.2}",
+                mean_luma(&px_classic),
+                mean_luma(&px_rt_only),
+                mean_luma(&px_full_rt),
+                d_rt_vs_classic,
+                d_full_vs_rt_only
+            );
+            assert!(mean_luma(&px_rt_only) > 10.0, "Swamp_50 orig+RT must not render black");
+            assert!(d_rt_vs_classic > 3.0, "Swamp_50 orig+RT must visibly differ from Classic 2003 (got {d_rt_vs_classic:.2})");
+            assert!(d_full_vs_rt_only > 3.0, "Swamp_50 Full Remastered+RT must visibly differ from orig+RT (got {d_full_vs_rt_only:.2})");
         }
     }
 }

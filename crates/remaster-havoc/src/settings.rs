@@ -504,7 +504,7 @@ impl Default for AudioSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "DisplayRaw")]
 pub struct Display {
     pub fullscreen: bool,
     pub vsync: bool,
@@ -512,10 +512,9 @@ pub struct Display {
     pub ui_scale: f32,
     /// UI color theme (`system`, `light`, or `dark`). `system` follows OS dark mode
     /// and defaults to Light when the OS does not specify a dark preference.
-    #[serde(default)]
     pub theme: ThemeMode,
     /// Classic 2003 graphics preset: switches off all modern shaders,
-    /// dynamic point lights, character shadow maps, tessellation, and post-FX
+    /// models, textures, ray tracing, dynamic point light shadows, and post-FX
     /// at once (toggled anytime in-game with `F1`) without forgetting the
     /// individual modern preferences below.
     pub classic_graphics: bool,
@@ -523,15 +522,24 @@ pub struct Display {
     /// 2003 Rayman 3 HUD whenever Classic 2003 graphics are active and the
     /// Remastered HUD otherwise; `Classic` keeps the 2003 HUD even with
     /// Remastered graphics.
-    #[serde(default)]
     pub hud_style: HudStyle,
-    /// Modern looks for the materials listed in `materials.toml` (water, plants and cloth in the wind);
-    /// off draws every material as the original did.
-    pub modern_materials: bool,
-    /// Use redesigned high-detail 3D models (Shock Rocket, powerup conserve cans,
-    /// faceted gems, and custom `rework/meshes/` overrides) when Remastered graphics
-    /// are active; off keeps the original 2003 meshes with modern lighting/materials.
+    /// Modern models: adds reworked 3D props, weapons, powerup cans, Shock Rocket,
+    /// faceted gems, vehicles, and custom `rework/meshes/` overrides; characters stay the same.
     pub updated_models: bool,
+    /// Updated textures: replaces select textures (cobwebs, metals, character/prop PBR)
+    /// and enhances original textures with extra surface detail, bump/POM, micro-grain,
+    /// wetness, and sparkle.
+    pub updated_textures: bool,
+    /// Modern water & glass: refractive animated water, ocean waves, ripples,
+    /// planar mirrors, glass, crystals, and soap/arcane bubbles.
+    pub modern_water_glass: bool,
+    /// Modern foliage & cloth: 3D grass/moss shells, scattered plants & pebbles,
+    /// wind-swaying trees, cloth physics, and snow/sand footprints.
+    pub modern_foliage_cloth: bool,
+    /// Modern effects & atmosphere: 3D volumetric flames & smoke, god rays, lens flares,
+    /// heat haze, 3D vortex cyclone, refraction shockwaves, rain, atmospheric particles,
+    /// and HDR bloom.
+    pub modern_vfx: bool,
     /// Small ripples now and then on modern water, as from insects or drips.
     pub ambient_ripples: bool,
     /// Characters cast shadows on the level.
@@ -554,18 +562,121 @@ pub struct Display {
     pub quality: GraphicsQuality,
     /// Internal render resolution scale (`0.50..=1.00`, used when DLSS is off/unavailable).
     pub render_scale: f32,
-    /// Experimental Ray Tracing: replaces baked ambient/hemisphere lighting with full
-    /// real-time ray-traced multi-bounce Global Illumination (`F4` live toggle).
-    #[serde(default, alias = "experimental_gi")]
+    /// Modern lighting (Ray Tracing master switch): enables real-time ray-traced
+    /// global illumination, shadows, and reflections — even with original 2003
+    /// textures, models, and environment. Heavy on performance.
+    pub modern_lighting: bool,
+    /// Real-time ray-traced multi-bounce Global Illumination (`F4` live toggle).
     pub rt_gi: bool,
-    /// Experimental Ray Tracing: real-time ray-traced soft sun & local torch shadows
-    /// across static level geometry, bridges, arches, foliage, and characters.
-    #[serde(default)]
+    /// Real-time ray-traced soft sun & local torch shadows across world and characters.
     pub rt_shadows: bool,
-    /// Experimental Ray Tracing: hybrid screen-space + world-space ray-traced reflections
-    /// on polished stone, marble, wet surfaces, ice, metal, and puddles at any angle.
-    #[serde(default)]
+    /// Hybrid screen-space + world-space ray-traced reflections at any angle.
     pub rt_reflections: bool,
+}
+
+/// Backward-compatible TOML deserializer for [`Display`] that seamlessly migrates
+/// legacy `modern_materials` and `experimental_gi` / standalone `rt_*` settings.
+#[derive(Deserialize)]
+#[serde(default)]
+struct DisplayRaw {
+    fullscreen: bool,
+    vsync: bool,
+    ui_scale: f32,
+    theme: ThemeMode,
+    classic_graphics: bool,
+    hud_style: HudStyle,
+    modern_materials: Option<bool>,
+    updated_models: bool,
+    updated_textures: Option<bool>,
+    modern_water_glass: Option<bool>,
+    modern_foliage_cloth: Option<bool>,
+    modern_vfx: Option<bool>,
+    ambient_ripples: bool,
+    character_shadows: bool,
+    dynamic_lights: bool,
+    light_shadows: LightShadows,
+    character_ai: bool,
+    show_fps: bool,
+    dlss: DlssMode,
+    fov_deg: f32,
+    fps_cap: FpsCap,
+    quality: GraphicsQuality,
+    render_scale: f32,
+    modern_lighting: Option<bool>,
+    #[serde(alias = "experimental_gi")]
+    rt_gi: bool,
+    rt_shadows: bool,
+    rt_reflections: bool,
+}
+
+impl Default for DisplayRaw {
+    fn default() -> Self {
+        let d = Display::default();
+        Self {
+            fullscreen: d.fullscreen,
+            vsync: d.vsync,
+            ui_scale: d.ui_scale,
+            theme: d.theme,
+            classic_graphics: d.classic_graphics,
+            hud_style: d.hud_style,
+            modern_materials: None,
+            updated_models: d.updated_models,
+            updated_textures: None,
+            modern_water_glass: None,
+            modern_foliage_cloth: None,
+            modern_vfx: None,
+            ambient_ripples: d.ambient_ripples,
+            character_shadows: d.character_shadows,
+            dynamic_lights: d.dynamic_lights,
+            light_shadows: d.light_shadows,
+            character_ai: d.character_ai,
+            show_fps: d.show_fps,
+            dlss: d.dlss,
+            fov_deg: d.fov_deg,
+            fps_cap: d.fps_cap,
+            quality: d.quality,
+            render_scale: d.render_scale,
+            modern_lighting: None,
+            rt_gi: d.rt_gi,
+            rt_shadows: d.rt_shadows,
+            rt_reflections: d.rt_reflections,
+        }
+    }
+}
+
+impl From<DisplayRaw> for Display {
+    fn from(raw: DisplayRaw) -> Self {
+        let legacy_mm = raw.modern_materials.unwrap_or(true);
+        let any_rt = raw.rt_gi || raw.rt_shadows || raw.rt_reflections;
+        Self {
+            fullscreen: raw.fullscreen,
+            vsync: raw.vsync,
+            ui_scale: raw.ui_scale,
+            theme: raw.theme,
+            classic_graphics: raw.classic_graphics,
+            hud_style: raw.hud_style,
+            updated_models: raw.updated_models,
+            updated_textures: raw.updated_textures.unwrap_or(legacy_mm),
+            modern_water_glass: raw.modern_water_glass.unwrap_or(legacy_mm),
+            modern_foliage_cloth: raw.modern_foliage_cloth.unwrap_or(legacy_mm),
+            modern_vfx: raw.modern_vfx.unwrap_or(legacy_mm),
+            ambient_ripples: raw.ambient_ripples,
+            character_shadows: raw.character_shadows,
+            dynamic_lights: raw.dynamic_lights,
+            light_shadows: raw.light_shadows,
+            character_ai: raw.character_ai,
+            show_fps: raw.show_fps,
+            dlss: raw.dlss,
+            fov_deg: raw.fov_deg,
+            fps_cap: raw.fps_cap,
+            quality: raw.quality,
+            render_scale: raw.render_scale,
+            modern_lighting: raw.modern_lighting.unwrap_or(any_rt),
+            rt_gi: raw.rt_gi,
+            rt_shadows: raw.rt_shadows,
+            rt_reflections: raw.rt_reflections,
+        }
+    }
 }
 
 /// User interface color theme mode for menus and dialogs.
@@ -602,6 +713,53 @@ impl ThemeMode {
 }
 
 /// Active per-feature experimental Ray Tracing toggles (all off in Classic 2003 mode).
+/// Active modular modern rendering feature flags resolved from [`Display`]
+/// (all forced `false` in Classic 2003 mode). Each pillar is completely independent
+/// so players can mix original 2003 textures/environment with Modern lighting (RT),
+/// Modern models, Modern water & glass, etc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RenderFeatures {
+    /// Reworked 3D props, weapons, powerups, gems, vehicles, and fur (characters stay original).
+    pub modern_models: bool,
+    /// Replaced/procedural textures (cobwebs, metals, character/prop PBR) + POM, bump,
+    /// micro-grain, wetness, and snow sparkle.
+    pub updated_textures: bool,
+    /// Refractive animated water, ocean waves, ripples, planar mirrors, glass, crystals, and bubbles.
+    pub modern_water_glass: bool,
+    /// 3D grass/moss shells, scattered plants & pebbles, wind sway, cloth physics, and footprints.
+    pub modern_foliage_cloth: bool,
+    /// Volumetric flames/smoke, god rays, lens flares, heat haze, 3D vortex, shockwaves,
+    /// rain, atmospheric particles, and HDR bloom.
+    pub modern_vfx: bool,
+}
+
+impl RenderFeatures {
+    pub const CLASSIC: Self = Self {
+        modern_models: false,
+        updated_textures: false,
+        modern_water_glass: false,
+        modern_foliage_cloth: false,
+        modern_vfx: false,
+    };
+
+    pub const ALL: Self = Self {
+        modern_models: true,
+        updated_textures: true,
+        modern_water_glass: true,
+        modern_foliage_cloth: true,
+        modern_vfx: true,
+    };
+
+    pub const fn any(self) -> bool {
+        self.modern_models
+            || self.updated_textures
+            || self.modern_water_glass
+            || self.modern_foliage_cloth
+            || self.modern_vfx
+    }
+}
+
+/// Active Modern Lighting (Ray Tracing) feature toggles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RayTracingConfig {
     pub gi: bool,
@@ -866,14 +1024,36 @@ impl Default for Settings {
 }
 
 impl Display {
-    /// Whether modern shaders, water, grass shells, tessellation, and post-FX are active.
-    pub fn effective_modern(&self) -> bool {
-        !self.classic_graphics && self.modern_materials
+    /// Active independent visual feature toggles (all off when Classic 2003 Graphics is enabled).
+    pub fn effective_features(&self) -> RenderFeatures {
+        if self.classic_graphics {
+            RenderFeatures::CLASSIC
+        } else {
+            RenderFeatures {
+                modern_models: self.updated_models,
+                updated_textures: self.updated_textures,
+                modern_water_glass: self.modern_water_glass,
+                modern_foliage_cloth: self.modern_foliage_cloth,
+                modern_vfx: self.modern_vfx,
+            }
+        }
     }
 
-    /// Whether redesigned built-in & custom `.obj` models are active (requires Remastered mode).
+    /// Whether the modern HDR rendering pipeline (any visual upgrade OR Modern lighting RT)
+    /// is active. Allows Ray Tracing to run cleanly even on 100% original 2003 textures,
+    /// models, and environment!
+    pub fn effective_modern(&self) -> bool {
+        !self.classic_graphics && (self.effective_features().any() || self.effective_ray_tracing().any())
+    }
+
+    /// Whether redesigned built-in & custom `.obj` models are active.
     pub fn effective_updated_models(&self) -> bool {
-        !self.classic_graphics && self.updated_models
+        self.effective_features().modern_models
+    }
+
+    /// Whether ambient ripples are active on modern water surfaces.
+    pub fn effective_ambient_ripples(&self) -> bool {
+        self.effective_features().modern_water_glass && self.ambient_ripples
     }
 
     /// Whether real-time character drop shadows are active.
@@ -908,9 +1088,10 @@ impl Display {
         }
     }
 
-    /// Effective Experimental Ray Tracing toggles (all disabled automatically in Classic 2003 mode).
+    /// Effective Modern Lighting (Ray Tracing) toggles — independent of `updated_textures`,
+    /// `updated_models`, and environment toggles, disabled only in Classic 2003 mode (`F1`).
     pub fn effective_ray_tracing(&self) -> RayTracingConfig {
-        if self.effective_modern() {
+        if !self.classic_graphics && self.modern_lighting {
             RayTracingConfig {
                 gi: self.rt_gi,
                 shadows: self.rt_shadows,
@@ -918,6 +1099,17 @@ impl Display {
             }
         } else {
             RayTracingConfig::OFF
+        }
+    }
+
+    /// Toggles the master Modern Lighting (Ray Tracing) switch. Enabling it for the first time
+    /// when all sub-toggles are off automatically activates RT GI, RT Shadows, and RT Reflections.
+    pub fn set_modern_lighting(&mut self, on: bool) {
+        self.modern_lighting = on;
+        if on && !self.rt_gi && !self.rt_shadows && !self.rt_reflections {
+            self.rt_gi = true;
+            self.rt_shadows = true;
+            self.rt_reflections = true;
         }
     }
 }
@@ -931,8 +1123,11 @@ impl Default for Display {
             theme: ThemeMode::default(),
             classic_graphics: false,
             hud_style: HudStyle::Auto,
-            modern_materials: true,
             updated_models: true,
+            updated_textures: true,
+            modern_water_glass: true,
+            modern_foliage_cloth: true,
+            modern_vfx: true,
             ambient_ripples: true,
             character_shadows: true,
             dynamic_lights: true,
@@ -944,6 +1139,7 @@ impl Default for Display {
             fps_cap: FpsCap::default(),
             quality: GraphicsQuality::default(),
             render_scale: 1.0,
+            modern_lighting: false,
             rt_gi: false,
             rt_shadows: false,
             rt_reflections: false,
@@ -1126,6 +1322,7 @@ rumble_strength = 0.50
         assert_eq!(parsed.display.dlss, DlssMode::UltraPerformance);
         assert!((parsed.display.render_scale - 0.85).abs() < 1e-4);
         assert_eq!(parsed.display.light_shadows, LightShadows::Many);
+        assert!(parsed.display.modern_lighting);
         assert!(parsed.display.rt_gi && parsed.display.rt_shadows && !parsed.display.rt_reflections);
         assert!((parsed.audio.master - 0.75).abs() < 1e-4);
         assert!((parsed.mouse.sensitivity - 1.5).abs() < 1e-4);
@@ -1216,7 +1413,10 @@ dlss = "dlaa"
 "#;
         let parsed: Settings = toml::from_str(raw).expect("old settings.toml with surface_relief must still parse");
         assert!(parsed.display.fullscreen);
-        assert!(parsed.display.modern_materials);
+        assert!(parsed.display.updated_textures);
+        assert!(parsed.display.modern_water_glass);
+        assert!(parsed.display.modern_foliage_cloth);
+        assert!(parsed.display.modern_vfx);
         assert_eq!(parsed.display.dlss, DlssMode::Dlaa);
         assert_eq!(parsed.display.fov_deg, 65.0);
         assert_eq!(parsed.display.quality, GraphicsQuality::High);
@@ -1236,14 +1436,28 @@ dlss = "dlaa"
         s.display.fov_deg = 85.0;
         s.display.fps_cap = FpsCap::Fps144;
         s.display.render_scale = 0.75;
-        s.display.rt_gi = true;
-        s.display.rt_shadows = true;
-        s.display.rt_reflections = true;
+        s.display.set_modern_lighting(true);
         let rt_on = s.display.effective_ray_tracing();
         assert!(rt_on.gi && rt_on.shadows && rt_on.reflections && rt_on.any());
-        s.display.modern_materials = false;
+        // Original 2003 textures, models, and environment + Modern lighting (RT) ONLY must stay active!
+        s.display.updated_models = false;
+        s.display.updated_textures = false;
+        s.display.modern_water_glass = false;
+        s.display.modern_foliage_cloth = false;
+        s.display.modern_vfx = false;
+        assert!(!s.display.effective_features().any());
+        assert!(s.display.effective_ray_tracing().any());
+        assert!(s.display.effective_modern());
+        // Classic 2003 F1 preset overrides everything cleanly without losing preferences.
+        s.display.classic_graphics = true;
         assert!(!s.display.effective_ray_tracing().any());
-        s.display.modern_materials = true;
+        assert!(!s.display.effective_modern());
+        s.display.classic_graphics = false;
+        s.display.updated_models = true;
+        s.display.updated_textures = true;
+        s.display.modern_water_glass = true;
+        s.display.modern_foliage_cloth = true;
+        s.display.modern_vfx = true;
         GraphicsQuality::Low.apply_to(&mut s.display);
         assert_eq!(s.display.light_shadows, LightShadows::Off);
         assert!(!s.display.ambient_ripples);

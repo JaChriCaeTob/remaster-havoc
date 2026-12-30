@@ -1157,72 +1157,85 @@ fn shade_diamond_glass(in: VertexOut, view: vec3<f32>, dist: f32, n_geo: vec3<f3
     return vec4<f32>(rgb, 1.0);
 }
 
-// Mode 6 (`material.water2.x >= 5.5 && < 6.5`) — Expanding 3D Refractive Blast Shockwave:
-// - Strong radial screen-space optical blast lensing + chromatic RGB dispersion along
-//   the expanding spherical Mach shell (`scene_bg` refracts arena, snipers, Reflux & fireballs)
-// - Animated thermal-wake turbulence & secondary trailing pressure ripple
-// - Blazing incandescent HDR shock crest + scorching ground-contact Mach ring (triggers bloom)
-// - Dissolves seamlessly into pure unrefracted `scene_bg` as `in.color.a -> 0`
+// Mode 6 (`material.water2.x >= 5.5 && < 6.5`) — Pure Colorless Exaggerated Edge-Refraction
+// Blast Shockwave (Stage 3 `level post-blend refract`, `ALPHA_BLENDING`, `depth_write = false`):
+// - ZERO color tint, ZERO chromatic RGB dispersion, ZERO iridescence, ZERO glowing colored rim!
+// - 100% invisible calm interior (`r_proj < 0.62`) + smoothly feathered outer silhouette
+//   (`r_proj -> 1.0`) so ZERO geometric sphere border ever shows.
+// - Visible STRICTLY as a taut, razor-circular advancing refraction front where compressed
+//   air bends background light dramatically around the edge (Interstellar-style optical lensing)!
 fn shade_shockwave(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
     let t = camera.time.x;
     let prog = clamp(in.uv0.x, 0.0, 1.0);
     let fade = clamp(in.color.a, 0.0, 1.0);
-    let tint = in.color.rgb;
-    let screen_uv = in.clip.xy * pass_data.screen.zw;
-    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
-    if (fade <= 0.002) {
-        return vec4<f32>(raw_bg, 1.0);
+    if (fade <= 0.003) {
+        discard;
     }
 
     let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
-    let crest = pow(1.0 - ndv, 1.85);
-    let razor = pow(1.0 - ndv, 4.2);
-    // Secondary concentric pressure harmonic racing behind the primary shock front
-    let ripple_wave = 0.5 + 0.5 * sin(ndv * 16.0 - prog * 18.0 + sin(in.world.x * 0.35 + in.world.y * 0.35) * 1.4);
-    let turb_a = sin(in.world.x * 0.65 - in.world.y * 0.55 + t * 11.0);
-    let turb_b = cos(in.world.y * 0.70 + in.world.z * 0.85 - t * 9.5);
+    // Exact screen-space projected radius across the spherical shell (0 = center, 1 = outer rim)
+    let r_proj = sqrt(max(1.0 - ndv * ndv, 0.0));
 
-    // Screen-space radial blast-wave lensing: strong clear-air pressure refraction
-    // with subtle chromatic edge dispersion so the scene visibly warps through the wave.
-    let refr_dir = refract(-view, n_smooth, 1.0 / 1.56);
-    let bend = refr_dir + view;
-    let bend_screen = vec2<f32>(
-        dot(bend, pass_data.view_right.xyz),
-        -dot(bend, pass_data.view_up.xyz),
+    // Tight hollow travelling shock shell: 100% calm invisible interior all the way out to
+    // `r_proj = 0.62`, smoothly feathered outer limb (`r_proj -> 1.0`) with ZERO hard rim.
+    let inner_feather = smoothstep(0.62, 0.72, r_proj);
+    let outer_feather = smoothstep(1.0, 0.945, r_proj);
+    let shell_support = inner_feather * outer_feather;
+    if (shell_support <= 0.002) {
+        discard;
+    }
+
+    // Exact 2D screen-space outward radial vector around the spherical shock front
+    let radial_raw = vec2<f32>(
+        dot(n_smooth, pass_data.view_right.xyz),
+        -dot(n_smooth, pass_data.view_up.xyz),
     );
-    let turb_offset = vec2<f32>(turb_a, turb_b) * (0.0062 * (1.0 - prog * 0.45));
+    let radial_len = length(radial_raw);
+    if (radial_len <= 1e-4) {
+        discard;
+    }
+    let radial_dir = radial_raw / radial_len;
+    let angle = atan2(radial_dir.y, radial_dir.x);
+    // Keep optical lensing perfectly circular regardless of viewport aspect ratio
+    let aspect_uv = vec2<f32>(pass_data.screen.y * pass_data.screen.z, 1.0);
+
+    // Whisper-subtle high-frequency thermal micro-shimmer (keeps the shock front taut & circular,
+    // never wobbly like water!)
+    let micro_shimmer = (sin(angle * 11.0 + t * 14.0 - prog * 8.0) * 0.6
+                       + cos(angle * 19.0 - t * 18.0) * 0.4) * 0.0025 * (1.0 - prog * 0.5);
+    let r_w = clamp(r_proj + micro_shimmer, 0.0, 1.0);
+
+    // Crisp bipolar Friedlander N-wave lensing profile concentrated tightly at the advancing edge:
+    // - Razor-taut leading compression ridge (`r_w ~ 0.905`) bends background geometry outward into
+    //   a bold circular Einstein-ring warp right along the advancing shock front
+    // - Tight trailing rarefaction trough (`r_w ~ 0.795`) snaps light cleanly inward right behind
+    //   the ridge, creating an unmistakable crisp optical lensing ring with a 100% calm center!
+    let crest_pos = mix(0.895, 0.918, prog);
+    let crest_w = mix(0.044, 0.030, prog);
+    let lead_crest = exp(-pow((r_w - crest_pos) / crest_w, 2.0));
+    let rare_trough = -0.52 * exp(-pow((r_w - (crest_pos - 0.105)) / (crest_w * 1.32), 2.0));
+    let n_wave = (lead_crest + rare_trough) * outer_feather * inner_feather;
+
+    // Exaggerated pure achromatic radial optical deflection (ZERO color, ZERO chromatic dispersion!)
     let strength = max(material.crystal.x, 0.5) * fade;
-    let dist_scale = clamp(0.34 / clamp(dist * 0.055, 0.45, 4.0), 0.028, 0.175);
-    let wave_profile = (0.45 + 2.35 * crest + 0.55 * ripple_wave * (1.0 - crest)) * strength;
-    let offset = bend_screen * dist_scale * wave_profile + turb_offset * strength;
-    let disp = clamp(material.crystal.y, 0.08, 1.0) * (0.32 + 0.68 * crest);
+    let dist_scale = clamp(0.088 / clamp(dist * 0.052, 0.60, 2.8), 0.028, 0.088);
+    let raw_offset = -radial_dir * (n_wave * dist_scale * strength) * aspect_uv;
+    let off_len = length(raw_offset);
+    let max_off = 0.095;
+    let offset = select(raw_offset, raw_offset * (max_off / max(off_len, 1e-6)), off_len > max_off);
 
-    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
-    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
-    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
-    let refracted_bg = vec3<f32>(
-        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
-        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
-        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
-    );
+    // Single pure achromatic scene lookup: NO RGB dispersion, NO color tint, NO glow!
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let uv_refr = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted_bg = textureSampleLevel(scene_bg, linear_clamp, uv_refr, 0.0).rgb;
 
-    // Subtle Mach stem condensation ring along the detonation plane (`base_z = in.uv1.x`)
-    let dz_floor = abs(in.world.z - in.uv1.x);
-    let ground_stem = exp(-dz_floor * dz_floor * 0.48) * (0.45 + 0.45 * (1.0 - prog));
-
-    // Mostly clear, high-transparency pressure rim with only a delicate desaturated glint
-    let hot_core = mix(vec3<f32>(1.0, 0.99, 0.96), tint, 0.14);
-    let prism_fringe = bubble_iridescence(520.0 + (1.0 - ndv) * 440.0 + turb_a * 80.0);
-    let flash_boost = 1.0 + 0.55 * pow(1.0 - prog, 2.2);
-    let crest_glow = (tint * (crest * 0.18 + ripple_wave * 0.06 * (1.0 - prog))
-        + hot_core * (razor * 0.62 + ground_stem * 0.24)
-        + prism_fringe * (razor * 0.16)) * fade * flash_boost;
-
-    let lens_mask = clamp(fade * (0.28 + 0.72 * pow(1.0 - ndv, 1.35) + ground_stem * 0.25), 0.0, 1.0);
-    let body = refracted_bg * mix(vec3<f32>(1.0), mix(vec3<f32>(1.0), tint, 0.07), crest * fade);
-    var rgb = mix(raw_bg, body, lens_mask) + crest_glow;
-    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * lens_mask * 0.35);
-    return vec4<f32>(rgb, 1.0);
+    // Crisp single-image edge blend: alpha reaches 1.0 well before peak deflection (ZERO ghosting),
+    // then feathers smoothly to 0 at the inner and outer boundaries where deflection vanishes!
+    let alpha = smoothstep(0.0, 0.14, shell_support) * smoothstep(0.0, 0.08, fade);
+    if (alpha <= 0.003) {
+        discard;
+    }
+    return vec4<f32>(refracted_bg, alpha);
 }
 
 // Helper: crisp 2D hexagonal forcefield grid returning `x = distance to nearest hex edge`,
@@ -1545,13 +1558,11 @@ fn shade_ice_bubble(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f3
 
 // =============================================================================
 // Mode 2C (`water2.x == 2.0 && crystal.y <= -1.5`) — Blunderbuss Incandescent
-// Plasma Core (Bay #33 Stage 1 inner slug, refracted by Stage 2 DopplerCone!)
+// Plasma Core (Bay #33, rendered at end of `level blended` with `ALPHA_BLENDING`,
+// AFTER Stage-2 glass floors and BEFORE Stage-3 `DopplerCone` captures `scene_bg`!)
 // =============================================================================
 fn shade_plasma_core(in: VertexOut, view: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
     let t = camera.time.x;
-    let screen_uv = in.clip.xy * pass_data.screen.zw;
-    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
-
     let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
     let axial = clamp(in.uv0.x, 0.0, 1.0); // 0 = supersonic nose, 1 = tail tip
 
@@ -1575,35 +1586,42 @@ fn shade_plasma_core(in: VertexOut, view: vec3<f32>, n_smooth: vec3<f32>) -> vec
     let filament = (0.45 + 0.55 * swirl) * pow(1.0 - ndv, 1.45) * (1.0 - axial * 0.35);
 
     let mask = clamp((pow(ndv, 0.55) * 0.90 + filament * 0.45) * (1.0 - smoothstep(0.84, 1.0, axial)), 0.0, 1.0);
+    let alpha = clamp(mask * 0.68, 0.0, 0.94);
+    if (alpha <= 0.003) {
+        discard;
+    }
     let emission = (body_col * (0.95 + 0.85 * core_heat) + vec3<f32>(1.65, 1.52, 1.25) * pow(core_heat, 2.2) + amber_col * filament * 0.85) * pulse;
-    var rgb = mix(raw_bg, raw_bg * 0.32 + emission, mask);
-    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * mask * 0.35);
-    return vec4<f32>(rgb, 1.0);
+    var rgb = (emission * mask) / max(alpha, 1e-4);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * 0.35);
+    return vec4<f32>(rgb, alpha);
 }
 
-// Stage 1 compact softly-feathered incandescent plasma nose aura (`crystal.y in (-2.5..-2.05)`),
-// rendered BEFORE Stage 2's Doppler Mach cone so the Mach cone refracts cleanly over it with ZERO seam!
+// Softly-feathered incandescent plasma nose aura (`crystal.y in (-2.5..-2.05)`),
+// rendered at end of `level blended` with `ALPHA_BLENDING` right alongside `CorePlasma`
+// so Stage-3's `DopplerCone` refracts both glowing plasma AND Stage-2 glass floors cleanly!
 fn shade_plasma_nose_aura(in: VertexOut, view: vec3<f32>, n_smooth: vec3<f32>) -> vec4<f32> {
     let t = camera.time.x;
-    let screen_uv = in.clip.xy * pass_data.screen.zw;
-    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
     let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
     let edge_soft = pow(ndv, 1.75);
+    let alpha = clamp(edge_soft * 0.22, 0.0, 0.38);
+    if (alpha <= 0.003) {
+        discard;
+    }
     let pulse = 0.90 + 0.10 * sin(t * 22.0);
     let core_glow = mix(vec3<f32>(0.65, 0.96, 1.55), vec3<f32>(1.65, 1.48, 1.08), pow(ndv, 0.75)) * (edge_soft * 1.05 * pulse);
-    var rgb = raw_bg + core_glow;
-    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * edge_soft * 0.25);
-    return vec4<f32>(rgb, 1.0);
+    var rgb = core_glow / max(alpha, 1e-4);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * 0.25);
+    return vec4<f32>(rgb, alpha);
 }
 
 // =============================================================================
 // Mode 6B (`water2.x == 6.0 && crystal.x < -1.5`) — Hoodmonger Blunderbuss
 // Smoothly Fading Doppler Mach Cone & 4 Fast-Streaking Expanding Shock Rings (Bay #33)
+// Stage 3 `ALPHA_BLENDING` pass reading complete post-glass + post-blended `scene_bg`!
 // =============================================================================
 fn shade_doppler_shot(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
     let t = camera.time.x;
     let screen_uv = in.clip.xy * pass_data.screen.zw;
-    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
 
     let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
     let om = 1.0 - ndv;
@@ -1683,8 +1701,21 @@ fn shade_doppler_shot(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
     ring_lens_sum *= ring_end_guard;
     ring_glow_rgb *= ring_end_guard * (0.26 + 0.74 * smoothstep(0.0, 0.14, ndv));
 
-    // Smooth curved optical screen-space lensing (modulated strictly by cone_fade + ring_lens_sum -> EXACT 0 at tail!)
+    // Sleek translucent fading bow-shock sheath + punchy fast-streaking Doppler shock rings!
     let cone_rim = pow(om, 1.95);
+    let bow_hot = exp(-axial * axial * 34.0) * 1.10;
+    let cone_glow = (cone_col * (cone_rim * 0.34 + 0.08)
+                   + vec3<f32>(0.82, 0.96, 1.48) * bow_hot
+                   + prism_irid * (pow(om, 3.2) * 0.20)) * cone_fade;
+    let glow = cone_glow + ring_glow_rgb;
+    let blend_w = clamp(cone_fade * (0.14 + 0.52 * cone_rim) + clamp(ring_crest_sum * 0.85 + ring_streak_sum * 0.42, 0.0, 0.92), 0.0, 0.92);
+    let glow_a = clamp(max(glow.r, max(glow.g, glow.b)) * 0.20, 0.0, 0.24);
+    let out_alpha = clamp(max(blend_w, glow_a), 0.0, 0.94);
+    if (out_alpha <= 0.003) {
+        discard;
+    }
+
+    // Smooth curved optical screen-space lensing (modulated strictly by cone_fade + ring_lens_sum -> EXACT 0 at tail!)
     let total_lens = cone_fade * (0.18 + 0.88 * cone_rim) + ring_lens_sum * (0.95 + 1.45 * pow(om, 1.15));
     let wave_nudge = vec2<f32>(pass_data.view_right.y, -pass_data.view_up.y) * (ring_slope_sum * 0.015);
     let offset = bend_screen * (dist_scale * total_lens) + wave_nudge;
@@ -1699,18 +1730,12 @@ fn shade_doppler_shot(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
         textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
     );
 
-    // Sleek translucent fading bow-shock sheath + punchy fast-streaking Doppler shock rings!
-    let bow_hot = exp(-axial * axial * 34.0) * 1.10;
-    let cone_glow = (cone_col * (cone_rim * 0.34 + 0.08)
-                   + vec3<f32>(0.82, 0.96, 1.48) * bow_hot
-                   + prism_irid * (pow(om, 3.2) * 0.20)) * cone_fade;
-    let blend_w = clamp(cone_fade * (0.14 + 0.52 * cone_rim) + clamp(ring_crest_sum * 0.85 + ring_streak_sum * 0.42, 0.0, 0.92), 0.0, 0.92);
-
     let tint_col = mix(cone_col, mix(blue_shift, mid_gold, 0.5), clamp(ring_crest_sum, 0.0, 1.0));
     let body = refracted_bg * mix(vec3<f32>(1.0), mix(vec3<f32>(1.0), tint_col, 0.08), blend_w);
-    var rgb = mix(raw_bg, body, blend_w) + cone_glow + ring_glow_rgb;
-    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * blend_w * 0.25);
-    return vec4<f32>(rgb, 1.0);
+    let fog_glow = mix(glow, fog_tint(in.world) * glow_a, fog_amount(in.world) * 0.25);
+    let premul_rgb = body * blend_w + refracted_bg * max(out_alpha - blend_w, 0.0) + fog_glow;
+    let out_rgb = max(premul_rgb / max(out_alpha, 1e-4), vec3<f32>(0.0));
+    return vec4<f32>(out_rgb, out_alpha);
 }
 
 // =============================================================================
@@ -1824,14 +1849,13 @@ fn ghost_fbm3(p: vec3<f32>) -> f32 {
 
 // =============================================================================
 // Mode 6C (`water2.x == 6.0 && crystal.x in [-1.5..-0.5)`) — Knaaren Shadow
-// Spirit True 3D Volumetric Raymarched Ghostly Trail (Stage 2 glass pass,
+// Spirit True 3D Volumetric Raymarched Ghostly Trail (Stage 3 `ALPHA_BLENDING`,
 // `depth_write = false`, `cull = true` on closed convex bounding sphere!)
 // ZERO 2D cards, ZERO polygon seams, true 3D volume from EVERY camera angle!
 // =============================================================================
 fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: vec3<f32>) -> vec4<f32> {
     let t = camera.time.x;
     let screen_uv = in.clip.xy * pass_data.screen.zw;
-    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
 
     // Exact, seam-free, scale-invariant reconstruction of the bounding sphere's orthonormal
     // local 3D frame `(x_w, y_w, z_w)` from unit-sphere coordinates `uv0 = (d.x, d.y)` + `n_w`!
@@ -1842,7 +1866,7 @@ fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: 
     let n_c = cross(e1, e2);
     let denom = dot(n_c, n_w);
     if (abs(denom) < 1e-9) {
-        return vec4<f32>(raw_bg, 1.0);
+        discard;
     }
     let inv_den = 1.0 / denom;
     let c2 = cross(e2, n_w);
@@ -1866,7 +1890,7 @@ fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: 
     let rd = normalize(vec3<f32>(dot(ray_w, x_w), dot(ray_w, y_w), dot(ray_w, z_w)));
     let t_exit = max(-2.0 * dot(ro, rd), 0.0);
     if (t_exit <= 0.005) {
-        return vec4<f32>(raw_bg, 1.0);
+        discard;
     }
 
     // 16-step jittered 3D volumetric raymarch through animated turbulent FBM ectoplasmic wisps!
@@ -1928,6 +1952,9 @@ fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: 
     }
 
     let opacity = clamp(1.0 - trans, 0.0, 0.90);
+    if (opacity <= 0.003) {
+        discard;
+    }
     // Subtle volumetric refraction & chromatic prism dispersion through the thick ectoplasm core!
     let dist_scale = clamp(0.085 / clamp(dist * 0.09, 0.40, 3.6), 0.005, 0.042);
     let r_off = refr_acc * (dist_scale * 0.95);
@@ -1938,10 +1965,11 @@ fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: 
         textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + r_off * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b,
     );
 
-    let bg_tinted = mix(raw_bg, refr_bg * vec3<f32>(0.90, 0.97, 1.06), opacity * 0.85);
-    var rgb = bg_tinted * (1.0 - opacity * 0.28) + accum_rgb;
-    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * opacity * 0.35);
-    return vec4<f32>(rgb, 1.0);
+    let out_alpha = clamp(opacity, 0.0, 0.94);
+    let fogged_accum = mix(accum_rgb, fog_tint(in.world) * out_alpha, fog_amount(in.world) * 0.35);
+    let premul_rgb = refr_bg * vec3<f32>(0.90, 0.97, 1.06) * (out_alpha * 0.72) + fogged_accum;
+    let out_rgb = max(premul_rgb / max(out_alpha, 1e-4), vec3<f32>(0.0));
+    return vec4<f32>(out_rgb, out_alpha);
 }
 
 // Analytical C2-continuous quintic 3D value noise + exact spatial gradient `(val, dN/dx, dN/dy, dN/dz)`

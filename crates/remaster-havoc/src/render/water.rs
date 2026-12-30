@@ -486,10 +486,10 @@ pub fn mirrored_camera(camera: &CameraUniform, plane: (Vec3, f32)) -> CameraUnif
     let mut out = *camera;
     out.view_proj = view_proj.to_cols_array_2d();
     out.eye = [mirrored_eye.x, mirrored_eye.y, mirrored_eye.z, 0.0];
-    // Tag reflection pass via `time[1] = 2.0` (`> 1.5` in `level.wgsl`) so RT-GI
-    // lighting strip never dims planar reflections (where `AoPass` does not run).
+    // Tag reflection pass via bit 1 (`| 2`) in `time[1]` so RT-GI lighting strip
+    // never dims planar reflections (where `AoPass` does not run) while preserving all feature bits.
     if out.time[1] > 0.5 {
-        out.time[1] = 2.0;
+        out.time[1] = ((out.time[1].round().max(0.0) as u32) | 2) as f32;
     }
     // For vertical indoor wall mirrors (e.g. `Swamp_50` Razoff's vanity mirror),
     // the mirror shader applies room fog once on the mirror glass; suppress
@@ -524,7 +524,7 @@ pub fn security_monitor_camera(
     out.view_proj = view_proj.to_cols_array_2d();
     out.eye = [sec_eye.x, sec_eye.y, sec_eye.z, 0.0];
     if out.time[1] > 0.5 {
-        out.time[1] = 2.0;
+        out.time[1] = ((out.time[1].round().max(0.0) as u32) | 2) as f32;
     }
     out.clip = [0.0; 4];
     out

@@ -172,7 +172,6 @@ pub struct FlamePass {
     comp_msaa_depth_pipeline: wgpu::RenderPipeline,
     comp_1x_plain_pipeline: wgpu::RenderPipeline,
     comp_1x_depth_pipeline: wgpu::RenderPipeline,
-    smoke_comp_bg_pipeline: wgpu::RenderPipeline,
     smoke_comp_msaa_pipeline: wgpu::RenderPipeline,
     smoke_comp_1x_pipeline: wgpu::RenderPipeline,
     scene_layout: wgpu::BindGroupLayout,
@@ -607,7 +606,6 @@ impl FlamePass {
                 cache,
             })
         };
-        let smoke_comp_bg_pipeline = make_smoke_comp("smoke comp bg", 1, false);
         let smoke_comp_msaa_pipeline = make_smoke_comp("smoke comp msaa", SAMPLES, true);
         let smoke_comp_1x_pipeline = make_smoke_comp("smoke comp 1x", 1, true);
 
@@ -644,7 +642,6 @@ impl FlamePass {
             comp_msaa_depth_pipeline,
             comp_1x_plain_pipeline,
             comp_1x_depth_pipeline,
-            smoke_comp_bg_pipeline,
             smoke_comp_msaa_pipeline,
             smoke_comp_1x_pipeline,
             scene_layout,
@@ -959,17 +956,13 @@ impl FlamePass {
         has_additive || self.has_smoke
     }
 
-    /// Cheaply composites the pre-rendered half-res smoke & flame/godray buffers into
-    /// a 1× single-sample HDR backdrop (`targets.opaque_resolved` for crystal/glass refraction).
+    /// Cheaply composites the pre-rendered half-res additive flame/godray buffers into
+    /// a 1× single-sample HDR backdrop (`targets.opaque_resolved` for Stage 1/2 crystal/glass
+    /// refraction). Premultiplied volumetric smoke (`BlastSmoke`/steam) is composited ONCE
+    /// in `composite_scene` during `level blended` (BEFORE Stage 3 refractive shockwaves)
+    /// so smoke above Stage-2 glass floors never stamps dark patches underneath them.
     pub fn composite_bg<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, depth_clip: bool, samples: u32) {
         let Some(t) = self.target.as_ref() else { return };
-        if self.has_smoke {
-            if let Some((_, smoke_comp_bg)) = t.smoke.as_ref() {
-                pass.set_pipeline(&self.smoke_comp_bg_pipeline);
-                pass.set_bind_group(0, smoke_comp_bg, &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
         if self.has_flames || self.has_beams {
             if let Some((_, comp_plain_bg, comp_depth_bg)) = t.flame.as_ref() {
                 if depth_clip {

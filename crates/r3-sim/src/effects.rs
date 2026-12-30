@@ -1928,14 +1928,13 @@ impl Effects {
 
     /// Emits a crisp, multi-layered 3D detonation for the player's Shock Rocket
     /// powerup (`YAM_Poing.rule[4]` enemy/switch hit or wall/floor impact):
-    /// - Compact, highly transparent refractive air shockwave dome (`0.45 -> 4.8u`)
-    ///   with strong optical lensing, minimal color tint, screen-space heat haze,
-    ///   ballistic molten ember streaks, and a transient dynamic HDR flash light.
+    /// - Pure colorless, zero-dispersion expanding optical edge-refraction shockwave
+    ///   (`0.40 -> 6.4u`) visible strictly where it bends scene light along its
+    ///   advancing front, plus ballistic molten ember streaks and a transient flash light.
     /// - Instant blazing solar flash core + multi-lobe turbulent volumetric
     ///   fireballs (`BlastFireball`).
     /// - Billowing molten-underlit 3D volumetric smoke plumes (`BlastSmoke`)
     ///   rising and curling outward after the blast.
-    /// - Subtle inner blast shimmer ring (no heavy color or electric lightning).
     pub fn emit_rocket_explosion(&mut self, position: Vec3) {
         // `YAM_Poing.rule[4]` fires two back-to-back `LaunchAGO(10026)` calls on impact.
         let recent = self.shockwaves.iter().any(|s| {
@@ -1952,11 +1951,11 @@ impl Effects {
         }
         self.shockwaves.push(ShockwaveBlast {
             position,
-            start_radius: 0.45,
-            end_radius: 4.8,
+            start_radius: 0.40,
+            end_radius: 6.4,
             age: 0.0,
-            duration: 0.48,
-            color: [0.96, 0.90, 0.82],
+            duration: 0.54,
+            color: [1.0, 1.0, 1.0],
             light_intensity: 4.0,
             light_radius: 26.0,
             is_bomb: true,
@@ -2021,20 +2020,6 @@ impl Effects {
                 0.0,
             );
         }
-
-        // 5. Compact, subtle warm inner pressure ring (never heavy orange or electric).
-        if self.lightning_rings.len() >= 32 {
-            self.lightning_rings.remove(0);
-        }
-        self.lightning_rings.push(LightningRing {
-            position: position + Vec3::Z * 0.14,
-            start_radius: 0.35,
-            end_radius: 3.6,
-            age: 0.0,
-            duration: 0.28,
-            color: [1.0, 0.78, 0.52],
-            seed,
-        });
     }
 
     /// Emits a refractive iridescent bounce ripple & localized flash right on

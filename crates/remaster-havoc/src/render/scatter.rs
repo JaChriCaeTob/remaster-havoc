@@ -226,7 +226,7 @@ impl ScatterPass {
     /// Uploads Rayman's live position, velocity, helicopter downdraft, and nearby
     /// moving characters / flying fists for interactive 3D grass bending.
     pub fn prepare(&self, queue: &wgpu::Queue, scene: &LevelScene, eye: Vec3, rt_gi: bool) {
-        if !scene.modern() || scene.scatter_batches.is_empty() {
+        if !scene.features().modern_foliage_cloth || scene.scatter_batches.is_empty() {
             return;
         }
         let mut u = scene.scatter_interaction(eye);
@@ -247,7 +247,7 @@ impl ScatterPass {
         samples: u32,
         dist_scale: f32,
     ) {
-        if !scene.modern() || scene.scatter_batches.is_empty() {
+        if !scene.features().modern_foliage_cloth || scene.scatter_batches.is_empty() {
             return;
         }
         let Some(inst_buf) = scene.scatter_buffer.as_ref() else { return };

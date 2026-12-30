@@ -253,7 +253,7 @@ if (-not $NoShortcuts) {
 }
 
 $Manifest = @{
-    version          = "1.13.0"
+    version          = "1.13.1"
     files            = $InstalledFiles
     dirs             = $InstalledDirs
     shortcuts        = $Shortcuts

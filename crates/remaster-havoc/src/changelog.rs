@@ -48,6 +48,38 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.13.1",
+        title: "Modular Graphics Toggles, Decoupled Modern Lighting & Optical Shock Rocket Shockwave",
+        date: "2026-12-30",
+        summary: "Adds independent toggles with localized descriptions for Modern models, Updated textures, Modern water & glass, Modern foliage & cloth, Modern effects & atmosphere, and Modern lighting (moved out of Experimental), allowing Ray Tracing on original 2003 textures and environments; fixes Doctor's Office and Shock Rocket black refraction patches; and upgrades the Shock Rocket blast wave to a clean colorless optical edge-refraction shockwave.",
+        highlights: &[
+            "Independent modular toggles in Main Menu, Pause Menu (all 5 languages), and RecompLauncher for Modern models, Updated textures, Modern water & glass, Modern foliage & cloth, Modern effects & atmosphere, and Modern lighting.",
+            "Modern lighting (RT Global Illumination, RT Shadows, RT Reflections) moved out of Experimental with a heavy-performance note and completely decoupled from textures and environment upgrades, letting you play with original 2003 assets + Ray Tracing only.",
+            "Fixed Doctor's Office and Shock Rocket black refraction patches and upgraded the Shock Rocket blast wave into a pure, colorless edge-refraction optical shockwave.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Independent Modular Graphics Toggles (settings.rs, ui/mod.rs, viewer.rs, recomplauncher.json): Split visual upgrades into Modern models, Updated textures, Modern water & glass (+ Water ripples), Modern foliage & cloth, Modern effects & atmosphere, Character shadows, Dynamic level lighting (+ Light shadows), and Modern lighting (+ RT GI, RT Shadows, RT Reflections), each with localized descriptions across English, Français, Español, Italiano, and Deutsch.",
+                    "Original 2003 Textures + Ray Tracing Support (render/mod.rs, level.wgsl, post.rs): Decoupled Modern lighting (RT) from texture, model, water, foliage, and VFX upgrades so you can run original 2003 textures and environments with just Ray Tracing enabled. Existing settings.toml files migrate seamlessly.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Colorless Optical Shock Rocket Shockwave (crystal.wgsl, r3-sim/src/effects.rs): Upgraded the Shock Rocket explosion wave into a pure, achromatic, exaggerated edge-refraction lens wave with zero color tint or dispersion and removed the colored lightning ring.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Doctor's Office & Shock Rocket Black Refraction Patches (level.rs, mod.rs, flame.rs, vfx_props.rs): Routed plasma core draws to alpha blending, moved refractive VFX (shockwaves, Doppler cones, ghostly trails, heat haze, vortex cyclones, and bubbles) into the post-blend Stage 3 pass sampling the resolved backdrop, and prevented unclipped BlastSmoke clouds from leaving dark patches.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.13.0",
         title: "Automatic ubi.ini & Locale Detection, 5-Language Menus & Volumetric Vortex Cyclone",
         date: "2026-12-29",

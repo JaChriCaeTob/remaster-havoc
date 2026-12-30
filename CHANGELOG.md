@@ -2,6 +2,26 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.13.1] - 2026-12-30 - Modular Graphics Toggles, Decoupled Modern Lighting & Optical Shock Rocket Shockwave
+
+### Added
+- **Independent Modular Graphics Toggles (`settings.rs`, `ui/mod.rs`, `viewer.rs`, `recomplauncher.json`)**: Split every visual upgrade into its own on/off switch with localized descriptions in English, Français, Español, Italiano, and Deutsch across the Main Menu, Pause Menu, and RecompLauncher:
+  - **Modern models**: Adds reworked 3D props and objects while keeping characters the same.
+  - **Updated textures**: Changes some textures completely and updates others with extra detail, bump, parallax, wetness, and PBR relief.
+  - **Modern water & glass**: Refractive animated water, ripples, planar mirrors, glass, and faceted crystals.
+  - **Modern foliage & cloth**: 3D grass shells, scattered plants, wind sway, cloth/cobweb physics, and snow/sand footprints.
+  - **Modern effects & atmosphere**: Volumetric flames, god rays, lens flares, shockwaves, heat haze, rain, particles, and bloom.
+  - **Modern lighting** (moved out of Experimental, with a heavy-performance note): Master toggle plus nested **RT Global Illumination (`F4`)**, **RT Shadows**, and **RT Reflections**.
+- **Original 2003 Assets + Ray Tracing Mode (`render/mod.rs`, `render/level.wgsl`, `render/post.rs`)**: Decoupled Modern lighting (RT) from texture, model, water, foliage, and VFX toggles so players can keep 100% original 2003 textures and environments while enabling only real-time ray tracing. Legacy `settings.toml` files migrate automatically.
+
+### Improved
+- **Colorless Optical Shock Rocket Shockwave (`render/crystal.wgsl`, `r3-sim/src/effects.rs`)**: Replaced the colored shock rocket blast sphere and colored lightning ring with a pure, achromatic, high-refraction circular shockwave visible strictly at its refracting edge.
+
+### Fixed
+- **Doctor's Office & Shock Rocket Black Refraction Patches (`render/level.rs`, `render/mod.rs`, `render/flame.rs`, `render/vfx_props.rs`)**: Routed Bay #33 plasma cores into standard alpha blending, moved shockwaves, Doppler cones, ghostly trails, heat haze, vortex cyclones, and bubbles into the post-blend refraction pass (`Stage 3`) reading a clean full-scene backdrop, and stopped unclipped `BlastSmoke` clouds from writing black holes over refractive effects.
+
+---
+
 ## [1.13.0] — 2026-12-29 — Automatic `ubi.ini` & Locale Detection, 5-Language Menus & Volumetric Vortex Cyclone
 
 ### Added

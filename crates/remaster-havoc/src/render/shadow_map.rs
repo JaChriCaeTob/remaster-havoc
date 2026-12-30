@@ -360,6 +360,7 @@ impl ShadowMap {
         camera: &CameraUniform,
         eye: Vec3,
         world_sun: super::shadow::Sun,
+        world_shadows: bool,
         vis: Option<&VisibleSectors>,
         time: f32,
     ) {
@@ -368,9 +369,9 @@ impl ShadowMap {
             _ => ShadowUniform::OFF,
         };
 
-        // 1. Fit & render static world + wind-swaying foliage cascade in Modern mode
+        // 1. Fit & render static world + wind-swaying foliage cascade when modern lighting/shadows are active
         let world_focus = scene.shadow_focus(eye);
-        let world_fit = if scene.modern() && scene.world_shadows_enabled() {
+        let world_fit = if world_shadows && scene.world_shadows_enabled() {
             fit_world(world_focus, world_sun)
         } else {
             None

@@ -571,8 +571,7 @@ struct PoseCacheKey {
     blend_from_bits: Option<(u16, u32, u32)>,
     object_table: Option<Ptr>,
     cine_anim_bits: Option<(usize, u16, u32)>,
-    modern: bool,
-    updated_models: bool,
+    features: crate::settings::RenderFeatures,
     tess_band: u8,
     use_modern_mesh: bool,
     use_rework_lod: bool,
@@ -2451,6 +2450,11 @@ impl CharacterSceneData {
     /// Measures the world AABB `(lo, hi)` and effective output triangle count of `runtime`
     /// with explicit `modern` & `updated_models` flags (used by the Dev Playground & tests).
     pub fn measure_pose(&self, runtime: &[CharacterRuntime], eye: Vec3, modern: bool, updated_models: bool) -> (Option<(Vec3, Vec3)>, usize) {
+        let features = if modern {
+            crate::settings::RenderFeatures { modern_models: updated_models, ..crate::settings::RenderFeatures::ALL }
+        } else {
+            crate::settings::RenderFeatures::CLASSIC
+        };
         let mut gpu_verts = Vec::new();
         let mut draws = Vec::new();
         let mut tess_tris = Vec::new();
@@ -2461,8 +2465,7 @@ impl CharacterSceneData {
             runtime,
             eye,
             Vec3::Z,
-            modern,
-            updated_models,
+            features,
             0.0,
             None,
             None,
@@ -2517,7 +2520,8 @@ impl CharacterSceneData {
         let mut tess_draws = Vec::new();
         let mut tess_out_verts = 0u32;
         let mut scratch = CharacterPoseScratch::default();
-        self.pose_into_gpu(runtime, eye, cam_up, modern, modern, rayman_wetness, None, None, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
+        let features = if modern { crate::settings::RenderFeatures::ALL } else { crate::settings::RenderFeatures::CLASSIC };
+        self.pose_into_gpu(runtime, eye, cam_up, features, rayman_wetness, None, None, None, None, None, None, &mut scratch, &mut gpu_verts, draws, &mut tess_tris, &mut tess_draws, &mut tess_out_verts);
         let vert_base = vertices.len() as u32;
         vertices.extend(gpu_verts.into_iter().map(GpuVertex::to_vertex));
         for d in draws.iter_mut() {
@@ -2557,8 +2561,7 @@ impl CharacterSceneData {
         runtime: &[CharacterRuntime],
         eye: Vec3,
         cam_up: Vec3,
-        modern: bool,
-        updated_models: bool,
+        features: crate::settings::RenderFeatures,
         rayman_wetness: f32,
         slosh_by_rt: Option<&HashMap<usize, ([f32; 2], f32)>>,
         force_pose_rts: Option<&HashSet<usize>>,
@@ -2634,7 +2637,7 @@ impl CharacterSceneData {
             let char_dist = char_dist_sq.sqrt();
             let rework_lod_dist = (mesh_r.clamp(6.0, 28.0) * 7.5).clamp(64.0, 160.0);
             let mut eff_dist = char_dist;
-            let mut use_rework_lod = modern && updated_models && eff_dist < rework_lod_dist;
+            let mut use_rework_lod = features.modern_models && eff_dist < rework_lod_dist;
             let can_cache = pose_cache.is_some()
                 && !has_large_anim_offset
                 && self.model_cacheable.get(model_idx).copied().unwrap_or(false)
@@ -2657,7 +2660,7 @@ impl CharacterSceneData {
                 let sub_anims_bits = rt.sub_animations.map(|o| o.map(|(a, f, w)| (a, f.to_bits(), w.to_bits())));
                 let blend_from_bits = rt.blend_from.map(|(a, f, w)| (a, f.to_bits(), w.to_bits()));
                 let cine_anim_bits = rt.cine_anim.map(|(b, a, f)| (b, a, f.to_bits()));
-                let tess_band = if !modern || char_dist >= 42.0 {
+                let tess_band = if !features.modern_models || char_dist >= 42.0 {
                     1
                 } else if char_dist >= 22.0 {
                     2
@@ -2674,10 +2677,9 @@ impl CharacterSceneData {
                     blend_from_bits,
                     object_table: rt.object_table,
                     cine_anim_bits,
-                    modern,
-                    updated_models,
+                    features,
                     tess_band,
-                    use_modern_mesh: modern && updated_models && char_dist < 58.0,
+                    use_modern_mesh: features.modern_models && char_dist < 58.0,
                     use_rework_lod,
                 }
             });
@@ -2813,7 +2815,7 @@ impl CharacterSceneData {
                         eff_pos = posed_pos;
                     }
                     eff_dist = posed_dist_sq.sqrt();
-                    use_rework_lod = modern && updated_models && eff_dist < rework_lod_dist;
+                    use_rework_lod = features.modern_models && eff_dist < rework_lod_dist;
                 }
             }
             let mut lit = self.lighting.at(eff_pos);
@@ -2840,7 +2842,7 @@ impl CharacterSceneData {
                 let Some(entry) = slot.and_then(|o| objects.get(o as usize).copied().flatten()) else { continue };
                 let Some(mesh) = self.meshes.get(&entry.mesh) else { continue };
                 let raw_object = scratch.channel_worlds[ci] * Mat4::from_scale(Vec3::from(entry.scale));
-                let effective_look_at = if modern && mesh.volumetric_lum.is_some() { 2 } else { mesh.look_at };
+                let effective_look_at = if features.modern_vfx && mesh.volumetric_lum.is_some() { 2 } else { mesh.look_at };
                 let object = if effective_look_at != 0 {
                     billboard_matrix(raw_object, effective_look_at, eye, cam_up)
                 } else {
@@ -2859,11 +2861,11 @@ impl CharacterSceneData {
                     }
                 }
                 let use_rework = use_rework_lod.then_some(()).and_then(|()| mesh.rework.as_ref());
-                let use_refined = (use_rework.is_none() && use_rework_lod)
+                let use_refined = (use_rework.is_none() && use_rework_lod && features.updated_textures)
                     .then_some(())
                     .and_then(|()| mesh.refined.as_ref());
                 // Use high-poly procedural gem/bubble meshes within 58u (compact base mesh beyond).
-                let use_modern_mesh = (use_rework.is_none() && use_refined.is_none() && modern && updated_models && eff_dist < 58.0)
+                let use_modern_mesh = (use_rework.is_none() && use_refined.is_none() && features.modern_models && eff_dist < 58.0)
                     .then_some(())
                     .and_then(|()| mesh.modern_mesh.as_ref());
                 let has_active_morph = !channel.morphs.is_empty()
@@ -2874,9 +2876,9 @@ impl CharacterSceneData {
                 // non-billboard, non-PN-tessellated character meshes (reworked, refined, modern_mesh, & classic).
                 // Uploads only ~1-2 KB of bone matrices + draw descriptors instead of MBs of vertices!
                 if let (Some(batch), Some(slices), Some(lit_packed)) = (gpu_skin.as_deref_mut(), mesh.gpu_skin.as_ref(), lit_gpu) {
-                    if mesh.look_at == 0 && !(modern && mesh.volumetric_lum.is_some()) && !has_active_morph {
+                    if mesh.look_at == 0 && !(features.modern_vfx && mesh.volumetric_lum.is_some()) && !has_active_morph {
                         let mirrored = object.determinant() < 0.0;
-                        let char_extra = if modern {
+                        let char_extra = if features.updated_textures {
                             if use_refined.is_some() {
                                 [if mesh.is_rayman { rayman_wetness.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0]
                             } else if mesh.is_rayman {
@@ -2963,7 +2965,7 @@ impl CharacterSceneData {
                                     if part.unlit_additive {
                                         flags |= SKIN_FLAG_UNLIT_ADDITIVE;
                                     }
-                                    let is_liq = modern && part.is_liquid_glass;
+                                    let is_liq = features.modern_water_glass && part.is_liquid_glass;
                                     let (liquid_center_inv_h, liquid_slosh) = if is_liq {
                                         flags |= SKIN_FLAG_IS_LIQUID_GLASS;
                                         let half_h = ((hi.z - lo.z) * 0.5).max(0.08);
@@ -3021,7 +3023,7 @@ impl CharacterSceneData {
                                 false,
                             ),
                         };
-                        let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, eff_dist).min(max_subdiv);
+                        let subdiv = tessellation_lod(features.modern_models && active_can_tess, mesh.is_rayman, eff_dist).min(max_subdiv);
                         if subdiv == 1 || !active_parts.iter().any(|p| p.smoothable) {
                             let bone_base = batch.bones.len() as u32;
                             let (bone_count, skin_flags) = if !is_skinned || active_weights_empty {
@@ -3040,7 +3042,7 @@ impl CharacterSceneData {
                                 }
                                 (scratch.skin.len() as u32, SKIN_FLAG_IS_SKINNED)
                             };
-                            let use_char_pbr = modern && updated_models && use_refined.is_none();
+                            let use_char_pbr = features.updated_textures && use_refined.is_none();
                             for (pi, part) in active_parts.iter().enumerate() {
                                 let Some(slice) = active_slices.get(pi) else { continue };
                                 if slice.tri_count == 0 {
@@ -3066,7 +3068,7 @@ impl CharacterSceneData {
                                 if part.unlit_additive {
                                     flags |= SKIN_FLAG_UNLIT_ADDITIVE;
                                 }
-                                let is_liq = modern && part.is_liquid_glass;
+                                let is_liq = features.modern_water_glass && part.is_liquid_glass;
                                 let (liquid_center_inv_h, liquid_slosh) = if is_liq {
                                     flags |= SKIN_FLAG_IS_LIQUID_GLASS;
                                     let half_h = ((hi.z - lo.z) * 0.5).max(0.08);
@@ -3221,7 +3223,7 @@ impl CharacterSceneData {
                 }
                 // a mirrored object (negative scale) winds the other way
                 let mirrored = object.determinant() < 0.0;
-                let char_extra = if modern {
+                let char_extra = if features.updated_textures {
                     if use_refined.is_some() {
                         [if mesh.is_rayman { rayman_wetness.clamp(0.0, 1.0) } else { 0.0 }, 1.0, 0.0, 0.0]
                     } else if mesh.is_rayman {
@@ -3347,7 +3349,7 @@ impl CharacterSceneData {
                         3u32,
                     ),
                 };
-                let subdiv = tessellation_lod(modern && active_can_tess, mesh.is_rayman, eff_dist).min(max_subdiv);
+                let subdiv = tessellation_lod(features.modern_models && active_can_tess, mesh.is_rayman, eff_dist).min(max_subdiv);
                 let mut plain_lit_ready = false;
                 let mut plain_norm_ready = false;
                 if subdiv > 1 {
@@ -3367,7 +3369,7 @@ impl CharacterSceneData {
                         scratch.tess_sn_lit.push((sn, lit.shade(p, sn)));
                     }
                 }
-                let use_char_pbr = modern && updated_models && use_refined.is_none();
+                let use_char_pbr = features.updated_textures && use_refined.is_none();
                 for part in active_parts {
                     let part_is_pbr = use_char_pbr && part.modern_material.is_some();
                     let part_mat = if part_is_pbr {
@@ -3441,8 +3443,8 @@ impl CharacterSceneData {
                     let mut center = Vec3::ZERO;
                     let mut lo = Vec3::splat(f32::INFINITY);
                     let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                    let dim = if modern && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
-                    let liquid_frame = (modern && part.is_liquid_glass).then(|| {
+                    let dim = if features.modern_vfx && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
+                    let liquid_frame = (features.modern_water_glass && part.is_liquid_glass).then(|| {
                         let mut p_lo = Vec3::splat(f32::INFINITY);
                         let mut p_hi = Vec3::splat(f32::NEG_INFINITY);
                         for &(vi, _, _) in &part.corners {
@@ -3505,7 +3507,7 @@ impl CharacterSceneData {
                             hi = hi.max(p);
                         }
                     }
-                    if let (true, Some((half_r, core_uv))) = (modern, mesh.volumetric_lum) {
+                    if let (true, Some((half_r, core_uv))) = (features.modern_vfx, mesh.volumetric_lum) {
                         let scale = (raw_object.x_axis.truncate().length()
                             + raw_object.y_axis.truncate().length()
                             + raw_object.z_axis.truncate().length())

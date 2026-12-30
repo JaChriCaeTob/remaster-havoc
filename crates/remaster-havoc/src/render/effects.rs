@@ -336,10 +336,9 @@ pub fn boss_bubble_shields(
     }
 }
 
-/// Emits expanding 3D refractive shockwave blast domes (`crystal.wgsl` mode 6)
-/// for `lept_15` floor missile/bomb detonations and boss soap-bubble shield
-/// bounce ripples, refracting the arena, characters, and volumetric explosion
-/// fireballs behind the advancing Mach front with incandescent HDR rim glow.
+/// Emits expanding 3D pure colorless edge-refraction shockwave shells (`crystal.wgsl`
+/// mode 6) for Shock Rocket detonations, `lept_15` floor missile/bomb detonations, and
+/// boss shield bounce ripples, bending scene light dramatically along the advancing edge.
 pub fn shockwave_domes(
     shockwaves: &[r3_sim::ShockwaveBlast],
     shockwave_material: usize,
@@ -348,21 +347,19 @@ pub fn shockwave_domes(
 ) {
     for sw in shockwaves {
         let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - prog).powf(2.6);
+        let ease = 1.0 - (1.0 - prog).powf(2.9);
         let r = sw.start_radius + (sw.end_radius - sw.start_radius) * ease;
-        let fade = (prog / 0.05).min(1.0) * (1.0 - prog).powf(1.25);
+        let fade = (prog / 0.04).min(1.0) * (1.0 - prog).powf(1.30);
         if r <= 0.1 || fade <= 0.005 {
             continue;
         }
-        // Slightly oblate dome for giant arena floor bombs; nearly spherical 3D
-        // pressure dome for Shock Rocket detonations (which hit walls, ceilings,
-        // switches, and aerial enemies as well as floors).
+        // Slightly oblate dome for giant arena floor bombs; spherical 3D shockwave
+        // front for Shock Rocket detonations (which hit walls, ceilings, switches,
+        // and aerial enemies as well as floors).
         let z_aspect = if sw.is_bomb && sw.end_radius >= 14.0 {
-            0.82
-        } else if sw.is_bomb {
-            0.94
+            0.84
         } else {
-            0.92
+            1.0
         };
         let radii = Vec3::new(r, r, r * z_aspect);
         let (sv, sn, sc) = smooth_ellipsoid(sw.position, radii, 3);

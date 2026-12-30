@@ -397,7 +397,7 @@ fn vs_main(v: VertexIn, @builtin(instance_index) inst: u32) -> VertexOut {
             }
         }
         position += web_off;
-    } else if (camera.time.y > 0.5 && material.water.w > 0.01 && deform_info.rect.w > 0.5 && normal.z > 0.48 && v.wind.w > 0.01) {
+    } else if ((u32(round(max(camera.time.y, 0.0))) & 8u) != 0u && material.water.w > 0.01 && deform_info.rect.w > 0.5 && normal.z > 0.48 && v.wind.w > 0.01) {
         // Physical snow / sand / mud vertex depression into carved footprint tracks + raised displaced rim.
         // `v.wind.w` is pinned to 0.0 along non-deformable material/sector/wall boundaries so snow
         // footprints never tear open seams next to ice floors or cliffs.
@@ -2940,7 +2940,11 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
 
-    let modern = camera.time.y > 0.5;
+    let mode_bits = u32(round(max(camera.time.y, 0.0)));
+    let modern = (mode_bits & 1u) != 0u;
+    let in_reflection_pass = (mode_bits & 2u) != 0u;
+    let tex_detail = (mode_bits & 4u) != 0u;
+    let env_deform = (mode_bits & 8u) != 0u;
     let is_character = (material.params.w & 1u) != 0u;
     let sphere0 = (material.params.w & 2u) != 0u;
     let sphere1 = (material.params.w & 4u) != 0u;
@@ -3154,11 +3158,11 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     }
 
     // Standard material surface tuning (POM depth, SSS intensity, wetness, snow/sand deform & sparkle).
-    let pom_depth = select(0.0, material.water.x, modern && !is_character && !is_additive && !is_cobweb && !sphere0);
-    let mat_sss = select(0.0, material.water.y, modern && !is_character && !is_additive && !is_cobweb);
-    let mat_wet = select(0.0, material.water.z, modern && !is_character && !is_additive && !is_cobweb);
-    let mat_deform = select(0.0, material.water.w, modern && !is_character && !is_additive && !is_cobweb);
-    let mat_sparkle = select(0.0, material.offset.z, modern && !is_character && !is_additive && !is_cobweb);
+    let pom_depth = select(0.0, material.water.x, tex_detail && !is_character && !is_additive && !is_cobweb && !sphere0);
+    let mat_sss = select(0.0, material.water.y, tex_detail && !is_character && !is_additive && !is_cobweb);
+    let mat_wet = select(0.0, material.water.z, tex_detail && !is_character && !is_additive && !is_cobweb);
+    let mat_deform = select(0.0, material.water.w, env_deform && !is_character && !is_additive && !is_cobweb);
+    let mat_sparkle = select(0.0, material.offset.z, tex_detail && !is_character && !is_additive && !is_cobweb);
     let sss_tint = material.water2.yzw;
 
     // Stabilized world-space mid-plane-centered Steep POM on nearby opaque stone/brick/wood surfaces.
@@ -3170,7 +3174,7 @@ fn shade_fragment(in: VertexOut) -> FragOut {
         t0_eff = pom.albedo;
         n = pom.normal;
         pom_shadow = pom.self_shadow;
-    } else if (modern && !is_character && !is_additive && !is_cobweb) {
+    } else if (tex_detail && !is_character && !is_additive && !is_cobweb) {
         n = perturb_normal(n_geo, dx, dy, dhx, dhy, dist_eye);
     }
 
@@ -3181,7 +3185,7 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     // Close-up footprint-filtered tri-planar PBR micro-grain & micro-normal detail
     let world_fp = max(length(dx), length(dy));
     var micro_albedo = 1.0;
-    if (modern && !is_character && !is_additive && !is_cobweb && dist_eye < 16.5) {
+    if (tex_detail && !is_character && !is_additive && !is_cobweb && dist_eye < 16.5) {
         let md = eval_micro_detail(in.world, n, n_geo, world_fp, dist_eye);
         micro_albedo = md.albedo_mul;
         n = md.normal;
@@ -3195,7 +3199,7 @@ fn shade_fragment(in: VertexOut) -> FragOut {
 
     // Reuse `t1_raw` sampled once in uniform control flow for green-moss detection.
     var albedo_eff = t0_eff.rgb;
-    if (modern && !is_character && !is_additive && !is_cobweb && material.params.x > 1u) {
+    if (tex_detail && !is_character && !is_additive && !is_cobweb && material.params.x > 1u) {
         let w1 = clamp(in.weights.y, 0.0, 1.0);
         switch material.params.y {
             case 1u, 6u, 9u: {}
@@ -3211,10 +3215,10 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     let moss_mask = select(
         0.0,
         smoothstep(0.015, 0.085, moss_excess) * smoothstep(0.14, 0.30, albedo_eff.g),
-        modern && !is_character && !is_additive && !is_cobweb,
+        tex_detail && !is_character && !is_additive && !is_cobweb,
     );
     let refl_scale = select(1.0, material.offset.w, material.offset.w > 0.001);
-    let is_rough_stone = modern && !is_character && !is_additive && !is_cobweb && refl_scale < 0.99;
+    let is_rough_stone = tex_detail && !is_character && !is_additive && !is_cobweb && refl_scale < 0.99;
     let h_eff = dot(albedo_eff, vec3<f32>(0.299, 0.587, 0.114));
     let baked_luma_early = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
 
@@ -3226,7 +3230,7 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     var rain_damp = 0.0;
     let puddle_dist_fade = 1.0 - smoothstep(55.0, 95.0, dist_eye);
     let puddle_lit_gate = smoothstep(0.015, 0.085, baked_luma_early * max(h_eff, 0.06));
-    if (modern && !is_character && !is_additive && !is_cobweb && n_geo.z > 0.22 && puddle_dist_fade > 0.01 && puddle_lit_gate > 0.01 && (rain_info.params.x > 0.005 || rain_info.params.y > 0.005)) {
+    if (tex_detail && !is_character && !is_additive && !is_cobweb && n_geo.z > 0.22 && puddle_dist_fade > 0.01 && puddle_lit_gate > 0.01 && (rain_info.params.x > 0.005 || rain_info.params.y > 0.005)) {
         let sky_exp = rain_sky_exposure(in.world) * puddle_dist_fade * puddle_lit_gate;
         if (sky_exp > 0.01) {
             let non_moss = 1.0 - moss_mask;
@@ -3248,16 +3252,16 @@ fn shade_fragment(in: VertexOut) -> FragOut {
 
     // Capillary shoreline wetness strictly along the XY banks of nearby water pools.
     var shore_wet = 0.0;
-    if (modern && !is_character && !is_additive && !is_cobweb && camera.time.w > 0.5) {
+    if (tex_detail && !is_character && !is_additive && !is_cobweb && camera.time.w > 0.5) {
         shore_wet = shoreline_wetness(in.world, n_geo);
     }
     let rain_wet = clamp(rain_damp * 0.24 + puddle_apron * 0.46 + puddle * 0.96, 0.0, 1.0);
     let raw_wetness = select(clamp(max(max(mat_wet, shore_wet), rain_wet), 0.0, 1.0), clamp(in.extra.x, 0.0, 1.0), is_character);
-    let wetness = raw_wetness * (1.0 - moss_mask * 0.92);
+    let wetness = select(0.0, raw_wetness * (1.0 - moss_mask * 0.92), tex_detail);
 
     // surface gloss boosted smoothly by wetness and puddles; kept matte on moss & rough raised stone
     let base_gloss = clamp(0.16 + 0.34 * h_eff, 0.14, 0.48) * select(1.0, mix(0.52, 1.0, puddle), is_rough_stone);
-    let gloss = select(0.0, clamp(base_gloss + wetness * 0.52, 0.10, 0.96) * (1.0 - moss_mask * 0.86), modern && !is_additive);
+    let gloss = select(0.0, clamp(base_gloss + wetness * 0.52, 0.10, 0.96) * (1.0 - moss_mask * 0.86), tex_detail && !is_additive);
 
     let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
     var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
@@ -3278,7 +3282,6 @@ fn shade_fragment(in: VertexOut) -> FragOut {
 
     var vertex_light = in.color;
     let baked_luma_in = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
-    let in_reflection_pass = camera.time.y > 1.5;
     let rt_gi_replace = modern && !in_reflection_pass && point_shadows.slots[0].z > 0.5;
     let rt_shadows_on = modern && !in_reflection_pass && point_shadows.slots[0].w > 0.5;
     let is_skybox = material.fog_color.a < -0.5;
@@ -3397,7 +3400,7 @@ fn shade_fragment(in: VertexOut) -> FragOut {
         let shadow_vis = min(char_sh, world_sh);
         c = vec4<f32>(c.rgb * (shadow_vis * pom_shadow), c.a);
 
-        if (modern) {
+        if (tex_detail) {
             let sky_tint = max(camera.fog_color.rgb * 1.35, vec3<f32>(0.28, 0.38, 0.55));
             let ndv = clamp(dot(n, view), 0.0, 1.0);
             let om_ndv = 1.0 - ndv;
@@ -3488,7 +3491,11 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     }
 
     let surf_refl = select(
-        clamp(max(wetness * 1.15, puddle * 0.94) * (1.0 - moss_mask * 0.94), 0.0, 0.94),
+        select(
+            clamp(s.reflection.a * 0.65, 0.0, 0.65),
+            clamp(max(wetness * 1.15, puddle * 0.94) * (1.0 - moss_mask * 0.94), 0.0, 0.94),
+            tex_detail,
+        ),
         clamp(wetness * 0.45, 0.0, 0.45),
         is_character,
     );

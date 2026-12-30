@@ -42,7 +42,7 @@
     }
   ],
   "groups": [
-    { "id": "Ray Tracing (Experimental)", "advanced": true }
+    { "id": "Modern Lighting (Ray Tracing)", "advanced": true }
   ],
   "settings": [
     {
@@ -181,14 +181,74 @@
     },
     {
       "id": "updated_models",
-      "label": "Updated 3D Models",
-      "help": "Use high-detail redesigned props, weapons, powerups, and custom rework meshes.",
+      "label": "Modern Models",
+      "help": "Adds some reworked models, characters stay the same.",
       "group": "Graphics",
       "when": { "display/classic_graphics": "false" },
       "defaults": { "display/updated_models": "true" },
       "choices": [
         { "label": "On", "set": { "display/updated_models": "true" } },
         { "label": "Off (Original 2003)", "set": { "display/updated_models": "false" } }
+      ]
+    },
+    {
+      "id": "updated_textures",
+      "label": "Updated Textures",
+      "help": "Changes some textures completely, updates others with more detail, bump, etc.",
+      "group": "Graphics",
+      "when": { "display/classic_graphics": "false" },
+      "defaults": { "display/updated_textures": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/updated_textures": "true" } },
+        { "label": "Off (Original 2003)", "set": { "display/updated_textures": "false" } }
+      ]
+    },
+    {
+      "id": "modern_water_glass",
+      "label": "Modern Water & Glass",
+      "help": "Refractive animated water, ocean waves, ripples, mirrors, glass, and crystals.",
+      "group": "Graphics",
+      "when": { "display/classic_graphics": "false" },
+      "defaults": { "display/modern_water_glass": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/modern_water_glass": "true" } },
+        { "label": "Off (Original 2003)", "set": { "display/modern_water_glass": "false" } }
+      ]
+    },
+    {
+      "id": "ambient_ripples",
+      "label": "Water Ripples",
+      "help": "Gentle ambient ripples across modern water surfaces.",
+      "group": "Graphics",
+      "when": { "display/classic_graphics": "false", "display/modern_water_glass": "true" },
+      "defaults": { "display/ambient_ripples": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/ambient_ripples": "true" } },
+        { "label": "Off", "set": { "display/ambient_ripples": "false" } }
+      ]
+    },
+    {
+      "id": "modern_foliage_cloth",
+      "label": "Modern Foliage & Cloth",
+      "help": "3D grass shells, scattered plants & pebbles, wind sway, cloth physics, and snow/sand footprints.",
+      "group": "Graphics",
+      "when": { "display/classic_graphics": "false" },
+      "defaults": { "display/modern_foliage_cloth": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/modern_foliage_cloth": "true" } },
+        { "label": "Off (Original 2003)", "set": { "display/modern_foliage_cloth": "false" } }
+      ]
+    },
+    {
+      "id": "modern_vfx",
+      "label": "Modern Effects & Atmosphere",
+      "help": "Volumetric flames, smoke, god rays, lens flares, heat haze, shockwaves, rain, particles, and bloom.",
+      "group": "Graphics",
+      "when": { "display/classic_graphics": "false" },
+      "defaults": { "display/modern_vfx": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/modern_vfx": "true" } },
+        { "label": "Off (Original 2003)", "set": { "display/modern_vfx": "false" } }
       ]
     },
     {
@@ -222,10 +282,34 @@
       }
     },
     {
+      "id": "character_shadows",
+      "label": "Character Shadows",
+      "help": "Soft real-time shadows cast by characters.",
+      "group": "Graphics",
+      "when": { "display/classic_graphics": "false" },
+      "defaults": { "display/character_shadows": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/character_shadows": "true" } },
+        { "label": "Off", "set": { "display/character_shadows": "false" } }
+      ]
+    },
+    {
+      "id": "dynamic_lights",
+      "label": "Dynamic Level Lighting",
+      "help": "Real-time per-pixel lighting from torches, lamps, and glows.",
+      "group": "Graphics",
+      "when": { "display/classic_graphics": "false" },
+      "defaults": { "display/dynamic_lights": "true" },
+      "choices": [
+        { "label": "On", "set": { "display/dynamic_lights": "true" } },
+        { "label": "Off", "set": { "display/dynamic_lights": "false" } }
+      ]
+    },
+    {
       "id": "light_shadows",
       "label": "Point-Light Shadows",
       "group": "Graphics",
-      "when": { "display/classic_graphics": "false" },
+      "when": { "display/classic_graphics": "false", "display/dynamic_lights": "true" },
       "defaults": { "display/light_shadows": "\"few\"" },
       "choices": [
         { "label": "Off", "set": { "display/light_shadows": "\"off\"" } },
@@ -234,11 +318,23 @@
       ]
     },
     {
+      "id": "modern_lighting",
+      "label": "Modern Lighting (Ray Tracing)",
+      "help": "Real-time ray-traced global illumination, shadows, and reflections (works with original textures too). Heavy on performance.",
+      "group": "Modern Lighting (Ray Tracing)",
+      "when": { "display/classic_graphics": "false" },
+      "defaults": { "display/modern_lighting": "false" },
+      "choices": [
+        { "label": "Off", "set": { "display/modern_lighting": "false" } },
+        { "label": "On", "set": { "display/modern_lighting": "true", "display/rt_gi": "true", "display/rt_shadows": "true", "display/rt_reflections": "true" } }
+      ]
+    },
+    {
       "id": "rt_gi",
       "label": "RT Global Illumination",
       "help": "Real-time ray-traced multi-bounce diffuse lighting (F4 anytime in-game).",
-      "group": "Ray Tracing (Experimental)",
-      "when": { "display/classic_graphics": "false" },
+      "group": "Modern Lighting (Ray Tracing)",
+      "when": { "display/classic_graphics": "false", "display/modern_lighting": "true" },
       "defaults": { "display/rt_gi": "false" },
       "choices": [
         { "label": "Off", "set": { "display/rt_gi": "false" } },
@@ -249,8 +345,8 @@
       "id": "rt_shadows",
       "label": "RT Shadows",
       "help": "Real-time ray-traced soft sun and torch shadows.",
-      "group": "Ray Tracing (Experimental)",
-      "when": { "display/classic_graphics": "false" },
+      "group": "Modern Lighting (Ray Tracing)",
+      "when": { "display/classic_graphics": "false", "display/modern_lighting": "true" },
       "defaults": { "display/rt_shadows": "false" },
       "choices": [
         { "label": "Off", "set": { "display/rt_shadows": "false" } },
@@ -260,9 +356,9 @@
     {
       "id": "rt_reflections",
       "label": "RT Reflections",
-      "help": "Hybrid screen-space and world-space ray-traced reflections on shiny surfaces.",
-      "group": "Ray Tracing (Experimental)",
-      "when": { "display/classic_graphics": "false" },
+      "help": "Hybrid screen-space and world-space ray-traced reflections on reflective surfaces.",
+      "group": "Modern Lighting (Ray Tracing)",
+      "when": { "display/classic_graphics": "false", "display/modern_lighting": "true" },
       "defaults": { "display/rt_reflections": "false" },
       "choices": [
         { "label": "Off", "set": { "display/rt_reflections": "false" } },

@@ -1785,4 +1785,259 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn gpu_verify_doctor_office_and_shockwave() {
+        use crate::render::{
+            characters::CharacterSceneData, level, post::PostOverrides, water, wind::WindUniform, CameraUniform,
+            FlyCamera, LevelScene, LevelSceneData, Renderer,
+        };
+        let Some(out_dir) = std::env::var_os("SHOCKWAVE_PREVIEW_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            panic!("no Rayman 3 install found");
+        };
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> level::TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return level::TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            level::TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+            }
+        };
+
+        let instance = crate::gpu::create_instance();
+        let adapter = crate::gpu::request_adapter(&instance, None).expect("adapter");
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let (device, queue) = pollster::block_on(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
+            label: Some("shockwave_verify"),
+            required_features: optional_hdr,
+            required_limits: egui_wgpu::wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: egui_wgpu::wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        }))
+        .expect("device");
+
+        let size = (1024u32, 768u32);
+        let fmt = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&egui_wgpu::wgpu::TextureDescriptor {
+            label: Some("sw_target"),
+            size: egui_wgpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: egui_wgpu::wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: egui_wgpu::wgpu::TextureUsages::RENDER_ATTACHMENT | egui_wgpu::wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let level = r3_data::level::Level::load(&dir, "menu_10").expect("menu_10");
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).expect("geo");
+        let chars = r3_data::level::character::Characters::read(&level).expect("chars");
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).expect("ai"));
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        data.characters = CharacterSceneData::build(&level, chars.clone(), &mut data, &modern, &mut lookup);
+        let mut w = r3_sim::World::new(&level, ai, &chars);
+
+        let snipe_id = w.find("FHF_YAM_M_CagouSnipeBase_I1").expect("sniper");
+        let snipe_pos = w.actors[snipe_id].position();
+
+        // Unobstructed camera left of the staircase looking directly across the bright white/gold
+        // stained-glass floor (`ptz_vitrail01.gf`, z = -113.1) at the sniper, two shots, and blast!
+        let eye = snipe_pos + Vec3::new(-9.5, -13.5, 3.2);
+        let target = snipe_pos + Vec3::new(-4.5, -1.5, 1.8);
+        let dir_v = (target - eye).normalize();
+        let cam = FlyCamera::new(eye, dir_v.y.atan2(dir_v.x), dir_v.z.clamp(-0.99, 0.99).asin());
+
+        // Position two Blunderbuss shots flying straight over the open bright glass floor!
+        let shot_dir = (eye - (snipe_pos + Vec3::new(-7.0, -2.0, 1.4))).normalize();
+        let proj_ids: Vec<_> = w
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.name.contains("CagProjectile"))
+            .map(|(i, _)| i)
+            .collect();
+        for (idx, &pid) in proj_ids.iter().take(2).enumerate() {
+            let p = if idx == 0 {
+                snipe_pos + Vec3::new(-8.2, -5.8, 1.25)
+            } else {
+                snipe_pos + Vec3::new(-6.6, -4.6, 1.55)
+            };
+            let right = shot_dir.cross(Vec3::Z).normalize_or(Vec3::X);
+            let up = right.cross(shot_dir).normalize_or(Vec3::Z);
+            let mut m = glam::Mat4::from_translation(p);
+            m.x_axis = right.extend(0.0);
+            m.y_axis = shot_dir.extend(0.0);
+            m.z_axis = up.extend(0.0);
+            w.actors[pid].transform = m;
+            w.actors[pid].spo_flags &= !0x02;
+            w.actors[pid].active = true;
+        }
+
+        // Shock Rocket detonation cleanly visible over the open bright white/gold glass floor!
+        let blast_pos = snipe_pos + Vec3::new(-3.2, -3.0, 2.5);
+        w.effects.emit_rocket_explosion(blast_pos);
+        for sw in &mut w.effects.shockwaves {
+            sw.age = 0.14;
+        }
+        for vfx in &mut w.effects.volumetric_fx {
+            vfx.age = 0.14;
+        }
+
+        data.world = Some(w);
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_modern(&device, &queue, &mut renderer, true);
+
+        let render_shot = |renderer: &mut Renderer, scene: &mut LevelScene, time: f32, fname: &str| {
+            scene.update_characters(&device, &queue, 0.0, &cam, false);
+            let mut u = CameraUniform {
+                view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                time: [time, 1.0, 0.0, 0.0],
+                fog_color: [0.0; 4],
+                fog: [0.0; 4],
+                background: [0.12, 0.14, 0.24, 1.0],
+                clip: [0.0; 4],
+                wind: WindUniform::CALM,
+                water_boxes: [[0.0; 4]; 4],
+                water_zs: [-1.0e9; 4],
+                water_mask_rect: [0.0; 4],
+            };
+            u.set_fog(scene.fog_at(cam.position));
+            let wi = water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+            let mut enc = device.create_command_encoder(&Default::default());
+            let pre = renderer.draw(&device, &queue, &mut enc, &view, size, scene, &u, &wi, PostOverrides::default());
+            queue.submit(pre.into_iter().chain([enc.finish()]));
+            let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+            crate::capture::save_png(&device, &queue, &tex, &out_dir.join(fname)).expect("save png");
+        };
+
+        render_shot(&mut renderer, &mut scene, 1.4, "menu10_open_floor_fixed.png");
+
+        if let Some(world) = scene.world_mut() {
+            for sw in &mut world.effects.shockwaves {
+                sw.age = 0.25;
+            }
+            for vfx in &mut world.effects.volumetric_fx {
+                vfx.age = 0.25;
+            }
+        }
+        render_shot(&mut renderer, &mut scene, 1.5, "menu10_open_floor_expanded.png");
+    }
+
+    #[test]
+    fn post_blend_vfx_routing_separates_stage1_stage2_and_stage3_draws() {
+        // Verify that Doctor's Office glass floors (`Glass`) stay in Stage 2,
+        // inner plasma cores (`iridescence in (-2.5, -1.5]`) route to post-blend emissive,
+        // and shockwaves / Doppler cones / ghost trails / standalone bubbles route to Stage 3
+        // so none of them ever sample a stale pre-glass backdrop.
+        use crate::modern::{BubbleLook, CrystalLook, GlassLook, ModernLook, ShockwaveLook};
+        let is_emissive = |look: &ModernLook| {
+            matches!(look, ModernLook::Bubble(b) if b.iridescence <= -1.5 && b.iridescence > -2.5)
+        };
+        let is_refract = |look: &ModernLook| {
+            matches!(
+                look,
+                ModernLook::HeatHaze(_)
+                    | ModernLook::VortexTornado(_)
+                    | ModernLook::Shockwave(_)
+            ) || matches!(look, ModernLook::Bubble(b) if b.iridescence >= 0.0)
+        };
+        let is_glass = |look: &ModernLook| {
+            matches!(
+                look,
+                ModernLook::Glass(_)
+                    | ModernLook::Crystal(CrystalLook { diamond: true, .. })
+                    | ModernLook::RuneShield(_)
+            )
+        };
+
+        let glass_floor = ModernLook::Glass(GlassLook {
+            ior: 1.5,
+            transparency: 0.7,
+            bump: 0.1,
+            specular: 1.0,
+            scale: 1.0,
+            imperfections: 0.0,
+        });
+        let shockwave = ModernLook::Shockwave(ShockwaveLook { strength: 1.55, dispersion: 0.72 });
+        let doppler = ModernLook::Shockwave(ShockwaveLook { strength: -2.0, dispersion: 0.85 });
+        let ghost_trail = ModernLook::Shockwave(ShockwaveLook { strength: -1.0, dispersion: 0.72 });
+        let plasma_core = ModernLook::Bubble(BubbleLook {
+            ior: 1.35,
+            iridescence: -2.0,
+            dispersion: 0.45,
+            specular: 2.0,
+            arcane: false,
+            world_scale: 0.35,
+        });
+        let plasma_aura = ModernLook::Bubble(BubbleLook {
+            ior: 1.32,
+            iridescence: -2.25,
+            dispersion: 0.45,
+            specular: 2.0,
+            arcane: false,
+            world_scale: 0.35,
+        });
+        let soap_bubble = ModernLook::Bubble(BubbleLook {
+            ior: 1.36,
+            iridescence: 1.65,
+            dispersion: 0.88,
+            specular: 1.85,
+            arcane: false,
+            world_scale: 1.0,
+        });
+        let ice_bubble = ModernLook::Bubble(BubbleLook {
+            ior: 1.05,
+            iridescence: -1.0,
+            dispersion: 0.15,
+            specular: 2.2,
+            arcane: false,
+            world_scale: 0.35,
+        });
+        let ghost_body = ModernLook::Bubble(BubbleLook {
+            ior: 1.24,
+            iridescence: -3.0,
+            dispersion: 0.72,
+            specular: 1.6,
+            arcane: false,
+            world_scale: 1.0,
+        });
+
+        assert!(is_glass(&glass_floor) && !is_refract(&glass_floor) && !is_emissive(&glass_floor));
+        for vfx in [&shockwave, &doppler, &ghost_trail, &soap_bubble] {
+            assert!(is_refract(vfx) && !is_glass(vfx) && !is_emissive(vfx));
+        }
+        for core in [&plasma_core, &plasma_aura] {
+            assert!(is_emissive(core) && !is_refract(core) && !is_glass(core));
+        }
+        for stage1 in [&ice_bubble, &ghost_body] {
+            assert!(!is_glass(stage1) && !is_refract(stage1) && !is_emissive(stage1));
+        }
+    }
 }

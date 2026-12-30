@@ -2935,7 +2935,7 @@ impl Menu {
                                 let eff = settings.display.effective_updated_models();
                                 let pill_label = format!(
                                     "{}: {}",
-                                    t(lang, "Updated Models", "Modèles modernisés", "Modelos actualizados", "Modelli aggiornati", "Neue Modelle"),
+                                    t(lang, "Modern Models", "Modèles modernes", "Modelos modernos", "Modelli moderni", "Moderne Modelle"),
                                     i18n::on_off(eff, lang)
                                 );
                                 status_pill(ui, &pill_label, if eff { p.emerald } else { p.ink_muted });
@@ -3948,45 +3948,135 @@ impl Menu {
 
                             let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
                             if f.toggled() {
-                                settings.display.modern_materials = !settings.display.modern_materials;
-                            }
-                            setting_row(
-                                ui,
-                                row_w,
-                                t(lang, "Remastered materials", "Matériaux remasterisés", "Materiales remasterizados", "Materiali rimasterizzati", "Moderne Materialien"),
-                                t(
-                                    lang,
-                                    "Refractive water, wind-swept foliage, cloth, parallax, and PBR.",
-                                    "Eau réfractive, feuillage au vent, tissus, parallaxe et PBR.",
-                                    "Agua refractiva, follaje animado, tela, paralaje y PBR.",
-                                    "Acqua rifrattiva, fogliame al vento, tessuti, parallasse e PBR.",
-                                    "Wasserbrechung, Wind-Vegetation, Stoff, Parallaxe und PBR.",
-                                ),
-                                f,
-                                |ui| {
-                                    toggle_with_label(ui, &mut settings.display.modern_materials, lang);
-                                },
-                            );
-
-                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
-                            if f.toggled() {
                                 settings.display.updated_models = !settings.display.updated_models;
                             }
                             setting_row(
                                 ui,
                                 row_w,
-                                t(lang, "Updated models", "Modèles modernisés", "Modelos actualizados", "Modelli aggiornati", "Aktualisierte Modelle"),
+                                t(lang, "Modern models", "Modèles modernes", "Modelos modernos", "Modelli moderni", "Moderne Modelle"),
                                 t(
                                     lang,
-                                    "Redesigned 3D props, powerup cans, Shock Rocket, gems, and mods.",
-                                    "Objets 3D, bidons, Roquette, joyaux et modèles personnalisés.",
-                                    "Objetos 3D, latas, Cohete, gemas y modelos personalizados.",
-                                    "Oggetti 3D, lattine, Razzo, gemme e modelli personalizzati.",
-                                    "Neue 3D-Objekte, Dosen, Schockrakete, Edelsteine und Mods.",
+                                    "Adds some reworked models, characters stay the same.",
+                                    "Ajoute des modèles retravaillés, les personnages restent identiques.",
+                                    "Añade modelos rehechos; los personajes se mantienen iguales.",
+                                    "Aggiunge modelli rifatti, i personaggi restano invariati.",
+                                    "Fügt überarbeitete Modelle hinzu, Charaktere bleiben unverändert.",
                                 ),
                                 f,
                                 |ui| {
                                     toggle_with_label(ui, &mut settings.display.updated_models, lang);
+                                },
+                            );
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.updated_textures = !settings.display.updated_textures;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                t(lang, "Updated textures", "Textures améliorées", "Texturas actualizadas", "Texture aggiornate", "Aktualisierte Texturen"),
+                                t(
+                                    lang,
+                                    "Changes some textures completely, updates others with more detail, bump, etc.",
+                                    "Remplace certaines textures et ajoute relief, détails et bump aux autres.",
+                                    "Cambia algunas texturas por completo y mejora otras con detalle y relieve.",
+                                    "Sostituisce alcune texture e aggiorna le altre con dettagli e rilievo.",
+                                    "Ersetzt einige Texturen komplett und ergänzt andere um Details, Bump usw.",
+                                ),
+                                f,
+                                |ui| {
+                                    toggle_with_label(ui, &mut settings.display.updated_textures, lang);
+                                },
+                            );
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.modern_water_glass = !settings.display.modern_water_glass;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                t(lang, "Modern water & glass", "Eau et verre modernes", "Agua y cristal modernos", "Acqua e vetro moderni", "Modernes Wasser & Glas"),
+                                t(
+                                    lang,
+                                    "Refractive animated water, mirrors, glass, and crystals.",
+                                    "Eau animée réfractive, miroirs, verre et cristaux.",
+                                    "Agua animada con refracción, espejos, cristal y gemas.",
+                                    "Acqua animata rifrattiva, specchi, vetro e cristalli.",
+                                    "Animiertes Wasser mit Brechung, Spiegel, Glas und Kristalle.",
+                                ),
+                                f,
+                                |ui| {
+                                    toggle_with_label(ui, &mut settings.display.modern_water_glass, lang);
+                                },
+                            );
+
+                            if settings.display.modern_water_glass {
+                                let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                                if f.toggled() {
+                                    settings.display.ambient_ripples = !settings.display.ambient_ripples;
+                                }
+                                setting_row(
+                                    ui,
+                                    row_w,
+                                    t(lang, "Water ripples", "Ondulations de l'eau", "Ondas en el agua", "Increspature acqua", "Wasserwellen"),
+                                    t(
+                                        lang,
+                                        "Gentle ambient ripples across modern water surfaces.",
+                                        "Légères ondulations ambiantes sur l'eau moderne.",
+                                        "Suaves ondas ambientales sobre el agua moderna.",
+                                        "Leggere increspature ambientali sull'acqua moderna.",
+                                        "Sanfte Umgebungs-Wellen auf modernen Wasserflächen.",
+                                    ),
+                                    f,
+                                    |ui| {
+                                        toggle_with_label(ui, &mut settings.display.ambient_ripples, lang);
+                                    },
+                                );
+                            }
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.modern_foliage_cloth = !settings.display.modern_foliage_cloth;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                t(lang, "Modern foliage & cloth", "Végétation et tissu modernes", "Follaje y tela modernos", "Fogliame e tessuti moderni", "Moderne Vegetation & Stoff"),
+                                t(
+                                    lang,
+                                    "3D grass, scattered plants, wind sway, cloth physics, and footprints.",
+                                    "Herbe 3D, plantes, vent, physique des tissus et empreintes.",
+                                    "Hierba 3D, plantas, viento, física de tela y huellas.",
+                                    "Erba 3D, piante, vento, fisica dei tessuti e impronte.",
+                                    "3D-Gras, Pflanzen, Windbewegung, Stoffphysik und Fußspuren.",
+                                ),
+                                f,
+                                |ui| {
+                                    toggle_with_label(ui, &mut settings.display.modern_foliage_cloth, lang);
+                                },
+                            );
+
+                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            if f.toggled() {
+                                settings.display.modern_vfx = !settings.display.modern_vfx;
+                            }
+                            setting_row(
+                                ui,
+                                row_w,
+                                t(lang, "Modern effects & atmosphere", "Effets et atmosphère modernes", "Efectos y atmósfera modernos", "Effetti e atmosfera moderni", "Moderne Effekte & Atmosphäre"),
+                                t(
+                                    lang,
+                                    "Volumetric flames, god rays, lens flares, shockwaves, rain, and bloom.",
+                                    "Flammes volumétriques, rayons lumineux, reflets, pluie et bloom.",
+                                    "Llamas volumétricas, rayos de luz, destellos, ondas, lluvia y bloom.",
+                                    "Fiamme volumetriche, raggi di luce, riflessi, onde, pioggia e bloom.",
+                                    "Volumetrisches Feuer, Lichtstrahlen, Blendenflecke, Regen und Bloom.",
+                                ),
+                                f,
+                                |ui| {
+                                    toggle_with_label(ui, &mut settings.display.modern_vfx, lang);
                                 },
                             );
 
@@ -4064,119 +4154,128 @@ impl Menu {
                                 );
                             }
 
-                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
-                            if f.toggled() {
-                                settings.display.ambient_ripples = !settings.display.ambient_ripples;
-                            }
-                            setting_row(
-                                ui,
-                                row_w,
-                                t(lang, "Water ripples", "Ondulations de l'eau", "Ondas en el agua", "Increspature acqua", "Wasserwellen"),
-                                t(
-                                    lang,
-                                    "Gentle ambient ripples across modern water surfaces.",
-                                    "Légères ondulations ambiantes sur l'eau moderne.",
-                                    "Suaves ondas ambientales sobre el agua moderna.",
-                                    "Leggere increspature ambientali sull'acqua moderna.",
-                                    "Sanfte Umgebungs-Wellen auf modernen Wasserflächen.",
-                                ),
-                                f,
-                                |ui| {
-                                    toggle_with_label(ui, &mut settings.display.ambient_ripples, lang);
-                                },
-                            );
-
                             ui.add_space(10.0);
                             ui.separator();
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("RAY TRACING").font(semibold(11.5)).color(p.ink));
-                                ui.label(
-                                    egui::RichText::new(t(
-                                        lang,
-                                        "EXPERIMENTAL",
-                                        "EXPÉRIMENTAL",
-                                        "EXPERIMENTAL",
-                                        "SPERIMENTALE",
-                                        "EXPERIMENTELL",
-                                    ))
-                                    .font(semibold(10.5))
-                                    .color(p.accent),
-                                );
-                            });
+                            ui.label(
+                                egui::RichText::new(t(
+                                    lang,
+                                    "MODERN LIGHTING",
+                                    "ÉCLAIRAGE MODERNE",
+                                    "ILUMINACIÓN MODERNA",
+                                    "ILLUMINAZIONE MODERNA",
+                                    "MODERNE BELEUCHTUNG",
+                                ))
+                                .font(semibold(11.5))
+                                .color(p.ink),
+                            );
                             ui.add_space(2.0);
                             let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                            let mut ml = settings.display.modern_lighting;
                             if f.toggled() {
-                                settings.display.rt_gi = !settings.display.rt_gi;
+                                ml = !ml;
+                                settings.display.set_modern_lighting(ml);
                             }
                             setting_row(
                                 ui,
                                 row_w,
+                                t(lang, "Modern lighting", "Éclairage moderne", "Iluminación moderna", "Illuminazione moderna", "Moderne Beleuchtung"),
                                 t(
                                     lang,
-                                    "RT Global Illumination",
-                                    "Illumination globale RT",
-                                    "Iluminación global RT",
-                                    "Illuminazione globale RT",
-                                    "RT-Global-Illumination",
-                                ),
-                                t(
-                                    lang,
-                                    "Real-time ray-traced multi-bounce lighting (F4 live toggle).",
-                                    "Éclairage indirect ray-tracé en temps réel (F4 en jeu).",
-                                    "Iluminación indirecta por ray tracing en vivo (F4).",
-                                    "Illuminazione indiretta ray-traced dal vivo (F4).",
-                                    "Echtzeit-Raytracing-Umgebungslicht (F4 im Spiel).",
+                                    "Real-time ray-traced lighting, shadows, and reflections. Heavy on performance.",
+                                    "Éclairage, ombres et reflets ray-tracés en temps réel. Très gourmand en performances.",
+                                    "Iluminación, sombras y reflejos con ray tracing en tiempo real. Alto impacto en rendimiento.",
+                                    "Illuminazione, ombre e riflessi ray-traced in tempo reale. Molto pesante sulle prestazioni.",
+                                    "Echtzeit-Raytracing für Licht, Schatten und Reflexionen. Sehr leistungsintensiv.",
                                 ),
                                 f,
                                 |ui| {
-                                    toggle_with_label(ui, &mut settings.display.rt_gi, lang);
+                                    let prev = ml;
+                                    toggle_with_label(ui, &mut ml, lang);
+                                    if ml != prev {
+                                        settings.display.set_modern_lighting(ml);
+                                    }
                                 },
                             );
 
-                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
-                            if f.toggled() {
-                                settings.display.rt_shadows = !settings.display.rt_shadows;
-                            }
-                            setting_row(
-                                ui,
-                                row_w,
-                                t(lang, "RT Shadows", "Ombres RT", "Sombras RT", "Ombre RT", "RT-Schatten"),
-                                t(
-                                    lang,
-                                    "Ray-traced soft sun & torch shadows on world and characters.",
-                                    "Ombres ray-tracées douces du soleil et des torches.",
-                                    "Sombras suaves por ray tracing de sol y antorchas.",
-                                    "Ombre morbide ray-traced di sole e torce.",
-                                    "Weiche Raytracing-Sonnen- und Fackelschatten.",
-                                ),
-                                f,
-                                |ui| {
-                                    toggle_with_label(ui, &mut settings.display.rt_shadows, lang);
-                                },
-                            );
+                            if settings.display.modern_lighting {
+                                let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                                if f.toggled() {
+                                    settings.display.rt_gi = !settings.display.rt_gi;
+                                }
+                                setting_row(
+                                    ui,
+                                    row_w,
+                                    t(
+                                        lang,
+                                        "RT Global Illumination",
+                                        "Illumination globale RT",
+                                        "Iluminación global RT",
+                                        "Illuminazione globale RT",
+                                        "RT-Global-Illumination",
+                                    ),
+                                    t(
+                                        lang,
+                                        "Real-time ray-traced multi-bounce lighting (F4 live toggle).",
+                                        "Éclairage indirect ray-tracé en temps réel (F4 en jeu).",
+                                        "Iluminación indirecta por ray tracing en vivo (F4).",
+                                        "Illuminazione indiretta ray-traced dal vivo (F4).",
+                                        "Echtzeit-Raytracing-Umgebungslicht (F4 im Spiel).",
+                                    ),
+                                    f,
+                                    |ui| {
+                                        toggle_with_label(ui, &mut settings.display.rt_gi, lang);
+                                    },
+                                );
 
-                            let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
-                            if f.toggled() {
-                                settings.display.rt_reflections = !settings.display.rt_reflections;
+                                let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                                if f.toggled() {
+                                    settings.display.rt_shadows = !settings.display.rt_shadows;
+                                }
+                                setting_row(
+                                    ui,
+                                    row_w,
+                                    t(lang, "RT Shadows", "Ombres RT", "Sombras RT", "Ombre RT", "RT-Schatten"),
+                                    t(
+                                        lang,
+                                        "Ray-traced soft sun & torch shadows on world and characters.",
+                                        "Ombres ray-tracées douces du soleil et des torches.",
+                                        "Sombras suaves por ray tracing de sol y antorchas.",
+                                        "Ombre morbide ray-traced di sole e torce.",
+                                        "Weiche Raytracing-Sonnen- und Fackelschatten.",
+                                    ),
+                                    f,
+                                    |ui| {
+                                        toggle_with_label(ui, &mut settings.display.rt_shadows, lang);
+                                    },
+                                );
+
+                                let f = if modern_enabled { nav.slot() } else { SlotFocus::disabled() };
+                                if f.toggled() {
+                                    settings.display.rt_reflections = !settings.display.rt_reflections;
+                                }
+                                setting_row(
+                                    ui,
+                                    row_w,
+                                    t(lang, "RT Reflections", "Reflets RT", "Reflejos RT", "Riflessi RT", "RT-Reflexionen"),
+                                    t(
+                                        lang,
+                                        "Hybrid ray-traced reflections on wet, icy & metallic surfaces.",
+                                        "Reflets ray-tracés hybrides sur eau, glace et métaux.",
+                                        "Reflejos híbridos ray tracing en agua, hielo y metales.",
+                                        "Riflessi ray-traced ibridi su superfici bagnate e metalli.",
+                                        "Hybride Raytracing-Reflexionen auf Wasser, Eis & Metall.",
+                                    ),
+                                    f,
+                                    |ui| {
+                                        toggle_with_label(ui, &mut settings.display.rt_reflections, lang);
+                                    },
+                                );
+
+                                if !settings.display.rt_gi && !settings.display.rt_shadows && !settings.display.rt_reflections {
+                                    settings.display.modern_lighting = false;
+                                }
                             }
-                            setting_row(
-                                ui,
-                                row_w,
-                                t(lang, "RT Reflections", "Reflets RT", "Reflejos RT", "Riflessi RT", "RT-Reflexionen"),
-                                t(
-                                    lang,
-                                    "Hybrid ray-traced reflections on wet, icy & metallic surfaces.",
-                                    "Reflets ray-tracés hybrides sur eau, glace et métaux.",
-                                    "Reflejos híbridos ray tracing en agua, hielo y metales.",
-                                    "Riflessi ray-traced ibridi su superfici bagnate e metalli.",
-                                    "Hybride Raytracing-Reflexionen auf Wasser, Eis & Metall.",
-                                ),
-                                f,
-                                |ui| {
-                                    toggle_with_label(ui, &mut settings.display.rt_reflections, lang);
-                                },
-                            );
                         });
                     });
             }

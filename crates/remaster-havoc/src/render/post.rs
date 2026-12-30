@@ -582,6 +582,7 @@ impl PostPass {
         targets_gen: u64,
         target: &wgpu::TextureView,
         modern: bool,
+        modern_vfx: bool,
         overrides: PostOverrides,
         heat_emitters: &[[f32; 4]],
     ) {
@@ -703,10 +704,12 @@ impl PostPass {
         let m_fx = overrides.music_fx.clamp(0.0, 1.0);
         let m_beat = overrides.music_beat.clamp(0.0, 1.0) * m_fx;
         let m_bass = overrides.music_bass.clamp(0.0, 1.0) * m_fx;
-        let bloom_strength = if modern {
+        let bloom_strength = if modern && modern_vfx {
             BLOOM_STRENGTH * (1.0 + m_bass * 0.45 + m_beat * 0.95)
-        } else {
+        } else if !modern {
             CLASSIC_OVERLIGHT_STRENGTH * (1.0 + m_bass * 0.30 + m_beat * 0.75)
+        } else {
+            0.0
         };
         let u = PostUniform {
             params: [
@@ -719,12 +722,12 @@ impl PostPass {
         queue.write_buffer(&self.tonemap_u, 0, bytemuck::bytes_of(&u));
 
         let mut emitters = [[0.0f32; 4]; MAX_HEAT_EMITTERS];
-        let heat_count = if modern { heat_emitters.len().min(MAX_HEAT_EMITTERS) } else { 0 };
+        let heat_count = if modern && modern_vfx { heat_emitters.len().min(MAX_HEAT_EMITTERS) } else { 0 };
         for (i, &e) in heat_emitters.iter().take(heat_count).enumerate() {
             emitters[i] = e;
         }
         let vp = Mat4::from_cols_array_2d(&camera.view_proj);
-        let dof_active = modern && overrides.dof_aperture > 0.001;
+        let dof_active = modern && modern_vfx && overrides.dof_aperture > 0.001;
         let extras = TonemapExtras {
             inv_view_proj: vp.inverse().to_cols_array_2d(),
             eye_time: [camera.eye[0], camera.eye[1], camera.eye[2], camera.time[0]],
@@ -901,7 +904,7 @@ mod tests {
         assert!(!copy_blend);
         assert!(post.era_capturing);
         let mut enc = device.create_command_encoder(&Default::default());
-        post.render(&device, &queue, &mut enc, size, size, false, false, true, &cam, &depth_view, &hdr_view, 1, &snap_view, false, PostOverrides::default(), &[]);
+        post.render(&device, &queue, &mut enc, size, size, false, false, true, &cam, &depth_view, &hdr_view, 1, &snap_view, false, false, PostOverrides::default(), &[]);
         assert!(post.era_targets.is_some(), "snapshot render must NOT release era_targets before commit_era_snapshot");
         post.commit_era_snapshot(&mut enc, copy_blend, true, Some(0.45));
         assert!(!post.era_capturing);
@@ -910,7 +913,7 @@ mod tests {
 
         // 2. First live transition frame must keep `era_transition` active & composite `era_targets`.
         let mut enc2 = device.create_command_encoder(&Default::default());
-        post.render(&device, &queue, &mut enc2, size, size, false, false, true, &cam, &depth_view, &hdr_view, 1, &out_view, true, PostOverrides::default(), &[]);
+        post.render(&device, &queue, &mut enc2, size, size, false, false, true, &cam, &depth_view, &hdr_view, 1, &out_view, true, true, PostOverrides::default(), &[]);
         assert!(post.era_transition_active(), "era transition must remain active on live frames");
         assert!(post.era_targets.is_some());
         queue.submit([enc2.finish()]);

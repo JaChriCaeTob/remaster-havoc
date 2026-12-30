@@ -22,7 +22,9 @@ Remaster Havoc installs cleanly alongside your existing PC copy of *Rayman 3: Ho
 
 ---
 
-## Highlights (v1.13.0)
+## Highlights (v1.13.1)
+
+- **Modular Per-Feature Graphics Toggles, Decoupled Modern Lighting (Ray Tracing) & Pure Optical Shock Rocket Shockwave:** Toggle every visual upgrade independently across the Main Menu, Pause Menu (all 5 languages), and RecompLauncher (**Modern models**, **Updated textures**, **Modern water & glass**, **Modern foliage & cloth**, **Modern effects & atmosphere**, **Character shadows**, **Dynamic level lighting**, and **Modern lighting** moved out of Experimental with a performance note), letting you run 100% original 2003 textures and environments with just Ray Tracing enabled; fixes Doctor's Office / Shock Rocket refractive black patches; and upgrades the Shock Rocket blast wave to a clean, colorless edge-refraction shockwave.
 
 - **Automatic `ubi.ini` / OS Locale Detection, Full 5-Language Menus & Volumetric 3D Vortex Cyclone** — Auto-detects language on first launch from Rayman 3's `ubi.ini` (Windows, UAC VirtualStore, and Wine/Lutris/Heroic/Bottles/CrossOver/Whisky prefixes) with OS locale fallback, plus custom install folder discovery via `ubi.ini` `Directory=` and Windows Registry; translates every Main Menu, Level Select, Options, Pause, Cheats, Photo Mode, HUD, and Achievement screen in **English, Français, Español, Italiano, and Deutsch**; replaces the 2D Vortex attack with a **28-step raymarched 3D volumetric cyclone** with cyclonic refraction & helical wind ribbons; upgrades rolling snowballs to an **object-space rolling octahedral snow shader**; and fixes looping timer-switch expiry audio and `tower_20` / `mount_50` secrets.
 
@@ -71,10 +73,10 @@ Remaster Havoc installs directly alongside your existing Rayman 3 files without 
 
 ### Linux (Steam / Proton, Lutris, Heroic, Bottles, Wine)
 
-**From a release archive (or portable AppImage `Remaster_Havoc-1.13.0-x86_64.AppImage`):**
+**From a release archive (or portable AppImage `Remaster_Havoc-1.13.1-x86_64.AppImage`):**
 ```sh
-tar -xzf remaster-havoc-1.13.0-linux-x86_64.tar.gz
-cd remaster-havoc-1.13.0-linux-x86_64
+tar -xzf remaster-havoc-1.13.1-linux-x86_64.tar.gz
+cd remaster-havoc-1.13.1-linux-x86_64
 ./install.sh
 ```
 
@@ -100,7 +102,7 @@ To uninstall cleanly at any time:
 
 **Option A — Windows Installer (`.exe`):**
 1. Ensure *Rayman 3: Hoodlum Havoc* is already installed.
-2. Run `RemasterHavoc-Setup-1.13.0.exe`.
+2. Run `RemasterHavoc-Setup-1.13.1.exe`.
 3. Confirm or browse to your Rayman 3 folder (e.g., `C:\GOG Games\Rayman 3`). Setup verifies `Gamedatabin\fix.lvl` and core archives before installing.
 4. Launch **Rayman 3: Remaster Havoc** from the Desktop or Start Menu shortcut.
 
@@ -127,8 +129,8 @@ Have your PC copy of Rayman 3's `Gamedatabin` (and optional `videos/`) available
 
 **From a release archive:**
 ```sh
-tar -xzf remaster-havoc-1.13.0-macos-arm64.tar.gz   # or macos-x86_64
-cd remaster-havoc-1.13.0-macos-arm64
+tar -xzf remaster-havoc-1.13.1-macos-arm64.tar.gz   # or macos-x86_64
+cd remaster-havoc-1.13.1-macos-arm64
 ./install.sh
 ```
 

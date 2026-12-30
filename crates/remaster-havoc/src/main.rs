@@ -679,17 +679,17 @@ impl App {
                 r.window.set_fullscreen(want_fullscreen.then_some(Fullscreen::Borderless(None)));
             }
             r.egui.set_zoom_factor(self.settings.display.ui_scale);
+            let prev_rt = r.renderer.as_ref().is_some_and(|ren| ren.ray_tracing().any());
             if let Some(renderer) = r.renderer.as_mut() {
                 renderer.set_dlss_mode(self.settings.display.dlss);
                 renderer.set_quality(self.settings.display.quality);
                 renderer.set_render_scale(self.settings.display.render_scale);
-                renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
             }
             if let Some(view) = &mut self.view {
                 r.ensure_renderer(&self.settings.display);
                 let renderer = r.renderer.as_mut().expect("renderer initialized");
                 let want_modern = self.settings.display.effective_modern();
-                let was_modern = view.scene().map(|s| s.modern());
+                let was_modern = view.scene().map(|s| s.modern() || prev_rt);
                 if was_modern == Some(!want_modern) {
                     let size = (r.gpu.config.width, r.gpu.config.height);
                     let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
@@ -709,7 +709,10 @@ impl App {
                         );
                     }
                 }
+                renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
                 view.sync_display(&r.gpu.device, &r.gpu.queue, renderer, &self.settings.display);
+            } else if let Some(renderer) = r.renderer.as_mut() {
+                renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
             }
         }
         // Optional deterministic dev transition capture (`--era-transition <0..1>`): once the
@@ -725,11 +728,21 @@ impl App {
                         let mut prev_display = self.settings.display.clone();
                         prev_display.classic_graphics = target_modern;
                         if target_modern {
-                            prev_display.modern_materials = false;
+                            prev_display.updated_models = false;
+                            prev_display.updated_textures = false;
+                            prev_display.modern_water_glass = false;
+                            prev_display.modern_foliage_cloth = false;
+                            prev_display.modern_vfx = false;
+                            prev_display.modern_lighting = false;
                         } else {
                             prev_display.classic_graphics = false;
-                            prev_display.modern_materials = true;
+                            prev_display.updated_models = true;
+                            prev_display.updated_textures = true;
+                            prev_display.modern_water_glass = true;
+                            prev_display.modern_foliage_cloth = true;
+                            prev_display.modern_vfx = true;
                         }
+                        renderer.set_ray_tracing(prev_display.effective_ray_tracing());
                         view.sync_display(&r.gpu.device, &r.gpu.queue, renderer, &prev_display);
                         let camera = view.camera_uniform(size.0 as f32 / size.1.max(1) as f32);
                         let water_input = view.water_input();
@@ -747,6 +760,7 @@ impl App {
                                 Some(fixed_t),
                             );
                         }
+                        renderer.set_ray_tracing(self.settings.display.effective_ray_tracing());
                         view.sync_display(&r.gpu.device, &r.gpu.queue, renderer, &self.settings.display);
                         self.dev.era_transition_armed = true;
                     }

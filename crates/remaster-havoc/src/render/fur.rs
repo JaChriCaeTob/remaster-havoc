@@ -166,7 +166,7 @@ impl FurPass {
         layer_scale: f32,
     ) {
         self.prepared.clear();
-        if !scene.modern() || !scene.updated_models() || layer_scale <= 0.0 {
+        if !scene.features().modern_models || layer_scale <= 0.0 {
             return;
         }
         let sun = sun_to_light.normalize_or(Vec3::new(0.28, -0.22, 0.93));
