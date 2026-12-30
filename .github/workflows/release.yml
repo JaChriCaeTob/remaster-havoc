@@ -50,37 +50,8 @@ jobs:
 
   build-macos:
     name: Build macos (arm64 + x86_64)
-    # Single Apple Silicon macos-15 runner builds both arm64 natively and x86_64 via universal
-    # macOS SDK (~10 min total; macos-14 is retired).
-    runs-on: macos-15
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build & package macOS arm64 archive
-        run: ./packaging/package-release.sh --target "aarch64-apple-darwin"
-
-      - name: Build & package macOS x86_64 archive
-        run: ./packaging/package-release.sh --target "x86_64-apple-darwin"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-macos
-          path: dist/*.tar.gz
-
-  build-macos-fallback:
-    name: Build macos fallback (macos-15-intel)
-    # If GitHub's macos-15 Apple Silicon queue drops or fails to acquire a runner at the
-    # 15-minute acquisition cap (which may report `failure` OR `cancelled`), automatically
-    # retry on the separate macos-15-intel pool before publishing.
-    needs: [build-macos]
-    if: always() && needs.build-macos.result != 'success'
+    # Use macos-15-intel as primary to avoid GitHub's congested macOS arm64 runner queue;
+    # the universal macOS SDK cross-compiles both aarch64-apple-darwin and x86_64-apple-darwin.
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
@@ -103,9 +74,36 @@ jobs:
           name: release-macos
           path: dist/*.tar.gz
 
+  build-macos-fallback:
+    name: Build macos fallback (macos-15)
+    # Automatic fallback to Apple Silicon macos-15 pool if macos-15-intel fails or times out acquisition.
+    needs: [build-macos]
+    if: always() && needs.build-macos.result != 'success'
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build & package macOS arm64 archive
+        run: ./packaging/package-release.sh --target "aarch64-apple-darwin"
+
+      - name: Build & package macOS x86_64 archive
+        run: ./packaging/package-release.sh --target "x86_64-apple-darwin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*.tar.gz
+
   build-macos-fallback-2:
     name: Build macos fallback 2 (macos-26)
-    # Third independent macOS runner pool if both macos-15 and macos-15-intel are congested.
+    # Third independent macOS runner pool if both macos-15-intel and macos-15 are congested.
     needs: [build-macos, build-macos-fallback]
     if: always() && needs.build-macos.result != 'success' && needs.build-macos-fallback.result != 'success'
     runs-on: macos-26
