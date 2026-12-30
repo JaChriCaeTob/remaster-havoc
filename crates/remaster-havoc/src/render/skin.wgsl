@@ -175,16 +175,24 @@ fn skin_and_emit(d: GpuSkinDraw, corner: SkinRestCorner, out_vi: u32) {
         let m1 = bones[bone_base + b1];
         let w = v.weights;
 
-        var dqs_ok = use_dqs && (m0.info.y > 0.5) && (m1.info.y > 0.5);
+        let s0 = m0.info.x;
+        var dqs_ok = use_dqs
+            && (m0.info.y > 0.5)
+            && (m1.info.y > 0.5)
+            && (abs(m1.info.x - s0) <= max(s0, m1.info.x) * 0.005);
         var m2 = m0;
         var m3 = m0;
         if (w.z > 0.0) {
             m2 = bones[bone_base + b2];
-            dqs_ok = dqs_ok && (m2.info.y > 0.5);
+            dqs_ok = dqs_ok
+                && (m2.info.y > 0.5)
+                && (abs(m2.info.x - s0) <= max(s0, m2.info.x) * 0.005);
         }
         if (w.w > 0.0) {
             m3 = bones[bone_base + b3];
-            dqs_ok = dqs_ok && (m3.info.y > 0.5);
+            dqs_ok = dqs_ok
+                && (m3.info.y > 0.5)
+                && (abs(m3.info.x - s0) <= max(s0, m3.info.x) * 0.005);
         }
 
         if (dqs_ok) {

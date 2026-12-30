@@ -2,6 +2,24 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.15.0] — 2026-12-30 — Final Boss Remaster, Unified Refractive Glass Energy Shields, 3D Knaaren Tower Grates, Boss HUD & Skinning Fixes, and Windows Installer Fix
+
+### Added
+- **3D Forged Knaaren Tower Lattice Grates (`render/tower_grate.rs`, `render/level.rs`)**: Replaced flat 2D alpha-cutout Tower grate cards (`tower/tow_grid2.gf` in *Tower_40* and `tower/tow_grid.gf` in *Tower_10* / *Tower_20*) in Modern + Updated Models mode with surface-conforming 3D forged bronze-iron metalwork (pinched hexagonal diagonal bars, 40°-beveled diamond collar plates, double-sided hammered brass dome rivets, curled wrought-iron scroll hooks, flush pillar/curb clipping) and a `OnceLock`-cached 512×512 PBR normal/metallic/roughness atlas. Classic 2003 (`F1`) and Original Models (`M`) stay untouched.
+- **Purple Arcane Magic Orb & Orbiting Lightning VFX (`r3-sim/src/effects.rs`, `r3-sim/src/world.rs`, `render/flame.wgsl`, `render/effects.rs`)**: Replaced Reflux's small orange flame projectile in the final bossfight (*lept_15*) with a swirling 3D volumetric purple dark-magic orb (Palette 11) wrapped in 3 tightly orbiting crackling electric-purple lightning arcs.
+
+### Improved
+- **Unified Translucent Colored-Glass Refractive Energy Shields (`render/crystal.wgsl`, `render/level.rs`, `render/characters.rs`, `render/effects.rs`)**: Reworked energy shields game-wide (`Tower_40` rune shield & protection aura, `lept_15` top back orb & 25u repel dome, `Knaar_60` & `Knaar_10..60` shields, and Hoodsorcerer barriers) into Stage 3 alpha-blended translucent colored-glass force walls with Beer-Lambert interior transmission, curved screen-space optical refraction, subtle chromatic dispersion, undulating ripples, acid-etched runes, Fresnel sky reflection, and a soft-knee HDR cap to eliminate neon whiteout.
+- **Brightened Final Bossfight Arena Lighting (`render/lighting.rs`, `render/characters.rs`, `render/level.rs`)**: Lifted *lept_15*'s crushed straight-down zenith lighting and negative-RLI stone arena shadows with balanced 360° stormy amethyst key, sky rim, cross-axis fill, and Reflux magma chest bounce lighting in Modern mode.
+
+### Fixed
+- **Dual-Quaternion Skinning Stretching on Scaled/Sheared Bones (`render/characters.rs`, `render/skin.wgsl`)**: Enforced strict column orthogonality (`≤ 0.5%` shear) and uniform scale matching across multi-bone vertices before running GPU/CPU DQS (falling back cleanly to exact affine LBS when bones squash, stretch, or scale differently), eliminating Reflux's extreme jaw stretching during attacks and back-crystal tearing when struck in *Tower_40* Stage 2 — as well as similar artifacts game-wide.
+- **Game-Wide Boss Health Bar HUD (`r3-sim/src/game_flow.rs`, `r3-sim/src/world.rs`)**: Fixed boss health bars freezing or hiding incorrectly across *Reflux's Awakening* (`Tower_40` DSG `Int_32`), Twin Hoodlum Airships (`SET_mTwinBF` shared HP), *Swamp_50* Count Razoff (`Int_9` clamp), and *lept_15* final Reflux defeat cutscenes.
+- **`Tower_40` Phase 3 Rising & Dissolving Stone Blocks Timing (`r3-sim/src/world.rs`)**: Reset Phase 2's leaked `1.3×` rage animation rate entering Phase 3 (restoring the full rising-stones intro and Mega-Beam cadence) and normalized Act 2 shatter-dissolve progress smoothly across the full range instead of jumping halfway dissolved.
+- **Windows Inno Setup Installer Unauthorized-Character Error (`packaging/windows/remaster-havoc.iss`, `packaging/windows/install.ps1`, `.github/workflows/ci.yml`)**: Fixed Issue #4 where `MyAppName` (`"Rayman 3: Remaster Havoc"`) leaked a colon (`:`) into the hidden Start Menu `DefaultGroupName` and desktop/Start Menu `.lnk` filenames, causing Inno Setup to reject valid install paths right before installing. Added a CI static validator and `ISCC.exe` compile check, plus updated GOG (`1207658930`) and Ubisoft Connect install auto-detection.
+
+---
+
 ## [1.14.0] — 2026-12-30 — Instant Lazy Startup, Branded Loading Screens, Cutscene Theater & Soundtrack Jukebox, Fairy Council Menu Ambiance & Major QOL Suite
 
 ### Added

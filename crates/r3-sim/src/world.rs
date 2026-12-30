@@ -3960,12 +3960,33 @@ impl World {
                 }
             }
 
-            // 5b. Phase 1->2 cutscene reliability (`rule[6] -> rule[31] -> rule[32] -> rule[33] -> rule[5]`):
-            // Ensure Reflux and `YAM_mRay_Cine_I1` keep animating cleanly at 1.0x rate and never stall.
-            if matches!(rule_idx, Some(6 | 30 | 31 | 32 | 33 | 29)) {
-                if self.actors[rid].anim_rate <= 0.05 {
-                    self.actors[rid].anim_rate = 1.0;
+            // Keep `YAM_mRefluxTow40`'s actor `hit_points` mirrored to its live
+            // `Int_32` once `rule[0]` has initialized the encounter (safe because
+            // `YAM_mRefluxTow40` never reads `GetHitPoints`) so gamepad hit-rumble
+            // and diagnostics reflect live damage across all 3 phases.
+            if rule_idx != Some(0) {
+                if let Some(i32_hp) = self.actors[rid]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.vars.get(32))
+                    .map(Value::int)
+                {
+                    self.actors[rid].hit_points = i32_hp.clamp(0, 100);
+                    self.actors[rid].hit_points_max = 100;
                 }
+            }
+
+            // 5b. Cutscene & Phase 3 animation-rate safeguard (`rule[6] -> rule[31..=33]`,
+            // `rule[30]` Phase 2->3 rising stones, and Phase 3 combat `rule[15/9/16/28/21/22/24/25]`):
+            // Phase 2 rage (`Int_31 == 2`, HP <= 40) calls `FactorAnimationFrameRate(130)`
+            // (`anim_rate = 1.3`) and `macro@lvl:0x39e558` never resets it to `100`, which
+            // caused `rule[30]` (`state56`+`state57`) to cut the stone-rising sequence 1.06s
+            // short and sped up all Phase 3 animations by 30%. Lock cutscenes & Phase 3 to 1.0x!
+            if matches!(
+                rule_idx,
+                Some(6 | 30 | 31 | 32 | 33 | 29 | 15 | 9 | 16 | 28 | 21 | 22 | 24 | 25)
+            ) {
+                self.actors[rid].anim_rate = 1.0;
                 if matches!(rule_idx, Some(31 | 32 | 33 | 29)) {
                     if let Some(rc) = self.find("YAM_mRay_Cine_I1") {
                         self.actors[rc].active = true;
@@ -3975,7 +3996,8 @@ impl World {
                         }
                     }
                 }
-            } else if matches!(rule_idx, Some(1 | 5 | 15 | 16)) {
+            }
+            if matches!(rule_idx, Some(1 | 5 | 15 | 16)) {
                 // Once Reflux is firmly back in active gameplay, prevent leaked `Int_190 > 0`
                 // from keeping cinemascope bars stuck on.
                 let turns = self.actors[rid].mind.as_ref().map_or(0, |m| m.turns);
@@ -4085,22 +4107,41 @@ impl World {
             // 5f. Phase 3 disappearing spiral platforms (`rule[28]`, `rule[21]`, `rule[22]`):
             // Communicate exact dissolve act (`Int_71`: 1 = crystallize, 2 = shatter-dissolve)
             // to the shader AND spawn rising amethyst/cyan crystal embers off the active block!
+            // Also normalize Act 2's `VisualMaterial(0x107ae8)` offset to the full `2.0 -> 0.0`
+            // range expected by `shade_arcane_dissolve`:
+            // - In `rule[28]`, on the Act 1->2 flip tick (`Int_33 == now`), CPA still writes
+            //   `-91.6` (`-0.916`) before switching to `(2000 - elapsed) / 10` (`-2.0 -> 0.0`),
+            //   which caused a 1-frame jump to 54% shattered when the stone hid.
+            // - In `rule[21]`/`rule[22]`, Act 2 divides by `20` (`-1.0 -> 0.0`) instead of `10`,
+            //   which started Act 2 already 50% dissolved.
             if matches!(rule_idx, Some(28 | 21 | 22)) {
-                let (stage, spo_ptr) = self.actors[rid]
+                let (stage, i33, spo_ptr) = self.actors[rid]
                     .mind
                     .as_ref()
                     .map(|m| {
                         let i71 = m.vars.get(71).map_or(0, Value::int);
+                        let t33 = m.vars.get(33).map_or(0, Value::int);
                         let p = m
                             .vars
                             .get(75)
                             .and_then(Value::ptr)
                             .or_else(|| m.vars.get(74).and_then(Value::ptr));
-                        (i71, p)
+                        (i71, t33, p)
                     })
-                    .unwrap_or((0, None));
+                    .unwrap_or((0, 0, None));
                 if matches!(stage, 1 | 2) {
                     self.effects.arcane_dissolve_stage = stage as f32;
+                    if stage == 2 {
+                        let dissolve_mat = Ptr::new(r3_data::level::memory::FileId::Lvl, 0x107ae8);
+                        if self.texture_offsets.contains_key(&dissolve_mat) {
+                            let elapsed = (now as i64 - i33 as i64).clamp(0, 2000) as f32;
+                            if rule_idx == Some(28) && elapsed <= 0.5 {
+                                self.texture_offsets.insert(dissolve_mat, [0.0, -2.0]);
+                            } else if matches!(rule_idx, Some(21 | 22)) {
+                                self.texture_offsets.insert(dissolve_mat, [0.0, -((2000.0 - elapsed) / 1000.0)]);
+                            }
+                        }
+                    }
                     if let Some(sp) = spo_ptr.and_then(|p| self.spo_by_at.get(&p).copied()) {
                         let center = self.spos[sp].world.w_axis.truncate();
                         if center.is_finite() && center.length_squared() > 1.0 {
@@ -4133,17 +4174,9 @@ impl World {
                     .map(|b| b.index);
                 let pos = self.actors[a].position();
                 if rule_idx == Some(1) {
-                    // Homing fireballs hurled by Reflux toward the flying ship: roaring volumetric fire comet!
-                    let trail_vel = -self.actors[a].sighting().normalize_or(Vec3::Y) * 2.0 + Vec3::Z * 0.4;
-                    self.effects.emit_volumetric_fx(
-                        pos,
-                        trail_vel,
-                        2.55,
-                        2.65,
-                        crate::VolumetricFxKind::SolarFire,
-                        0.12,
-                        1.8,
-                    );
+                    // Homing arcane projectiles hurled by Reflux toward the flying ship:
+                    // glowing purple ball of magic wrapped in crackling 3D purple lightning!
+                    self.effects.emit_leptys_homing_orb(pos, self.actors[a].sighting(), a);
                 } else if rule_idx == Some(2) {
                     // Orbiting Leptys mines circling Reflux: crackling volumetric arcane plasma orb!
                     self.effects.emit_volumetric_fx(
@@ -4220,15 +4253,7 @@ impl World {
                     });
                 } else if rule_idx == Some(5) {
                     if let Some(hand) = self.channel_transform(a, 0x1b).map(|m| m.w_axis.truncate()) {
-                        self.effects.emit_volumetric_fx(
-                            hand,
-                            Vec3::new(0.0, 0.0, 0.9),
-                            2.45,
-                            2.65,
-                            crate::VolumetricFxKind::SolarFire,
-                            0.14,
-                            2.2,
-                        );
+                        self.effects.emit_leptys_homing_orb(hand, self.actors[a].sighting(), a);
                     }
                 }
                 // Highlight Reflux's vulnerable back crystal (`Module(0x25)`) with a subtle

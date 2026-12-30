@@ -1253,39 +1253,75 @@ fn hex_wall(p: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(max(edge, 0.0), hash);
 }
 
-// Mode 7 (`material.water2.x >= 6.5`) — Reflux's Multi-Color Glowing Arcane Magic-Wall Shield:
-// Replaces the flat low-res concentric ring shields (`charact/shield.gf` in `Tower_40`,
-// `charact/shield_l15.gf` in `lept_15`, `sfx/shlid.gf` in `knaar_*`) and golden barrier
-// curtains (`knagrott/kna_bouclier.gf`) with a refractive hexagonal magic wall, distinct
-// vivid HDR colors per concentric ring, sharpened incandescent Leptys runes, and bloom glow.
+// Mode 7 (`material.water2.x >= 6.5 && < 7.5`) — Unified Translucent Colored-Glass
+// Refractive Energy-Shield Force Wall (Stage 3 `level post-blend refract`,
+// `ALPHA_BLENDING`, `depth_write = false`, reading complete post-glass + post-blended `scene_bg`):
+//
+// Powers EVERY energy shield & magic barrier across the entire game:
+//   - Submode 0 (`water2.y < 0.5`): 4-ring concentric runic crystal-glass domes
+//     (`Tower_40` `charact/shield.gf` on `YAM_mRefBlob`, `lept_15` `charact/shield_l15.gf`
+//     on `NIN_m_RefLept15_Shield` with `water2.w > 0.5`)
+//   - Submode 1 (`water2.y in [0.5..1.5)`): Vertical golden stained-glass barrier curtain
+//     (`Knaar_60` `knagrott/kna_bouclier.gf`)
+//   - Submode 2 (`water2.y in [1.5..2.5)`): Radial concentric stained-glass mandala
+//     (`Knaar_10..60` `sfx/shlid.gf`)
+//   - Submode 3 (`water2.y in [2.5..3.5)`): 3D spherical dichroic crystal-glass arcane
+//     force domes (`lept_15` 25u boss repel barrier `water2.z < 0.5`, Hoodsorcerer
+//     protective domes/conduits, and `sfx/shockwave.gf`)
+//   - Submode 4 (`water2.y >= 3.5`): Radial royal-purple crystal-glass protection disc
+//     (`Tower_40` `sfx/protection.gf`)
+//
+// Design: real curved-glass optical refraction warping Reflux & the world behind,
+// low interior opacity (~18–32% Beer-Lambert tinted glass so targets inside are ALWAYS
+// sharp and clearly visible), subtly acid-etched translucent runes, whisper-delicate
+// crystalline hex facets, glossy Fresnel curved-glass reflection, dual sharp specular
+// highlights, and strictly bounded HDR luminance (NEVER overexposing into solid white!).
 fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
-    let t = camera.time.x;
-    let screen_uv = in.clip.xy * pass_data.screen.zw;
-    let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
-    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
-    let is_curtain = material.water2.y > 0.5;
+    // Perform ALL implicit-derivative texture samples in uniform control flow
+    // before any non-uniform discard or branch (strict Vulkan/DX12/Metal WGSL compliance).
+    let tex_sample = textureSample(tex0, samp0, in.uv0);
+    let tex_dim = max(vec2<f32>(textureDimensions(tex0, 0)), vec2<f32>(64.0));
+    let eps = max(vec2<f32>(1.8) / tex_dim, vec2<f32>(0.010));
+    let s_r = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>( eps.x, 0.0), 0.75).rgb;
+    let s_l = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(-eps.x, 0.0), 0.75).rgb;
+    let s_u = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(0.0,  eps.y), 0.75).rgb;
+    let s_d = textureSampleBias(tex0, samp0, in.uv0 + vec2<f32>(0.0, -eps.y), 0.75).rgb;
+    let tex_broad = textureSampleBias(tex0, samp0, in.uv0, 1.85).rgb;
 
-    // Distinct HDR color palette per ring (0=Violet core, 1=Cyan inner, 2=Magenta mid, 3=Gold outer)
+    let t = camera.time.x;
+    let submode = i32(round(material.water2.y));
+    let is_curtain = submode == 1;
+    let is_mandala = submode == 2;
+    let is_sphere_dome = submode == 3;
+    let is_prot_disc = submode == 4;
+    let is_l15_orb = (submode == 0) && (material.water2.w > 0.5);
+    let world_scale = select(1.0, material.water2.z, material.water2.z > 0.001);
+    let is_boss_dome = is_sphere_dome && (world_scale < 0.5);
+
+    let tex_rgb = tex_sample.rgb;
+    let tex_luma = max(tex_rgb.r, max(tex_rgb.g, tex_rgb.b));
+    let broad_luma = max(tex_broad.r, max(tex_broad.g, tex_broad.b));
+
+    // Geometry coordinates & outer silhouette mask per shield family
     var ring_id = 0;
     var r_norm = 0.5;
+    var r_total = 0.5;
     var angle = in.uv0.x * 6.2831853;
     var disc_mask = 1.0;
+    var is_dome_disc = false;
 
     if (is_curtain) {
         ring_id = 3;
         r_norm = clamp(in.uv0.y, 0.0, 1.0);
-        // `kna_bouclier.gf` has a pitch-black top (`uv0.y = 0`) and blazing golden floor anchor (`uv0.y = 1`).
-        disc_mask = smoothstep(0.04, 0.32, in.uv0.y);
-    } else if (material.water2.z < 0.5 && in.uv1.y >= -0.25) {
-        // Bone-tagged 4-ring Reflux shield (`charact/shield.gf` & `charact/shield_l15.gf`):
-        // uv1.x = ring index (0..3), uv1.y = normalized radial coordinate (0..1) across the ring.
-        ring_id = clamp(i32(round(in.uv1.x)), 0, 3);
-        r_norm = clamp(in.uv1.y, 0.0, 1.0);
-    } else {
-        // Flat radial mandala quad (`sfx/shlid.gf` in `knaar_*`)
+        r_total = r_norm;
+        // `kna_bouclier.gf`: smoothly fades to invisible at top (`uv0.y = 0`), anchored at floor (`uv0.y = 1`).
+        disc_mask = smoothstep(0.03, 0.34, in.uv0.y);
+    } else if (is_mandala) {
+        is_dome_disc = true;
         let c = in.uv0 - vec2<f32>(0.5, 0.5);
         let rad = length(c);
         angle = atan2(c.y, c.x);
+        r_total = clamp(rad * 2.08, 0.0, 1.0);
         if (rad < 0.145) {
             ring_id = 0;
             r_norm = clamp(rad / 0.145, 0.0, 1.0);
@@ -1299,51 +1335,174 @@ fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f
             ring_id = 3;
             r_norm = clamp((rad - 0.355) / 0.125, 0.0, 1.0);
         }
-        disc_mask = 1.0 - smoothstep(0.45, 0.50, rad);
+        disc_mask = 1.0 - smoothstep(0.41, 0.492, rad);
+    } else if (is_prot_disc) {
+        is_dome_disc = true;
+        let c = in.uv0 - vec2<f32>(0.5, 0.5);
+        let rad = length(c);
+        angle = atan2(c.y, c.x);
+        r_norm = clamp(rad * 2.0, 0.0, 1.0);
+        r_total = r_norm;
+        disc_mask = 1.0 - smoothstep(0.41, 0.492, rad);
+    } else if (is_sphere_dome) {
+        r_norm = 0.5;
+        r_total = 0.5;
+        angle = atan2(n_smooth.y, n_smooth.x);
+        disc_mask = 1.0;
+    } else if (in.uv1.y >= -0.25) {
+        // Bone-tagged 4-ring Reflux shield dome (`Tower_40` `charact/shield.gf`, `lept_15` `charact/shield_l15.gf`).
+        is_dome_disc = true;
+        ring_id = clamp(i32(round(in.uv1.x)), 0, 3);
+        r_norm = clamp(in.uv1.y, 0.0, 1.0);
+        r_total = clamp((f32(ring_id) + r_norm) * 0.25, 0.0, 1.0);
+        // Smooth circular feather inside the 12-sided polygonal rim so edges look silky curved!
+        disc_mask = select(1.0, 1.0 - smoothstep(0.74, 0.985, r_norm), ring_id == 3);
+    } else {
+        is_dome_disc = true;
+        let c = in.uv0 - vec2<f32>(0.5, 0.5);
+        let rad = length(c);
+        angle = atan2(c.y, c.x);
+        r_norm = clamp(rad * 2.0, 0.0, 1.0);
+        r_total = r_norm;
+        disc_mask = 1.0 - smoothstep(0.41, 0.492, rad);
     }
 
-    var primary_col = vec3<f32>(0.78, 0.30, 1.0);   // Ring 0: Electric Leptys Amethyst-Violet
-    var hot_col = vec3<f32>(0.96, 0.84, 1.0);
+    let impact_flash = select(0.0, max(in.color.a - 1.0, 0.0), is_sphere_dome);
+    let vert_alpha = clamp(in.color.a, 0.0, 1.0);
+    let mask = disc_mask * vert_alpha;
+    if (mask <= 0.003) {
+        discard;
+    }
+
+    // 1. Orthonormal curved-glass tangent basis + undulating refractive force-field ripples
+    //    + acid-etched rune relief micro-bevels so engraved glyphs physically refract light.
+    let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_smooth.z) > 0.92);
+    let t_ax = normalize(cross(up_ref, n_smooth));
+    let b_ax = normalize(cross(n_smooth, t_ax));
+
+    let wp = in.world * select(0.45, world_scale * 0.95, is_sphere_dome);
+    let rip_x = sin(wp.x * 2.6 + wp.z * 2.2 - t * 1.95) * cos(wp.y * 2.3 + t * 1.35)
+              + 0.45 * sin(wp.z * 4.4 - t * 2.8 + wp.x * 1.8);
+    let rip_y = cos(wp.y * 2.5 - wp.z * 2.0 + t * 1.65) * sin(wp.x * 2.4 - t * 1.50)
+              + 0.45 * cos(wp.z * 4.0 + t * 2.4 - wp.y * 1.9);
+    let rip_amp = (0.045 + 0.032 * impact_flash) * clamp(1.0 - smoothstep(45.0, 140.0, dist), 0.30, 1.0);
+
+    var rune_bevel = vec3<f32>(0.0);
+    if (!is_sphere_dome) {
+        let lr = max(s_r.r, max(s_r.g, s_r.b));
+        let ll = max(s_l.r, max(s_l.g, s_l.b));
+        let lu = max(s_u.r, max(s_u.g, s_u.b));
+        let ld = max(s_d.r, max(s_d.g, s_d.b));
+        let d_u = clamp((lr - ll) * 1.55, -1.0, 1.0);
+        let d_v = clamp((lu - ld) * 1.55, -1.0, 1.0);
+        rune_bevel = (t_ax * d_u + b_ax * d_v) * 0.16;
+    }
+
+    // For 4-ring domes & radial mandalas, synthesize continuous convex spherical curvature
+    // so optical refraction and Fresnel flow smoothly from crystal-clear center to glossy rim!
+    let rad_dir = normalize(t_ax * cos(angle) + b_ax * sin(angle));
+    let dome_tilt = select(0.0, smoothstep(0.08, 0.96, r_total) * 0.52, is_dome_disc);
+    var normal = normalize(n_smooth + rad_dir * dome_tilt + (t_ax * rip_x + b_ax * rip_y) * rip_amp + rune_bevel);
+    if (dot(normal, view) < 0.08) {
+        normal = normalize(mix(n_smooth, normal, 0.35));
+    }
+    let ndv = clamp(dot(normal, view), 0.0, 1.0);
+    let om_raw = 1.0 - ndv;
+    let om_dome = clamp(1.0 - sqrt(max(1.0 - r_total * r_total * 0.92, 0.04)), 0.0, 1.0);
+    let om = select(om_raw, max(om_raw * 0.42, om_dome), is_dome_disc);
+
+    // 2. Cohesive deep jewel-toned colored-glass hues per shield family
+    //    (rich saturated stained-glass absorption — NEVER pale pastel-pink or whiteout!)
+    var glass_hue = vec3<f32>(0.48, 0.22, 0.92);
+    var rim_hue = vec3<f32>(0.72, 0.54, 1.0);
     var spin_dir = 1.0;
-    if (ring_id == 1) {
-        primary_col = vec3<f32>(0.10, 0.92, 1.0);   // Ring 1: Luminous Arcane Cyan-Turquoise
-        hot_col = vec3<f32>(0.80, 1.0, 1.0);
+
+    if (is_curtain) {
+        // Knaar_60 golden barrier wall: rich translucent honey-amber stained glass
+        glass_hue = vec3<f32>(0.92, 0.56, 0.12);
+        rim_hue = vec3<f32>(1.0, 0.80, 0.38);
         spin_dir = -1.0;
-    } else if (ring_id == 2) {
-        primary_col = vec3<f32>(1.0, 0.24, 0.78);   // Ring 2: Vibrant Plasma Magenta-Rose
-        hot_col = vec3<f32>(1.0, 0.82, 0.96);
-        spin_dir = 1.0;
-    } else if (ring_id == 3) {
-        primary_col = vec3<f32>(1.0, 0.68, 0.12);   // Ring 3: Radiant Solar Gold-Amber
-        hot_col = vec3<f32>(1.0, 0.96, 0.74);
-        spin_dir = -1.0;
+    } else if (is_prot_disc) {
+        // Tower_40 purple protection disc: deep royal-amethyst crystal glass
+        glass_hue = vec3<f32>(0.54, 0.20, 0.94);
+        rim_hue = vec3<f32>(0.80, 0.54, 1.0);
+    } else if (is_sphere_dome) {
+        // 3D Spherical arcane force domes (lept_15 25u repel barrier + Hoodsorcerer domes):
+        // dichroic royal-amethyst & sapphire-cyan crystal glass shifting gently with viewing angle.
+        let dichroic = clamp(0.5 + 0.5 * sin(om * 4.2 + wp.z * 2.2 - t * 1.45), 0.0, 1.0);
+        let irid = bubble_iridescence(470.0 + om * 260.0 + sin(wp.z * 2.6 - t * 2.1) * 55.0);
+        glass_hue = mix(vec3<f32>(0.50, 0.24, 0.96), vec3<f32>(0.16, 0.72, 0.96), dichroic * 0.62);
+        rim_hue = mix(glass_hue, irid, 0.42);
+    } else if (is_mandala) {
+        // Knaar_* `sfx/shlid.gf`: authentic deep indigo-violet & glacier-sapphire mandala glass
+        let tex_hue = tex_rgb / max(tex_luma, 0.14);
+        if (ring_id == 0 || ring_id == 2) {
+            glass_hue = mix(vec3<f32>(0.38, 0.28, 0.94), tex_hue, 0.36);
+            rim_hue = vec3<f32>(0.64, 0.58, 1.0);
+            spin_dir = 1.0;
+        } else {
+            glass_hue = mix(vec3<f32>(0.16, 0.66, 0.92), tex_hue, 0.36);
+            rim_hue = vec3<f32>(0.54, 0.90, 1.0);
+            spin_dir = -1.0;
+        }
+    } else if (is_l15_orb) {
+        // lept_15 Reflux top back shield orb (`charact/shield_l15.gf`): deep cosmic
+        // amethyst -> royal violet -> twilight sapphire -> antique amber-violet crystal glass
+        let radial_blend = smoothstep(0.0, 1.0, r_total);
+        let base_body = mix(vec3<f32>(0.46, 0.18, 0.92), vec3<f32>(0.66, 0.20, 0.86), radial_blend);
+        if (ring_id == 0) {
+            glass_hue = base_body;
+            rim_hue = vec3<f32>(0.76, 0.48, 1.0);
+            spin_dir = 1.0;
+        } else if (ring_id == 1) {
+            glass_hue = mix(base_body, vec3<f32>(0.24, 0.52, 0.96), 0.38);
+            rim_hue = vec3<f32>(0.64, 0.72, 1.0);
+            spin_dir = -1.0;
+        } else if (ring_id == 2) {
+            glass_hue = mix(base_body, vec3<f32>(0.72, 0.22, 0.78), 0.42);
+            rim_hue = vec3<f32>(0.90, 0.52, 0.96);
+            spin_dir = 1.0;
+        } else {
+            glass_hue = mix(base_body, vec3<f32>(0.88, 0.52, 0.18), 0.62);
+            rim_hue = vec3<f32>(1.0, 0.78, 0.42);
+            spin_dir = -1.0;
+        }
+    } else {
+        // Tower_40 `YAM_mRefBlob` (`charact/shield.gf`): unified royal amethyst-sapphire
+        // stained crystal glass with graceful jewel tint transitions & antique-gold outer rim
+        let smooth_inner = mix(vec3<f32>(0.42, 0.22, 0.90), vec3<f32>(0.16, 0.62, 0.92), smoothstep(0.18, 0.52, r_total));
+        let smooth_mid = mix(smooth_inner, vec3<f32>(0.56, 0.20, 0.86), smoothstep(0.48, 0.78, r_total));
+        glass_hue = mix(smooth_mid, vec3<f32>(0.88, 0.54, 0.16), smoothstep(0.76, 0.96, r_total));
+        if (ring_id == 0) {
+            rim_hue = vec3<f32>(0.72, 0.56, 1.0);
+            spin_dir = 1.0;
+        } else if (ring_id == 1) {
+            rim_hue = vec3<f32>(0.44, 0.88, 1.0);
+            spin_dir = -1.0;
+        } else if (ring_id == 2) {
+            rim_hue = vec3<f32>(0.82, 0.48, 0.98);
+            spin_dir = 1.0;
+        } else {
+            rim_hue = vec3<f32>(1.0, 0.80, 0.40);
+            spin_dir = -1.0;
+        }
     }
 
-    // 1. Shimmering hexagonal magic-wall lattice + animated energy wave
-    let wall_uv = select(
-        vec2<f32>(angle * (1.8 + f32(ring_id) * 1.15), r_norm * 3.4),
-        in.world.xy * 0.55 + vec2<f32>(in.world.z * 0.65, -t * 0.8),
-        is_curtain,
-    );
-    let hex = hex_wall(wall_uv * 2.1 + vec2<f32>(t * 0.45 * spin_dir, -t * 0.35));
-    let hex_line = 1.0 - smoothstep(0.015, 0.085, hex.x);
-    let cell_pulse = 0.5 + 0.5 * sin(hex.y * 6.283 + t * 4.2 - f32(ring_id) * 1.4);
-    let sweep = pow(0.5 + 0.5 * sin(r_norm * 6.283 - t * 4.5 + f32(ring_id) * 1.57), 3.0);
-
-    // 2. Optical screen-space magic-wall refraction (warps Reflux & arena behind shield!)
-    let refr_dir = refract(-view, n_smooth, 1.0 / 1.24);
+    // 3. Real curved-glass screen-space optical refraction with subtle prism dispersion
+    //    (warps Reflux, arena geometry, flames & lightning clearly through curved glass!)
+    let ior = select(select(1.42, 1.36, is_curtain || is_mandala), select(1.38, 1.32, is_boss_dome), is_sphere_dome);
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let refr_dir = refract(-view, normal, 1.0 / ior);
     let bend = refr_dir + view;
     let bend_screen = vec2<f32>(
         dot(bend, pass_data.view_right.xyz),
         -dot(bend, pass_data.view_up.xyz),
     );
-    let hex_ripple = vec2<f32>(
-        sin(wall_uv.x * 3.0 + t * 3.2),
-        cos(wall_uv.y * 3.5 - t * 2.8),
-    ) * (0.0045 + 0.0055 * hex_line);
-    let dist_scale = clamp(0.085 / clamp(dist * 0.08, 0.45, 3.6), 0.008, 0.048);
-    let offset = (bend_screen * dist_scale + hex_ripple) * disc_mask;
-    let disp = 0.42;
+    let dist_scale = clamp(0.125 / clamp(dist * 0.072, 0.42, 3.8), 0.012, 0.072);
+    let lens_boost = 0.65 + 1.05 * pow(om, 1.30) + 0.35 * impact_flash;
+    let offset = (bend_screen * (dist_scale * lens_boost) + vec2<f32>(rip_x, rip_y) * 0.0028) * mask;
+    let disp = 0.14 + 0.24 * pow(om, 1.45);
+
     let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
     let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
@@ -1353,58 +1512,116 @@ fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f
         textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
     );
 
-    // 3. Sharpened incandescent ancient Leptys runes from the authored texture
-    let tex_rgb = textureSample(tex0, samp0, in.uv0).rgb;
-    let tex_luma = max(tex_rgb.r, max(tex_rgb.g, tex_rgb.b));
-    let glyph_core = smoothstep(0.32, 0.64, tex_luma);
-    let glyph_halo = smoothstep(0.14, 0.46, tex_luma);
+    // 4. Pure Physical Beer-Lambert Translucent Colored-Glass Transmission (ZERO milky haze!):
+    //    Center transmits ~80-86% crystal-clear light (low ~16-22% glass tint so targets
+    //    inside stay razor sharp), deepening into rich jewel-stained crystal along curved flanks!
+    let thickness_scale = select(1.0, 0.78, is_boss_dome);
+    let glass_depth = mix(0.20, 1.10, pow(om, 1.35)) * thickness_scale;
+    let sigma = (vec3<f32>(1.0) - clamp(glass_hue, vec3<f32>(0.08), vec3<f32>(1.0))) * 1.42 + vec3<f32>(0.055);
+    let beer = exp(-sigma * glass_depth);
+    let transmitted = refracted_bg * beer;
 
-    // 4. Razor-crisp procedural double-filigree ring rims + orbiting energy nodes + core star
-    var border_glow = 0.0;
-    var node_spark = 0.0;
-    var core_sigil = 0.0;
-    if (!is_curtain) {
-        let outer_edge = exp(-pow((r_norm - 0.94) * 18.0, 2.0));
-        let inner_edge = select(exp(-pow((r_norm - 0.06) * 18.0, 2.0)), 0.0, ring_id == 0);
-        let mid_track = exp(-pow((r_norm - 0.84) * 26.0, 2.0)) * 0.45;
-        border_glow = (outer_edge + inner_edge + mid_track);
+    // 5. Delicate acid-etched translucent runes + whisper-subtle crystalline hex facets
+    //    (adaptive thresholds prevent bright `shield_l15.gf` from blowing out!)
+    let wall_uv = select(
+        select(
+            vec2<f32>(angle * (1.6 + f32(ring_id) * 1.0), r_norm * 3.0),
+            in.world.xy * 0.45 + vec2<f32>(in.world.z * 0.55, -t * 0.45),
+            is_curtain,
+        ),
+        vec2<f32>(atan2(n_smooth.y, n_smooth.x) * 3.2, n_smooth.z * 5.2),
+        is_sphere_dome,
+    );
+    let hex_scale = select(2.2, select(1.9, 3.0, is_boss_dome), is_sphere_dome);
+    let hex = hex_wall(wall_uv * hex_scale + vec2<f32>(t * 0.24 * spin_dir, -t * 0.18));
+    let hex_line = 1.0 - smoothstep(0.012, 0.064, hex.x);
+    let cell_shimmer = 0.5 + 0.5 * sin(hex.y * 6.283 + t * 2.6 - f32(ring_id) * 1.2);
+    let sweep = pow(0.5 + 0.5 * sin(r_total * 7.5 - t * 2.6 + wp.z * 1.2), 5.0);
 
-        // Orbiting radiant rune pips chasing around each ring
-        let pips = 6.0 + f32(ring_id) * 4.0;
-        let orb_wave = pow(max(0.5 + 0.5 * cos(angle * pips + t * 3.8 * spin_dir), 0.0), 10.0);
-        node_spark = orb_wave * (outer_edge + inner_edge * 0.7) * 1.45;
+    var etched_rune = vec3<f32>(0.0);
+    var filigree = vec3<f32>(0.0);
+    var floor_ring = vec3<f32>(0.0);
 
-        // Center medallion (Ring 0): glowing 8-point arcane Leptys star & bright heart
-        if (ring_id == 0) {
-            let star_rays = pow(max(0.5 + 0.5 * cos(angle * 8.0 - t * 2.2), 0.0), 6.0);
-            let center_dot = exp(-r_norm * r_norm * 9.5);
-            let inner_circle = exp(-pow((r_norm - 0.56) * 15.0, 2.0));
-            core_sigil = center_dot * 1.4 + star_rays * smoothstep(0.85, 0.15, r_norm) * 0.95 + inner_circle * 0.85;
+    if (is_sphere_dome) {
+        // Flowing translucent energy wave ripples + subtle hexagonal glass facet shimmer
+        let wave_band = pow(0.5 + 0.5 * sin(wp.z * 4.2 - t * 3.2 + rip_x * 1.8), 3.0);
+        etched_rune = glass_hue * (wave_band * 0.08 + hex_line * (0.055 + 0.065 * cell_shimmer) * (0.28 + 0.72 * pow(om, 1.15)));
+        if (is_boss_dome) {
+            // Crisp ground-contact perimeter ring showing the exact 25u repel radius on the arena floor
+            let dz_floor = abs(in.world.z - in.uv1.x);
+            let contact = exp(-dz_floor * dz_floor * 0.42);
+            let c_shim = 0.78 + 0.22 * sin(angle * 12.0 - t * 3.2);
+            floor_ring = mix(glass_hue, rim_hue, 0.55) * (contact * c_shim * (0.58 + impact_flash * 0.85));
         }
+    } else if (is_prot_disc) {
+        let ring_band = smoothstep(0.24, 0.80, tex_luma);
+        let outer_ring = exp(-pow((r_norm - 0.80) * 14.0, 2.0));
+        etched_rune = glass_hue * (ring_band * 0.12) + rim_hue * (outer_ring * 0.28);
+    } else if (is_curtain) {
+        let vein = smoothstep(0.22, 0.72, tex_luma);
+        let base_anchor = exp(-pow((1.0 - r_norm - 0.06) * 11.0, 2.0));
+        let v_stream = pow(max(0.5 + 0.5 * sin(in.world.x * 2.0 + in.world.y * 2.0 - t * 2.2), 0.0), 4.0);
+        etched_rune = glass_hue * (vein * 0.18 + hex_line * 0.05 * (0.4 + 0.6 * cell_shimmer));
+        filigree = rim_hue * (base_anchor * 0.28 + v_stream * 0.10);
     } else {
-        let v_stream = pow(max(0.5 + 0.5 * sin(in.world.x * 2.4 + in.world.y * 2.4 + sin(in.world.z * 1.2 - t * 3.0) * 1.5), 0.0), 4.0);
-        border_glow = v_stream * 0.75 + exp(-pow((1.0 - r_norm - 0.08) * 10.0, 2.0)) * 1.1;
+        // Concentric 4-ring domes (`shield.gf`, `shield_l15.gf`) & radial mandala (`sfx/shlid.gf`):
+        // crisp laser-etched runes with ZERO milky flat haze & ZERO harsh center sticker ring!
+        let lo_th = select(0.30, 0.52, is_l15_orb);
+        let hi_th = select(0.74, 0.92, is_l15_orb);
+        let raw_glyph = smoothstep(lo_th, hi_th, tex_luma);
+        let detail_ridge = smoothstep(0.04, 0.24, tex_luma - broad_luma * 0.82);
+        let glyph_core = clamp(raw_glyph * 0.42 + detail_ridge * 0.72, 0.0, 1.0);
+        let glyph_soft = smoothstep(lo_th * 0.65, hi_th * 0.85, tex_luma);
+        // Keep the center window over Reflux's face/chest ultra-clear; runes strengthen gracefully outward!
+        let radial_clarity = smoothstep(0.10, 0.62, r_total);
+
+        // Whisper-delicate stained-glass filigree + silky luminous rim inside the feathered edge
+        let inner_seam = select(exp(-pow((r_norm - 0.04) * 32.0, 2.0)) * smoothstep(0.32, 0.68, r_total), 0.0, ring_id == 0);
+        let outer_ring_glow = select(0.0, exp(-pow((r_norm - 0.76) * 14.0, 2.0)), ring_id == 3);
+        let pips = 6.0 + f32(ring_id) * 4.0;
+        let pip_glint = pow(max(0.5 + 0.5 * cos(angle * pips + t * 2.4 * spin_dir), 0.0), 16.0)
+            * select(inner_seam, outer_ring_glow, ring_id == 3);
+
+        let hex_faint = hex_line * (0.04 + 0.05 * cell_shimmer) * (0.25 + 0.75 * radial_clarity) + sweep * 0.045;
+        etched_rune = glass_hue * (glyph_soft * 0.035 * radial_clarity + hex_faint)
+                    + rim_hue * (glyph_core * (0.075 + 0.125 * radial_clarity));
+        filigree = glass_hue * (inner_seam * 0.09 + outer_ring_glow * 0.24)
+                 + rim_hue * (inner_seam * 0.08 + outer_ring_glow * 0.20 + pip_glint * 0.26);
     }
 
-    // Iridescent Fresnel magic-wall sheen + gentle feather at outermost edge
-    let fresnel = pow(1.0 - ndv, 2.2);
-    let irid = bubble_iridescence(460.0 + (1.0 - ndv) * 320.0 + f32(ring_id) * 110.0 + t * 45.0);
-    let edge_feather = select(1.0, 1.0 - smoothstep(0.94, 1.0, r_norm) * 0.65, !is_curtain && ring_id == 3);
-    let mask = disc_mask * edge_feather * clamp(in.color.a, 0.0, 1.0);
+    // 6. Glossy Curved-Glass Fresnel Reflection + Crisp Edge Rim + Dual Specular Glints
+    let r0 = (ior - 1.0) / (ior + 1.0);
+    let f0 = r0 * r0;
+    let fresnel = clamp(f0 + (1.0 - f0) * pow(om, 3.4), f0, 0.62);
+    let rim = pow(om, 2.85);
 
-    // Translucent tinted refractive magic wall pane
-    let wall_tint = mix(vec3<f32>(1.0), mix(primary_col, irid, 0.35), 0.24 + 0.28 * fresnel + 0.16 * cell_pulse);
-    let wall_body = refracted_bg * wall_tint;
+    let sky_base = mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5);
+    let raw_env = glass_env(reflect(-view, normal), sky_base);
+    let env_refl = min(raw_env, vec3<f32>(0.72)) * mix(vec3<f32>(0.78, 0.86, 1.0), glass_hue, 0.52) * 0.46;
 
-    // Layered HDR glowing energy: hex lattice + sharpened glowing runes + filigree borders + sparks
-    let hex_glow = mix(primary_col, irid, 0.30) * (hex_line * (0.48 + 0.65 * cell_pulse) + sweep * 0.32);
-    let rune_glow = primary_col * (glyph_halo * 1.15) + hot_col * (glyph_core * 1.85);
-    let rim_glow = primary_col * (border_glow * 1.35 + fresnel * 0.65) + hot_col * (border_glow * 0.95 + node_spark * 1.55 + core_sigil * 1.45);
-    let total_glow = (hex_glow + rune_glow + rim_glow) * mask;
+    let key_dir = normalize(view + pass_data.view_up.xyz * 0.56 + pass_data.view_right.xyz * 0.42);
+    let fill_dir = normalize(view - pass_data.view_up.xyz * 0.36 - pass_data.view_right.xyz * 0.52);
+    let h_key = normalize(key_dir + view);
+    let h_fill = normalize(fill_dir + view);
+    let spec_sharp = pow(max(dot(normal, h_key), 0.0), 260.0) * 1.18
+                   + pow(max(dot(normal, h_key), 0.0), 54.0) * 0.055;
+    let spec_fill = pow(max(dot(normal, h_fill), 0.0), 160.0) * 0.40;
+    let specular = mix(vec3<f32>(1.0, 0.99, 1.0), rim_hue, 0.24) * (spec_sharp + spec_fill);
 
-    var rgb = mix(raw_bg, wall_body, mask * (0.58 + 0.32 * fresnel)) + total_glow;
-    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * mask);
-    return vec4<f32>(rgb, 1.0);
+    let rim_glow = rim_hue * (rim * select(0.32, 0.34, is_boss_dome) + impact_flash * (0.14 + 0.55 * rim));
+
+    // Strictly bounded soft-knee emission guard: keeps force-wall runes, facets & rim
+    // jewel-saturated and crisp WITHOUT EVER blowing out to white or blinding bloom!
+    let raw_emissive = etched_rune + filigree + rim_glow + floor_ring;
+    let bounded_emissive = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.85);
+
+    var rgb = mix(transmitted, env_refl, fresnel * 0.42) + bounded_emissive + specular;
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * 0.55);
+
+    // Stage 3 `ALPHA_BLENDING`: reaches 1.0 cleanly across active glass pane for crisp
+    // single-image optical refraction (zero ghosting), smoothly feathering to 0 at edges.
+    let out_alpha = smoothstep(0.0, 0.32, mask);
+    return vec4<f32>(rgb, out_alpha);
 }
 
 // =============================================================================

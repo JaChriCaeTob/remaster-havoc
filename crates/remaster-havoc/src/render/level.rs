@@ -1629,6 +1629,17 @@ impl LevelSceneData {
                             .unwrap_or([0.0; 3]);
                         // Preserve Rayman 3's baked overbright vertex lighting (values > 1.0)
                         // with a gentle shoulder so lit pools retain their depth and contrast.
+                        let is_lept15_dark_stone = out.level_name == "lept_15"
+                            && !unlit_additive
+                            && matches!(
+                                out.textures[out.materials[index].layers[0].texture].path.as_str(),
+                                "leptys/lep_sol00.gf"
+                                    | "leptys/lep_sol02.gf"
+                                    | "leptys/lep_skin.gf"
+                                    | "leptys/lep_skin02.gf"
+                                    | "leptys/lep_skin03.gf"
+                                    | "leptys/ecailles_shad.gf"
+                            );
                         let light = inst.colors.as_ref().map_or([1.0; 4], |c| {
                             let soft = |x: f32| {
                                 if x <= 0.0 {
@@ -1641,7 +1652,20 @@ impl LevelSceneData {
                                 }
                             };
                             let c = c[vi];
-                            [soft(c[0]), soft(c[1]), soft(c[2]), c[3].clamp(0.0, 1.0)]
+                            let mut r = soft(c[0]);
+                            let mut g = soft(c[1]);
+                            let mut b = soft(c[2]);
+                            if is_lept15_dark_stone {
+                                // `lept_15`'s arena floor IPO (`node=22`) has negative spherical
+                                // lights baked into its RLI (`min = -2.61`), crushing dark indigo
+                                // stone to pitch black (and zeroing `pitch_black_gate`). Lift low
+                                // values gently with a stormy-indigo shadow floor so carved stone
+                                // remains legible while preserving dramatic stormy atmosphere.
+                                r = (r.powf(0.80) * 1.16).clamp(0.36, 1.38);
+                                g = (g.powf(0.80) * 1.16).clamp(0.38, 1.38);
+                                b = (b.powf(0.82) * 1.10).clamp(0.54, 1.42);
+                            }
+                            [r, g, b, c[3].clamp(0.0, 1.0)]
                         });
                         let color = if unlit_additive {
                             [1.0, 1.0, 1.0, diffuse[3]]
@@ -1714,6 +1738,7 @@ impl LevelSceneData {
                     let box_w = (hi.x - lo.x).max(hi.y - lo.y);
                     let box_h = hi.z - lo.z;
                     let layer0_path = out.textures[out.materials[index].layers[0].texture].path.as_str();
+                    let is_tower_grate_part = super::tower_grate::is_tower_grate_texture(layer0_path);
                     let flame_pal = super::flame::flame_palette(layer0_path);
                     let is_torch_flame = !initially_hidden && !flipped && flame_pal.is_some() && box_w < 6.0 && box_h > 0.12 && box_h < 12.0;
                     let portal_pal = (!initially_hidden && !flipped && !is_torch_flame)
@@ -2442,6 +2467,29 @@ impl LevelSceneData {
                         {
                             draw_modern_vertices = Some(remaining_modern);
                             split_static_lamps = lamps;
+                        }
+                    }
+                    if is_tower_grate_part
+                        && draw_modern_vertices.is_none()
+                        && static_rework.is_none()
+                        && !initially_hidden
+                        && mesh.look_at == 0
+                    {
+                        let grate_fog = out.materials[draw_material].sector_fog;
+                        if let Some((grate_range, grate_mat)) =
+                            super::tower_grate::append_tower_grate_modern_geometry(
+                                &mut out,
+                                start..end,
+                                grate_fog,
+                            )
+                        {
+                            for v in &out.vertices[grate_range.start as usize..grate_range.end as usize] {
+                                let wp = Vec3::from(v.position);
+                                lo = lo.min(wp);
+                                hi = hi.max(wp);
+                            }
+                            draw_modern_vertices = Some(grate_range);
+                            draw_modern_material = Some(grate_mat);
                         }
                     }
                     mirrored.push(flipped);
@@ -5769,6 +5817,11 @@ impl LevelSceneData {
             }
             return Some(look);
         }
+        // Route Tower_40's purple arcane protection shield (`sfx/protection.gf`) into
+        // the unified translucent colored-glass refractive force-wall shader (Mode 7).
+        if data.layers.iter().any(|l| self.textures[l.texture].path == "sfx/protection.gf") {
+            return Some(ModernLook::RuneShield(RuneShieldLook { curtain: false }));
+        }
         // Auto-classify opaque static world surfaces for Steep POM, SSS, and wet sheen.
         if !data.receives_shadow || data.additive || data.weighted || data.reflective() || data.layers[0].scroll != [0.0, 0.0] {
             return None;
@@ -7715,17 +7768,39 @@ impl LevelScene {
                         None,
                     ),
                     (None, None, Some(g), _, _, _, _, _, _, _, _) => ([g.ior, g.transparency, g.bump, g.specular], [1.0, g.scale, g.imperfections, 0.0], None),
-                    (None, None, None, Some(b), _, _, _, _, _, _, _) => (
-                        [b.ior, b.iridescence, b.dispersion, b.specular],
-                        [2.0, if b.arcane { 1.0 } else { 0.0 }, if b.world_scale < 0.99 { b.world_scale } else { 0.0 }, 0.0],
-                        None,
-                    ),
+                    (None, None, None, Some(b), _, _, _, _, _, _, _) => {
+                        if b.arcane {
+                            // Unified translucent colored-glass refractive force wall (Mode 7,
+                            // submode 3) for every 3D spherical energy shield across the game:
+                            // `lept_15` Reflux's 25u bombing repel dome (`world_scale < 0.5`),
+                            // Hoodsorcerer protective domes/conduits, and `sfx/shockwave.gf`!
+                            (
+                                [b.ior, b.iridescence, b.dispersion, b.specular],
+                                [7.0, 3.0, if b.world_scale < 0.99 { b.world_scale } else { 1.0 }, 0.0],
+                                None,
+                            )
+                        } else {
+                            (
+                                [b.ior, b.iridescence, b.dispersion, b.specular],
+                                [2.0, 0.0, if b.world_scale < 0.99 { b.world_scale } else { 0.0 }, 0.0],
+                                None,
+                            )
+                        }
+                    }
                     (None, None, None, None, Some(sw), _, _, _, _, _, _) => ([sw.strength, sw.dispersion, 0.0, 0.0], [6.0, 0.0, 0.0, 0.0], None),
-                    (None, None, None, None, None, Some(rs), _, _, _, _, _) => (
-                        [1.0, 1.0, 0.0, 0.0],
-                        [7.0, if rs.curtain { 1.0 } else { 0.0 }, if p0 == "sfx/shlid.gf" { 1.0 } else { 0.0 }, 0.0],
-                        None,
-                    ),
+                    (None, None, None, None, None, Some(rs), _, _, _, _, _) => {
+                        let submode = if rs.curtain {
+                            1.0
+                        } else if p0 == "sfx/shlid.gf" {
+                            2.0
+                        } else if p0 == "sfx/protection.gf" {
+                            4.0
+                        } else {
+                            0.0
+                        };
+                        let is_l15 = if p0 == "charact/shield_l15.gf" { 1.0 } else { 0.0 };
+                        ([1.42, 0.30, 0.22, 1.35], [7.0, submode, 0.0, is_l15], None)
+                    }
                     (None, None, None, None, None, None, Some(g), _, _, _, _) => ([g.color[0], g.color[1], g.color[2], g.specular], [3.0, g.polish, 0.0, 0.0], None),
                     (None, None, None, None, None, None, None, Some(cw), _, _, _) if feat.updated_textures => (
                         [cw.density, cw.sway, 0.0, 0.0],
@@ -10108,19 +10183,19 @@ impl LevelScene {
             m.heat_haze().is_some()
                 || m.vortex_tornado().is_some()
                 || m.shockwave().is_some()
+                || m.rune_shield().is_some()
                 || m.bubble().is_some_and(|b| b.iridescence >= 0.0)
         })
     }
 
     /// Whether draw `index` runs in Stage 2 (`level glass`) of the crystal pass so
-    /// glass panes, stained-glass floors, glacial ice, diamond platforms, and Reflux's
-    /// rune magic-wall shields refract Stage-1 gems, trapped air bubbles, and flames behind them.
+    /// glass panes, stained-glass floors, glacial ice, and diamond platforms refract
+    /// Stage-1 gems, trapped air bubbles, and flames behind them.
     pub fn is_glass_draw(&self, index: usize) -> bool {
         self.draws.get(index).is_some_and(|d| {
             let m = &self.data.materials[d.material];
             m.glass().is_some()
                 || m.crystal().is_some_and(|c| c.diamond)
-                || m.rune_shield().is_some()
         })
     }
 
@@ -10165,78 +10240,110 @@ impl LevelScene {
     ) {
         *pos_radius = [[0.0; 4]; super::lights::MAX_DYNAMIC_LIGHTS];
         *color_intensity = [[0.0; 4]; super::lights::MAX_DYNAMIC_LIGHTS];
-        let Some(world) = self.world.as_ref().filter(|_| self.ai_on) else {
-            return;
-        };
-        let mut candidates: Vec<(f32, [f32; 4], [f32; 4])> = Vec::with_capacity(8);
+        let mut candidates: Vec<(f32, [f32; 4], [f32; 4])> = Vec::with_capacity(10);
 
-        for sw in &world.effects.shockwaves {
-            let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
-            if prog >= 1.0 || sw.light_intensity <= 0.01 || sw.light_radius <= 0.5 {
-                continue;
-            }
-            // Instant searing flash decaying smoothly into warm embers / arcane afterglow
-            let env = (1.0 - prog).powf(if sw.is_bomb { 1.45 } else { 1.75 });
-            let intensity = sw.light_intensity * env;
-            if intensity <= 0.04 {
-                continue;
-            }
-            let (col, lift_z) = if sw.is_bomb {
-                // Blinding white-gold flash -> rich blazing amber-orange -> deep ember
-                let cool = prog.clamp(0.0, 1.0);
-                let blast_scale = (sw.end_radius / 22.0).clamp(0.25, 1.4);
-                let r = 1.0;
-                let g = (0.94 - cool * 0.58).clamp(0.28, 1.0);
-                let b = (0.76 - cool * 0.72).clamp(0.04, 1.0);
-                ([r, g, b], (2.8 + prog * 3.5) * blast_scale)
-            } else {
-                (sw.color, 0.5)
-            };
-            let radius = sw.light_radius * (0.68 + 0.52 * prog);
+        // Balanced Modern boss-arena fill bounce for `lept_15` (Final Battle):
+        // low sort priority (`0.01`) so bomb blasts & shield bounce flares always win slots,
+        // while keeping the carved dark stone floor & Reflux's silhouette richly lit.
+        if self.data.level_name == "lept_15" && (self.features.updated_textures || self.features.modern_vfx) {
+            let reflux_pos = self
+                .world
+                .as_ref()
+                .and_then(|w| {
+                    w.actors
+                        .iter()
+                        .find(|a| {
+                            a.active
+                                && a.model
+                                    .as_deref()
+                                    .is_some_and(|m| m.eq_ignore_ascii_case("NIN_m_RefluxLept15"))
+                        })
+                        .map(|a| a.position())
+                })
+                .unwrap_or(Vec3::ZERO);
+            // Warm molten magma bounce radiating from Reflux's blazing chest onto arena floor & limbs
             candidates.push((
-                intensity,
-                [sw.position.x, sw.position.y, sw.position.z + lift_z, radius],
-                [col[0], col[1], col[2], intensity],
+                0.012,
+                [reflux_pos.x, reflux_pos.y, reflux_pos.z + 14.0, 125.0],
+                [1.0, 0.72, 0.38, 0.52],
+            ));
+            // Atmospheric stormy lavender skylight overhead filling the circular arena & wing edges
+            candidates.push((
+                0.011,
+                [reflux_pos.x, reflux_pos.y - 16.0, reflux_pos.z + 56.0, 155.0],
+                [0.68, 0.62, 1.0, 0.58],
             ));
         }
 
-        for sh in &world.effects.boss_shields {
-            // Subtle mystic rainbow-cyan rim glow illuminating the arena floor under the 25u shield
-            let pulse = 0.88 + 0.12 * (self.elapsed * 2.4).sin();
-            let aura_int = (0.62 + sh.impact_flash * 0.55) * pulse;
-            candidates.push((
-                aura_int,
-                [sh.center.x, sh.center.y, sh.center.z + 2.0, sh.radius * 1.65],
-                [0.42, 0.72, 1.0, aura_int],
-            ));
-            // Intense localized cyan-violet bounce light right where the ship bumped the bubble
-            if sh.impact_flash > 0.04 {
-                let imp_int = 2.8 * sh.impact_flash;
+        if let Some(world) = self.world.as_ref().filter(|_| self.ai_on) {
+            for sw in &world.effects.shockwaves {
+                let prog = (sw.age / sw.duration.max(0.05)).clamp(0.0, 1.0);
+                if prog >= 1.0 || sw.light_intensity <= 0.01 || sw.light_radius <= 0.5 {
+                    continue;
+                }
+                // Instant searing flash decaying smoothly into warm embers / arcane afterglow
+                let env = (1.0 - prog).powf(if sw.is_bomb { 1.45 } else { 1.75 });
+                let intensity = sw.light_intensity * env;
+                if intensity <= 0.04 {
+                    continue;
+                }
+                let (col, lift_z) = if sw.is_bomb {
+                    // Blinding white-gold flash -> rich blazing amber-orange -> deep ember
+                    let cool = prog.clamp(0.0, 1.0);
+                    let blast_scale = (sw.end_radius / 22.0).clamp(0.25, 1.4);
+                    let r = 1.0;
+                    let g = (0.94 - cool * 0.58).clamp(0.28, 1.0);
+                    let b = (0.76 - cool * 0.72).clamp(0.04, 1.0);
+                    ([r, g, b], (2.8 + prog * 3.5) * blast_scale)
+                } else {
+                    (sw.color, 0.5)
+                };
+                let radius = sw.light_radius * (0.68 + 0.52 * prog);
                 candidates.push((
-                    imp_int,
-                    [sh.impact_point.x, sh.impact_point.y, sh.impact_point.z, 28.0],
-                    [0.65, 0.90, 1.0, imp_int],
+                    intensity,
+                    [sw.position.x, sw.position.y, sw.position.z + lift_z, radius],
+                    [col[0], col[1], col[2], intensity],
                 ));
             }
-        }
 
-        // Dynamic emerald-mint point light cast by Rayman's volumetric Vortex Tornado attacks (`LaunchAGO(10022)`).
-        for p in &world.effects.particles {
-            if p.kind != 10022 || p.size <= 0.01 {
-                continue;
+            for sh in &world.effects.boss_shields {
+                // Subtle mystic amethyst-cyan rim glow illuminating the arena floor under the 25u shield
+                let pulse = 0.88 + 0.12 * (self.elapsed * 2.4).sin();
+                let aura_int = (0.58 + sh.impact_flash * 0.55) * pulse;
+                candidates.push((
+                    aura_int,
+                    [sh.center.x, sh.center.y, sh.center.z + 2.0, sh.radius * 1.65],
+                    [0.54, 0.62, 1.0, aura_int],
+                ));
+                // Intense localized violet-cyan bounce light right where the ship bumped the force wall
+                if sh.impact_flash > 0.04 {
+                    let imp_int = 2.4 * sh.impact_flash;
+                    candidates.push((
+                        imp_int,
+                        [sh.impact_point.x, sh.impact_point.y, sh.impact_point.z, 28.0],
+                        [0.72, 0.76, 1.0, imp_int],
+                    ));
+                }
             }
-            let alive = (1.0 - (p.age / p.lifetime.max(0.05)).clamp(0.0, 1.0)).powf(0.8);
-            if alive <= 0.05 {
-                continue;
+
+            // Dynamic emerald-mint point light cast by Rayman's volumetric Vortex Tornado attacks (`LaunchAGO(10022)`).
+            for p in &world.effects.particles {
+                if p.kind != 10022 || p.size <= 0.01 {
+                    continue;
+                }
+                let alive = (1.0 - (p.age / p.lifetime.max(0.05)).clamp(0.0, 1.0)).powf(0.8);
+                if alive <= 0.05 {
+                    continue;
+                }
+                let scale = (p.size * 1.15).clamp(0.65, 2.2);
+                let intensity = 1.45 * alive;
+                let lp = p.position + Vec3::Z * (0.65 * scale);
+                candidates.push((
+                    intensity,
+                    [lp.x, lp.y, lp.z, 7.2 * scale],
+                    [0.20, 1.0, 0.56, intensity],
+                ));
             }
-            let scale = (p.size * 1.15).clamp(0.65, 2.2);
-            let intensity = 1.45 * alive;
-            let lp = p.position + Vec3::Z * (0.65 * scale);
-            candidates.push((
-                intensity,
-                [lp.x, lp.y, lp.z, 7.2 * scale],
-                [0.20, 1.0, 0.56, intensity],
-            ));
         }
 
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -11097,7 +11204,7 @@ impl LevelScene {
                 let (palette, scale_mul) = match vfx.kind {
                     r3_sim::VolumetricFxKind::SolarFire => (0u32, (1.0 - t * 0.45).max(0.45)),
                     r3_sim::VolumetricFxKind::CyanPlasma => (7u32, (1.0 - t * 0.40).max(0.50)),
-                    r3_sim::VolumetricFxKind::LeptysArcane => (5u32, (1.0 - t * 0.35).max(0.55)),
+                    r3_sim::VolumetricFxKind::LeptysArcane => (11u32, (1.0 - t * 0.35).max(0.55)),
                     r3_sim::VolumetricFxKind::BlastFireball => {
                         let grow = 0.45 + 0.95 * (1.0 - (1.0 - t).powi(2));
                         let fade = (1.0 - t).powf(0.7);
@@ -13478,6 +13585,42 @@ mod tests {
                 for d in bomb_spo_draws {
                     assert!(d.is_cauldron_legacy, "lept_15 legacy bomb SPO must hide in Modern mode");
                 }
+
+                // Arena floor stone (`leptys/lep_sol00.gf`) must have its negative-RLI shadows
+                // lifted out of crushed black so the final bossfight arena stays legible.
+                let mut floor_verts = 0usize;
+                let mut floor_min_luma = f32::INFINITY;
+                for d in &data.draws {
+                    if data.materials[d.material].layers.first().is_some_and(|l| {
+                        data.textures[l.texture].path.eq_ignore_ascii_case("leptys/lep_sol00.gf")
+                    }) {
+                        for v in &data.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                            floor_verts += 1;
+                            let lum = v.color[0].min(v.color[1]).min(v.color[2]);
+                            floor_min_luma = floor_min_luma.min(lum);
+                        }
+                    }
+                }
+                assert!(floor_verts > 0, "lept_15 must contain leptys/lep_sol00.gf arena floor vertices");
+                assert!(
+                    floor_min_luma >= 0.35,
+                    "lept_15 arena floor RLI must be lifted out of crushed black (got min {floor_min_luma:.3})"
+                );
+            }
+
+            if lvl_name == "Tower_40" {
+                let ai = r3_data::level::ai::Ai::read(&lvl).unwrap();
+                for &ptr in &ai.references().visual_materials {
+                    if let Ok(mat) = r3_data::level::geometry::Material::read(&lvl.memory, ptr) {
+                        data.add_material(&lvl, Some(&mat), None, &modern, &mut |_| dummy());
+                    }
+                }
+                let has_protection = data.materials.iter().any(|m| {
+                    m.layers.iter().any(|l| data.textures[l.texture].path == "sfx/protection.gf")
+                        && matches!(m.rune_shield(), Some(rs) if !rs.curtain)
+                        && blend_of(m, &data.textures, true) == Blend::Crystal
+                });
+                assert!(has_protection, "Tower_40 sfx/protection.gf must resolve to RuneShield + Blend::Crystal");
             }
         }
 

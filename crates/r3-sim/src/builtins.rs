@@ -835,16 +835,17 @@ impl World {
                     // 3D volumetric electric arcs instead of spammy tiny drifting puffs.
                     self.effects.emit_reflux_corona(pos, val, mat);
                 } else if is_reflux && kind == 45 && val >= 4.0 {
-                    // Reflux blazing fist sweeps (`Tower_40` Phase 2/3 & `lept_15` `rule[5]`):
-                    // render as a roaring 3D raymarched volumetric fire aura!
+                    // Reflux arcane fist/hand charges (`Tower_40` Phase 2 `rule[18]` &
+                    // `lept_15` `rule[5]`, `VisualMaterial(0xfde90)`): render as purple
+                    // Leptys arcane magic instead of an orange solar flame!
                     self.effects.emit_volumetric_fx(
                         pos,
-                        Vec3::new(0.0, 0.0, 0.85),
+                        Vec3::new(0.0, 0.0, 0.55),
                         1.85,
-                        2.10,
-                        crate::VolumetricFxKind::SolarFire,
-                        0.26,
-                        1.4,
+                        2.05,
+                        crate::VolumetricFxKind::LeptysArcane,
+                        0.22,
+                        1.6,
                     );
                 } else if is_reflux && kind == 10017 && dir.x >= 15.0 {
                     // `Tower_40` Phase 3 giant 27.5u electric barrier dome (`rule[24]`).

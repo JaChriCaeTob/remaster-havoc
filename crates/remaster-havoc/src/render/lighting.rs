@@ -154,6 +154,42 @@ impl Lit {
         }
     }
 
+    /// Enhances `lept_15`'s Final Bossfight character lighting in Modern mode.
+    ///
+    /// `lept_15`'s single gameplay sector (`node=21`) authors only one straight-down
+    /// overhead parallel light (`zdir = [0.06, 0.05, -1.00]`) and low warm ambient,
+    /// leaving vertical surfaces on Reflux's dark volcanic hide, bat wings, hands,
+    /// face, and Rayman's ship/hood crushed near black. This lifts the stormy shadow
+    /// floor and adds balanced 360°-readable angled storm-sky key/rim lights plus
+    /// warm molten chest/arena under-bounce while preserving rich dramatic contrast.
+    #[inline]
+    pub fn apply_lept_15_arena_lighting(&mut self) {
+        // Lift crushed vertical shadow floor to cool stormy amethyst without washing out contrast.
+        self.ambient = self.ambient.max(Vec3::new(0.54, 0.50, 0.66));
+        // Soften straight-down zenith light slightly so top surfaces keep sculptural form.
+        for (travels, color) in &mut self.parallel[..self.parallel_len] {
+            if travels.z < -0.90 {
+                *color *= 0.58;
+            }
+        }
+        let arena_lights = [
+            // Warm-lavender storm key from upper front-right
+            (Vec3::new(0.58, 0.54, -0.61).normalize(), Vec3::new(0.58, 0.52, 0.68)),
+            // Cool celestial lavender-cyan sky rim from opposing upper rear-left
+            (Vec3::new(-0.66, -0.44, -0.61).normalize(), Vec3::new(0.44, 0.56, 0.82)),
+            // Cross-axis orbital storm fill so 360° flight never hits a dead black side
+            (Vec3::new(-0.50, 0.64, -0.58).normalize(), Vec3::new(0.38, 0.36, 0.56)),
+            // Warm molten magma bounce upward from Reflux's chest veins & glowing arena floor
+            (Vec3::new(0.14, -0.18, 0.97).normalize(), Vec3::new(0.38, 0.24, 0.12)),
+        ];
+        for (dir, col) in arena_lights {
+            if self.parallel_len < MAX_PARALLEL {
+                self.parallel[self.parallel_len] = (dir, col);
+                self.parallel_len += 1;
+            }
+        }
+    }
+
     /// The colour (a multiplier of the texture) of a surface at `p` facing `normal`.
     #[inline]
     pub fn shade(&self, p: Vec3, normal: Vec3) -> Vec3 {
@@ -603,5 +639,42 @@ mod tests {
         let bounce_only = lit(0.3, &[(Vec3::new(0.0, -0.57, 0.82), 0.8)], vec![]);
         let s_bounce = sun_of(&bounce_only);
         assert!(s_bounce.travel.z < -0.90, "upward bounce light must never cast horizon shadows (got {:?})", s_bounce.travel);
+    }
+
+    #[test]
+    fn lept_15_arena_lighting_lifts_crushed_vertical_shadows_with_directional_contrast() {
+        let mut l = Lit {
+            ambient: Vec3::new(0.447, 0.367, 0.542),
+            parallel: {
+                let mut p = [(Vec3::ZERO, Vec3::ZERO); MAX_PARALLEL];
+                p[0] = (Vec3::new(0.061, 0.055, -0.997).normalize(), Vec3::new(2.100, 1.342, 1.507));
+                p
+            },
+            parallel_len: 1,
+            points: [(Point::default(), 0.0); MAX_POINTS],
+            points_len: 0,
+        };
+        let before_front = l.shade(Vec3::ZERO, -Vec3::Y);
+        let before_back = l.shade(Vec3::ZERO, Vec3::Y);
+        let before_under = l.shade(Vec3::ZERO, -Vec3::Z);
+        l.apply_lept_15_arena_lighting();
+
+        let front = l.shade(Vec3::ZERO, -Vec3::Y);
+        let back = l.shade(Vec3::ZERO, Vec3::Y);
+        let left = l.shade(Vec3::ZERO, -Vec3::X);
+        let right = l.shade(Vec3::ZERO, Vec3::X);
+        let under = l.shade(Vec3::ZERO, -Vec3::Z);
+        let top = l.shade(Vec3::ZERO, Vec3::Z);
+
+        // Every face lifts clearly above crushed dark values without clipping flat white.
+        assert!(front.y > before_front.y + 0.20, "front must brighten (before={before_front:?}, after={front:?})");
+        assert!(back.y > before_back.y + 0.20, "back must brighten (before={before_back:?}, after={back:?})");
+        assert!(under.x > before_under.x + 0.25, "underside must catch warm magma bounce (before={before_under:?}, after={under:?})");
+        for (name, c) in [("front", front), ("back", back), ("left", left), ("right", right), ("under", under), ("top", top)] {
+            assert!(c.min_element() >= 0.55, "{name} shadow channel must stay legible: {c:?}");
+        }
+        // Preserve rich directional sculpting (different sides carry distinct warm/cool hues & brightness).
+        assert!((under.x - under.z) > 0.05, "underside magma bounce must be warmer than cool sky: {under:?}");
+        assert!(right.z > under.z, "sky-lit flank must stay cooler/more violet than magma underside: right={right:?}, under={under:?}");
     }
 }

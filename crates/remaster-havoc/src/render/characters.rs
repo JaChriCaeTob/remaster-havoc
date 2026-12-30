@@ -56,8 +56,8 @@ pub(super) struct MeshPart {
     /// height & agitation into `Vertex::wind` and render double-sided.
     pub(super) is_liquid_glass: bool,
     /// True for Reflux's concentric arcane rune shield (`charact/shield.gf`,
-    /// `charact/shield_l15.gf`, `sfx/shlid.gf`), rendered double-sided through
-    /// `crystal.wgsl` with per-ring bone IDs packed in `uv1`.
+    /// `charact/shield_l15.gf`, `sfx/shlid.gf`, `sfx/protection.gf`), rendered
+    /// double-sided through `crystal.wgsl` Mode 7 with per-ring bone IDs packed in `uv1`.
     pub(super) is_rune_shield: bool,
 }
 
@@ -348,6 +348,10 @@ struct CharacterMesh {
     external_rework: bool,
     /// Deterministic FNV-1a content hash of the original CPA mesh (`rework_mesh::mesh_content_hash`).
     content_hash: u32,
+    /// Bitmask of `parts` indices holding legacy additive shield companion halos
+    /// (`knagrott/beam_socle03.gf`, `sfx/lightcircle_00000.gf`), softly attenuated
+    /// in Modern mode so translucent colored-glass shields never blow out.
+    shield_halo_mask: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -373,6 +377,9 @@ pub struct CharacterSceneData {
     /// vertices & tessellation triangles can be safely cached across static frames.
     model_cacheable: Vec<bool>,
     lum_sphere_inner: Option<UnitSphere>,
+    /// True when built for `lept_15` (Final Battle) so Modern mode applies balanced
+    /// 360°-readable stormy boss-arena character lighting instead of crushed dark shadows.
+    is_lept_15: bool,
 }
 
 /// What a character is doing: its state and how far into its animation, and
@@ -871,6 +878,7 @@ impl CharacterSceneData {
                 && mesh.vertices.len() >= 8
                 && (is_rayman_mesh || (12..=8000).contains(&total_tris));
             let mut parts = Vec::new();
+            let mut shield_halo_mask = 0u64;
             for part in &mesh.parts {
                 let material = part.material.and_then(|p| characters.materials.get(&p));
                 let index = *material_slots.entry(part.material).or_insert_with(|| scene.add_material(level, material, Some(mesh), modern, resolve));
@@ -970,6 +978,12 @@ impl CharacterSceneData {
                     .map(|t| t.path.as_str())
                     .unwrap_or("");
                 let is_shadow_lod = first_tex_path.contains("shadowlod");
+                if (first_tex_path == "knagrott/beam_socle03.gf"
+                    || first_tex_path == "sfx/lightcircle_00000.gf")
+                    && parts.len() < 64
+                {
+                    shield_halo_mask |= 1u64 << parts.len();
+                }
                 let part_blend = super::level::blend_of(mat_data, &scene.textures, true);
                 let smoothable = eligible_tess
                     && !is_shadow_lod
@@ -1635,6 +1649,7 @@ impl CharacterSceneData {
                     gpu_skin: None,
                     external_rework,
                     content_hash,
+                    shield_halo_mask,
                 },
             );
         }
@@ -1812,6 +1827,7 @@ impl CharacterSceneData {
             model_anim_reach,
             model_cacheable,
             lum_sphere_inner: Some(UnitSphere::icosphere(1)),
+            is_lept_15: level.name.eq_ignore_ascii_case("lept_15"),
         }
     }
 
@@ -2819,6 +2835,9 @@ impl CharacterSceneData {
                 }
             }
             let mut lit = self.lighting.at(eff_pos);
+            if self.is_lept_15 && (features.updated_textures || features.modern_vfx) {
+                lit.apply_lept_15_arena_lighting();
+            }
             if let Some((ambient, direction, color)) = rt.internal_light {
                 lit.add_own_light(ambient, direction, color);
             }
@@ -3084,11 +3103,17 @@ impl CharacterSceneData {
                                 let v_cnt = slice.tri_count * 3;
                                 batch.total_tris += slice.tri_count;
                                 batch.total_out_verts += v_cnt;
+                                let is_halo = use_refined.is_none() && pi < 64 && (mesh.shield_halo_mask & (1u64 << pi)) != 0;
+                                let (part_diff, part_dim) = if features.modern_vfx && is_halo {
+                                    ([part.diffuse[0], part.diffuse[1], part.diffuse[2], part.diffuse[3] * 0.28], 0.24)
+                                } else {
+                                    (part.diffuse, 1.0)
+                                };
                                 batch.draws.push(GpuSkinDraw {
                                     range: [batch.total_tris, slice.corner_base, out_start, flags],
                                     counts: [bone_base, bone_count, par_len, pt_len],
-                                    diffuse: part.diffuse,
-                                    ambient: [part.ambient[0], part.ambient[1], part.ambient[2], 1.0],
+                                    diffuse: part_diff,
+                                    ambient: [part.ambient[0], part.ambient[1], part.ambient[2], part_dim],
                                     char_extra: part_char_extra,
                                     liquid_center_inv_h,
                                     liquid_slosh,
@@ -3370,7 +3395,7 @@ impl CharacterSceneData {
                     }
                 }
                 let use_char_pbr = features.updated_textures && use_refined.is_none();
-                for part in active_parts {
+                for (pi, part) in active_parts.iter().enumerate() {
                     let part_is_pbr = use_char_pbr && part.modern_material.is_some();
                     let part_mat = if part_is_pbr {
                         part.modern_material.unwrap_or(part.material)
@@ -3443,7 +3468,14 @@ impl CharacterSceneData {
                     let mut center = Vec3::ZERO;
                     let mut lo = Vec3::splat(f32::INFINITY);
                     let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                    let dim = if features.modern_vfx && mesh.volumetric_lum.is_some() { 0.55 } else { 1.0 };
+                    let is_halo = use_refined.is_none() && pi < 64 && (mesh.shield_halo_mask & (1u64 << pi)) != 0;
+                    let dim = if features.modern_vfx && mesh.volumetric_lum.is_some() {
+                        0.55
+                    } else if features.modern_vfx && is_halo {
+                        0.24
+                    } else {
+                        1.0
+                    };
                     let liquid_frame = (features.modern_water_glass && part.is_liquid_glass).then(|| {
                         let mut p_lo = Vec3::splat(f32::INFINITY);
                         let mut p_hi = Vec3::splat(f32::NEG_INFINITY);
@@ -3461,7 +3493,8 @@ impl CharacterSceneData {
                     let corners = use_modern_mesh.map_or(part.corners.as_slice(), |pm| pm.corners.as_slice());
                     let d = part.diffuse;
                     let a = part.ambient;
-                    let d3_f16 = f32_to_f16(d[3]);
+                    let d3_val = if features.modern_vfx && is_halo { d[3] * 0.28 } else { d[3] };
+                    let d3_f16 = f32_to_f16(d3_val);
                     let dim_f16 = f32_to_f16(dim);
                     let unlit_col = [dim_f16, dim_f16, dim_f16, d3_f16];
                     if !part.unlit_additive {
@@ -3616,8 +3649,13 @@ pub(crate) fn billboard_matrix(object: Mat4, look_at: u32, eye: Vec3, cam_up: Ve
 /// how far it is morphed, are added — ONLY when `target.mesh == mesh` so
 /// swapped suit/helmet meshes never inherit facial morphs authored for Rayman's
 /// bare head mesh.
-/// Converts a proper right-handed uniform-scale `Affine3A` into a Dual Quaternion `(q_real, q_dual, scale)`.
-/// Returns `None` for mirrored (`det < 0`) or strongly non-uniformly scaled bones so callers fall back cleanly to LBS.
+/// Converts a proper right-handed uniform-scale orthonormal `Affine3A` into a
+/// Dual Quaternion `(q_real, q_dual, scale)`.
+///
+/// Returns `None` for mirrored (`det < 0`), sheared (non-orthogonal columns,
+/// e.g. a non-uniformly scaled bone composed with a rotated inverse-bind matrix
+/// such as `Tower_40` Reflux's jaw or back crystal), or non-uniformly scaled
+/// bones so callers fall back cleanly to exact LBS.
 #[inline]
 fn affine_to_dual_quat(m: Affine3A) -> Option<(glam::Quat, glam::Quat, f32)> {
     let x = Vec3::from(m.matrix3.x_axis);
@@ -3630,13 +3668,19 @@ fn affine_to_dual_quat(m: Affine3A) -> Option<(glam::Quat, glam::Quat, f32)> {
         return None;
     }
     let s_avg = (sx + sy + sz) * (1.0 / 3.0);
-    if (sx - s_avg).abs() > s_avg * 0.12 || (sy - s_avg).abs() > s_avg * 0.12 || (sz - s_avg).abs() > s_avg * 0.12 {
+    if (sx - s_avg).abs() > s_avg * 0.005
+        || (sy - s_avg).abs() > s_avg * 0.005
+        || (sz - s_avg).abs() > s_avg * 0.005
+    {
         return None;
     }
     let rx = x / sx;
     let ry = y / sy;
     let rz = z / sz;
-    if rx.cross(ry).dot(rz) <= 0.5 {
+    if rx.dot(ry).abs() > 0.005 || rx.dot(rz).abs() > 0.005 || ry.dot(rz).abs() > 0.005 {
+        return None;
+    }
+    if rx.cross(ry).dot(rz) <= 0.99 {
         return None;
     }
     let qr = glam::Quat::from_mat3(&glam::Mat3::from_cols(rx, ry, rz)).normalize();
@@ -3661,6 +3705,12 @@ fn skin_vert_dqs(
     let mut sc = s0 * ws[0].1;
     for &(b, w) in &ws[1..] {
         let (rb, db, sb) = dqs[(b as usize).min(skin_max)]?;
+        // Each bone's dual quaternion bakes `s_i` into `t_i = p_i - s_i * R_i * c_i`;
+        // blending bones with different scales creates large screw-translation drift
+        // on offset joints (e.g. `Tower_40` Reflux's jaw/back crystal), so fall back to LBS.
+        if (sb - s0).abs() > s0.max(sb) * 0.005 {
+            return None;
+        }
         let sign = if r0.dot(rb) < 0.0 { -w } else { w };
         qr += rb * sign;
         qd += db * sign;
@@ -4572,6 +4622,52 @@ mod tests {
         assert!(
             max_single_draw_tris >= 3_200,
             "NIN_m_Dirigeable_I3 must render at full close-up reworked LOD (~4,042 tris) during cine_intro15_03b (got max draw {max_single_draw_tris} tris; total {airship_tris})",
+        );
+    }
+
+    #[test]
+    fn dqs_rejects_sheared_non_uniform_and_mismatched_scale_bones() {
+        // Reproduces `Tower_40` Reflux's jaw (`bone 22`: 39.5 deg inv-bind * non-uniform scale `[1.97, 1.00, 2.28]`)
+        // and back crystal (`bone 24`: 27 deg inv-bind * `[1.25, 1.25, 0.85]`): the composed matrix has
+        // nearly equal column lengths (`[1.97, 1.64, 1.87]` and `[1.19, 1.14, 0.97]`) but is strongly sheared!
+        let inv_bind_jaw = Mat4::from_rotation_x(39.5f32.to_radians()) * Mat4::from_translation(Vec3::new(-0.8, 34.6, -3.3));
+        let world_jaw = Mat4::from_scale(Vec3::new(1.97, 1.00, 2.28));
+        let m_jaw = Affine3A::from_mat4(world_jaw * inv_bind_jaw);
+        assert!(
+            affine_to_dual_quat(m_jaw).is_none(),
+            "sheared jaw matrix (rotated inv-bind * non-uniform scale) must reject DQS and fall back to LBS"
+        );
+
+        let inv_bind_orb = Mat4::from_rotation_x(27.0f32.to_radians()) * Mat4::from_translation(Vec3::new(-0.7, 12.8, -20.4));
+        let world_orb = Mat4::from_scale(Vec3::new(1.25, 1.25, 0.85));
+        let m_orb = Affine3A::from_mat4(world_orb * inv_bind_orb);
+        assert!(
+            affine_to_dual_quat(m_orb).is_none(),
+            "sheared back-crystal matrix must reject DQS and fall back to LBS"
+        );
+
+        // Two strictly orthonormal uniform-scale bones with DIFFERENT scales (e.g. `1.0` vs `1.66`):
+        // each bone individually has a valid DQ, but blending them must return `None` to avoid screw drift.
+        let m_head = Affine3A::from_rotation_translation(glam::Quat::from_rotation_x(0.4), Vec3::new(0.0, 28.0, -9.0));
+        let m_scaled = Affine3A::from_scale_rotation_translation(
+            Vec3::splat(1.66),
+            glam::Quat::from_rotation_x(-0.3),
+            Vec3::new(0.0, 48.0, -14.0),
+        );
+        let dqs = [affine_to_dual_quat(m_head), affine_to_dual_quat(m_scaled)];
+        assert!(dqs[0].is_some() && dqs[1].is_some());
+        assert!(
+            skin_vert_dqs(Vec3::new(0.8, -24.7, 22.9), Vec3::Y, &[(0, 0.5), (1, 0.5)], &dqs, 1).is_none(),
+            "blending two bones with different uniform scales must reject DQS and fall back to LBS"
+        );
+
+        // Genuine rigid uniform-scale joint (matching scales `1.5` and `1.5`) still uses smooth DQS!
+        let m_a = Affine3A::from_scale_rotation_translation(Vec3::splat(1.5), glam::Quat::from_rotation_z(0.2), Vec3::new(1.0, 2.0, 3.0));
+        let m_b = Affine3A::from_scale_rotation_translation(Vec3::splat(1.5), glam::Quat::from_rotation_z(0.8), Vec3::new(1.2, 2.1, 3.0));
+        let dqs_same = [affine_to_dual_quat(m_a), affine_to_dual_quat(m_b)];
+        assert!(
+            skin_vert_dqs(Vec3::new(0.5, -0.3, 0.2), Vec3::Z, &[(0, 0.6), (1, 0.4)], &dqs_same, 1).is_some(),
+            "matching uniform-scale orthonormal bones must keep smooth volume-preserving DQS"
         );
     }
 }

@@ -77,6 +77,7 @@ pub mod suit_costumes;
 pub mod switchball;
 pub mod teensie_cage;
 pub mod teensie_crown;
+pub mod tower_grate;
 pub mod tribelle;
 pub mod vfx_props;
 pub mod vortex_fx;

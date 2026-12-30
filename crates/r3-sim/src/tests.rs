@@ -3788,10 +3788,13 @@ fn lept_15_turret_and_bombing_reticle_plus_volumetric_boss_attacks() {
     assert!((bomb_ret.aim_point - Vec3::new(10.0, -40.0, 1.0)).length() < 0.01);
     assert!((bomb_ret.recoil - 0.5).abs() < 0.05);
 
-    // 3. Volumetric boss attacks: flying mine comet, Reflux 2021->2025 sky lightning (NO soap bubble!),
-    //    and explosion fireball + smoke!
+    // 3. Volumetric boss attacks: flying homing mine purple magic orb + crackling purple
+    //    lightning arcs (NO SolarFire flame!), Reflux rule[5] arcane hand charge,
+    //    Reflux rule[3] soap-bubble shield (NO 2021/2025 line!), and explosion fireball + smoke!
     if let Some(mine_id) = w.actors.iter().position(|a| a.model.as_deref() == Some("NIN_m_Mine_Lept15")) {
         let m_model = &ai.models[&w.actors[mine_id].mind.as_ref().unwrap().model];
+        w.effects.volumetric_fx.clear();
+        w.effects.beams.clear();
         w.actors[mine_id].active = true;
         w.actors[mine_id].template = false;
         // Real mines set `ActChangeSpoFlag(1, 1)` (actor invisible, SPO visible) and fly inward from Float_8 > 2.
@@ -3800,9 +3803,49 @@ fn lept_15_turret_and_bombing_reticle_plus_volumetric_boss_attacks() {
         w.actors[mine_id].mind.as_mut().unwrap().vars[8] = Value::Float(25.0);
         w.actors[mine_id].mind.as_mut().unwrap().vars[5] = Value::Ptr(Some(w.actors[reflux_id].data));
         w.step(1.0 / 60.0);
+        let mine_pos = w.actors[mine_id].position();
         assert!(
-            w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::SolarFire),
-            "lept_15 homing mines must emit 3D volumetric SolarFire comets even with actor spo_flags bit 1 set"
+            w.effects.volumetric_fx.iter().any(|v| {
+                v.kind == crate::VolumetricFxKind::LeptysArcane
+                    && v.radius >= 2.5
+                    && v.position.distance(mine_pos) < 3.0
+            }),
+            "lept_15 homing mines must emit a full-sized purple LeptysArcane magic orb even with actor spo_flags bit 1 set"
+        );
+        assert!(
+            !w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::SolarFire),
+            "lept_15 homing mines must NOT emit SolarFire flames"
+        );
+        let orbiting_arcs = w
+            .effects
+            .beams
+            .iter()
+            .filter(|b| {
+                b.kind == 10035
+                    && b.start.distance(mine_pos) <= 4.5
+                    && b.end.distance(mine_pos) <= 4.5
+            })
+            .count();
+        assert!(
+            orbiting_arcs >= 2,
+            "lept_15 homing mines must emit crackling purple lightning arcs (kind 10035) orbiting around the magic orb (got {orbiting_arcs})"
+        );
+    }
+    // Verify Reflux `rule[5]` casting hand (`channel 0x1b`) also emits purple LeptysArcane + lightning (NOT SolarFire).
+    {
+        let r_model = &ai.models[&w.actors[reflux_id].mind.as_ref().unwrap().model];
+        w.effects.volumetric_fx.clear();
+        w.effects.beams.clear();
+        w.actors[reflux_id].mind.as_mut().unwrap().rule = Some(r_model.rules[5].at);
+        w.actors[reflux_id].custom_bits &= !crate::world::custom_bits::NO_AI;
+        w.step(1.0 / 60.0);
+        assert!(
+            w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::LeptysArcane),
+            "lept_15 Reflux rule[5] hand charge must emit LeptysArcane purple magic"
+        );
+        assert!(
+            !w.effects.volumetric_fx.iter().any(|v| v.kind == crate::VolumetricFxKind::SolarFire),
+            "lept_15 Reflux rule[5] hand charge must NOT emit SolarFire flames"
         );
     }
     // Verify Reflux `rule[3]` (flying bombing phase) exposes his 25u iridescent soap-bubble
@@ -4718,6 +4761,353 @@ fn rocket_opened_teensie_cages_count_for_fresh_and_legacy_saves() {
         w3.save_state().stage_counts("knaar_10").cages_found,
         1,
         "ChangeMyComport hook must record stage_progress.cages even when global bit was already set"
+    );
+}
+
+#[test]
+fn boss_hud_live_hp_updates_across_tower40_phases_and_all_bosses() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+
+    // 1. `Tower_40` Reflux (`YAM_mRefluxTow40`): CPA stores live HP in `Int_32` across
+    //    Phases 1, 2, AND 3 without calling `SubHitPoints`. Verify `hud_snapshot().boss_hp`
+    //    updates live on every hit, resets to 100/100 on each new phase, hides during
+    //    cutscenes, and hides upon Phase 3 defeat.
+    {
+        let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "tower_40").unwrap();
+        let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+        let mut w = World::new(&lvl, ai.clone(), &chars);
+        let ray = w.main_actor.unwrap();
+        let reflux = w.find("YAM_mRefluxTow40_I1").unwrap();
+        let global_id = w.find("global").unwrap();
+        if let Some(arr) = w.find("PSY_PSYGenArrival_fromTower30") {
+            w.actors[arr].active = false;
+        }
+        if let Some(v) = w.find("YAM_mVoyageAuBoutDeLaNuit_I1") {
+            w.actors[v].active = false;
+        }
+        w.actors[ray].set_position(Vec3::new(18.6, 8.0, -26.8));
+        w.actors[reflux].custom_bits &= !crate::world::custom_bits::NO_AI;
+        // Let `rule[0]` initialize `Int_32 = 100`.
+        w.step(1.0 / 60.0);
+        // During intro cutscene `rule[3]`, boss bar stays hidden.
+        assert_eq!(w.hud_snapshot().boss_name, None, "Tower_40 boss bar must stay hidden during intro cutscene");
+
+        let r_model = &ai.models[&w.actors[reflux].mind.as_ref().unwrap().model];
+        // Phase 1 (`rule[4]`): Heavy Metal Fist (`global.Perso_0 == 4`) punch drops live HP!
+        w.actors[global_id].mind.as_mut().unwrap().vars[0] = Value::Int(4);
+        w.actors[global_id].mind.as_mut().unwrap().vars[1] = Value::Int(w.clock.time_ms as i32);
+        w.actors[global_id].mind.as_mut().unwrap().vars[2] = Value::Int(15000);
+        w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[4].at);
+        w.actors[reflux].mind.as_mut().unwrap().vars[34] = Value::Int(w.clock.time_ms as i32);
+        w.actors[reflux].mind.as_mut().unwrap().vars[32] = Value::Int(100);
+        w.step(1.0 / 60.0);
+        let p1_full = w.hud_snapshot();
+        assert_eq!(p1_full.boss_name.as_deref(), Some("Reflux"));
+        assert_eq!((p1_full.boss_hp, p1_full.boss_hp_max), (100, 100));
+        w.actors[reflux].collider = Some(crate::Collider {
+            hit: true,
+            priority: 255,
+            kind: 0,
+            reals: [50.0, 100.0, 0.0, 0.0],
+            vectors: [Vec3::ZERO; 4],
+            actors: [Some(ray), None, None, None],
+        });
+        w.step(1.0 / 60.0);
+        let p1_hit = w.hud_snapshot();
+        assert_eq!(p1_hit.boss_name.as_deref(), Some("Reflux"));
+        assert_eq!(p1_hit.boss_hp_max, 100);
+        assert!(
+            p1_hit.boss_hp < 100 && p1_hit.boss_hp > 0,
+            "Tower_40 Phase 1 hit must drop live boss_hp (got {}/{})",
+            p1_hit.boss_hp,
+            p1_hit.boss_hp_max
+        );
+
+        // Phase 2 (`rule[20]`): hitting Reflux's back crystal (`Perso_13`) drops live HP!
+        let back_ptr = w.actors[reflux].mind.as_ref().unwrap().vars[13].ptr().unwrap();
+        let back_id = w.actor_of(back_ptr).unwrap();
+        w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[20].at);
+        w.actors[reflux].mind.as_mut().unwrap().vars[32] = Value::Int(100);
+        w.actors[reflux].mind.as_mut().unwrap().vars[33] = Value::Int(w.clock.time_ms as i32);
+        w.step(1.0 / 60.0);
+        assert_eq!(w.hud_snapshot().boss_hp, 100);
+        w.actors[back_id].custom_bits |= 1u64 << 32;
+        w.actors[back_id].custom.insert((b'f', 1), Value::Float(100.0));
+        w.step(1.0 / 60.0);
+        let p2_hit = w.hud_snapshot();
+        assert_eq!(p2_hit.boss_name.as_deref(), Some("Reflux"));
+        assert_eq!(p2_hit.boss_hp_max, 100);
+        assert!(
+            p2_hit.boss_hp < 100 && p2_hit.boss_hp > 0,
+            "Tower_40 Phase 2 crystal hit must drop live boss_hp (got {}/{})",
+            p2_hit.boss_hp,
+            p2_hit.boss_hp_max
+        );
+
+        // Phase 3 (`rule[16]`): each `Perso_13` Shock Rocket hit drops HP by 34 (100 -> 66 -> 32 -> hidden)!
+        w.actors[reflux].set_position(Vec3::new(18.65, -14.19, 10.0));
+        w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[16].at);
+        w.actors[reflux].mind.as_mut().unwrap().vars[32] = Value::Int(100);
+        w.actors[reflux].mind.as_mut().unwrap().vars[34] = Value::Int(w.clock.time_ms as i32);
+        // Place Rayman outside the 27.5u electric dome (`rule[24]`) and below `z = 20` (`rule[25]`),
+        // not standing on the bottom floor (`rule[22]`), so Reflux stays cleanly in `rule[16]`.
+        w.actors[ray].set_position(Vec3::new(18.6, 30.0, 15.0));
+        w.actors[ray].speed = Vec3::ZERO;
+        w.step(1.0 / 60.0);
+        assert_eq!(w.hud_snapshot().boss_hp, 100);
+        w.actors[back_id].custom_bits |= 1u64 << 32;
+        w.step(1.0 / 60.0);
+        let p3_hit1 = w.hud_snapshot();
+        assert_eq!((p3_hit1.boss_hp, p3_hit1.boss_hp_max), (66, 100), "Phase 3 hit 1 must drop Reflux to 66/100");
+        w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[16].at);
+        w.actors[reflux].mind.as_mut().unwrap().vars[34] = Value::Int(w.clock.time_ms as i32);
+        w.actors[back_id].custom_bits |= 1u64 << 32;
+        w.step(1.0 / 60.0);
+        let p3_hit2 = w.hud_snapshot();
+        assert_eq!((p3_hit2.boss_hp, p3_hit2.boss_hp_max), (32, 100), "Phase 3 hit 2 must drop Reflux to 32/100");
+        w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[16].at);
+        w.actors[reflux].mind.as_mut().unwrap().vars[34] = Value::Int(w.clock.time_ms as i32);
+        w.actors[back_id].custom_bits |= 1u64 << 32;
+        w.step(1.0 / 60.0);
+        assert_eq!(w.hud_snapshot().boss_name, None, "Phase 3 final hit (Int_32 <= 0) must hide boss bar");
+    }
+
+    // 2. `tower_20` Twin Hoodlum Airships (`SET_mTwinBF`): CPA tracks shared HP in leader's
+    //    `Int_15` (`70/70`, NOT single-ship `35/35`) without calling `SubHitPoints`.
+    {
+        let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "tower_20").unwrap();
+        let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+        let mut w = World::new(&lvl, ai, &chars);
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        let before = w.hud_snapshot();
+        assert_eq!(before.boss_name.as_deref(), Some("Hoodlum Airship"));
+        assert_eq!((before.boss_hp, before.boss_hp_max), (70, 70), "Twin airship HUD must report combined 70/70 HP");
+        let leader = w.find("PSY_SET_mTwinBF_I1").unwrap();
+        w.actors[leader].mind.as_mut().unwrap().vars[15] = Value::Int(45);
+        let after = w.hud_snapshot();
+        assert_eq!((after.boss_hp, after.boss_hp_max), (45, 70), "Twin airship HUD must reflect live Int_15 damage");
+        w.actors[leader].mind.as_mut().unwrap().vars[15] = Value::Int(0);
+        assert_eq!(w.hud_snapshot().boss_name, None, "Defeated Twin airship (Int_15 == 0) must hide boss bar");
+    }
+
+    // 3. `swamp_50` Count Razoff (`NIN_m_Razoff`): live HP updates + `Int_9 == 1` clamp preservation.
+    {
+        let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "swamp_50").unwrap();
+        let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+        let mut w = World::new(&lvl, ai, &chars);
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        let raz = w.find("NIN_m_Razoff_I1").unwrap();
+        assert_eq!((w.hud_snapshot().boss_hp, w.hud_snapshot().boss_hp_max), (100, 100));
+        w.actors[raz].hit_points = 55;
+        assert_eq!((w.hud_snapshot().boss_hp, w.hud_snapshot().boss_hp_max), (55, 100));
+        // Simulate uninterruptible rule[5]/rule[13] clamp (`hit_points == 0`, `Int_9 == 1`):
+        w.actors[raz].hit_points = 0;
+        w.actors[raz].mind.as_mut().unwrap().vars[9] = Value::Int(1);
+        assert_eq!(
+            (w.hud_snapshot().boss_hp, w.hud_snapshot().boss_hp_max),
+            (1, 100),
+            "Count Razoff Int_9 == 1 survival clamp must keep boss bar alive at 1/100"
+        );
+    }
+
+    // 4. `lept_15` Final Reflux (`NIN_m_RefluxLept15`): live HP updates + hidden in death `rule[10]`.
+    {
+        let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "lept_15").unwrap();
+        let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+        let mut w = World::new(&lvl, ai.clone(), &chars);
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        let reflux = w.find("NIN_m_RefluxLept15_I1").unwrap();
+        assert_eq!((w.hud_snapshot().boss_hp, w.hud_snapshot().boss_hp_max), (100, 100));
+        w.actors[reflux].hit_points = 40;
+        assert_eq!((w.hud_snapshot().boss_hp, w.hud_snapshot().boss_hp_max), (40, 100));
+        // Death cutscene `rule[10]` triggers at `hit_points == 1`: bar must hide immediately!
+        let r_model = &ai.models[&w.actors[reflux].mind.as_ref().unwrap().model];
+        w.actors[reflux].hit_points = 1;
+        w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[10].at);
+        assert_eq!(w.hud_snapshot().boss_name, None, "lept_15 Reflux death cutscene rule[10] must hide boss bar");
+    }
+
+    // 5. `wood_50` Master Kaag (`LAU_mMastercagSnipe`): live HP updates + hidden when captured.
+    {
+        let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "wood_50").unwrap();
+        let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+        let mut w = World::new(&lvl, ai.clone(), &chars);
+        for _ in 0..10 {
+            w.step(1.0 / 60.0);
+        }
+        let kaag = w.find("LAU_mMastercagSnipe_I1").unwrap();
+        assert_eq!((w.hud_snapshot().boss_hp, w.hud_snapshot().boss_hp_max), (99, 99));
+        w.actors[kaag].hit_points = 33;
+        assert_eq!((w.hud_snapshot().boss_hp, w.hud_snapshot().boss_hp_max), (33, 99));
+        let k_model = &ai.models[&w.actors[kaag].mind.as_ref().unwrap().model];
+        w.actors[kaag].mind.as_mut().unwrap().rule = Some(k_model.rules[15].at);
+        assert_eq!(w.hud_snapshot().boss_name, None, "Captured Master Kaag Stomper must hide boss bar");
+    }
+}
+
+#[test]
+fn tower_40_phase3_rising_and_dissolving_platforms_authentic_duration() {
+    let Ok(dir) = std::env::var("R3_DATA") else { return };
+    let lvl = r3_data::level::Level::load(std::path::Path::new(&dir), "tower_40").unwrap();
+    let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+    let mut w = World::new(&lvl, ai.clone(), &chars);
+    let ray = w.main_actor.unwrap();
+    let reflux = w.find("YAM_mRefluxTow40_I1").unwrap();
+    let voyage = w.find("YAM_mVoyageAuBoutDeLaNuit_I1").unwrap();
+    let wob1 = w.find("PSY_SET_mSPOWobblerTw40_01").unwrap();
+    if let Some(arr) = w.find("PSY_PSYGenArrival_fromTower30") {
+        w.actors[arr].active = false;
+    }
+    w.actors[ray].set_position(Vec3::new(0.0, 20.0, -24.0));
+    w.actors[voyage].active = false;
+    w.actors[reflux].custom_bits &= !crate::world::custom_bits::NO_AI;
+    if let Some(d) = w.find("ODA_Director") {
+        w.actors[d].mind.as_mut().unwrap().vars[190] = Value::Int(1);
+    }
+    let rule_of = |w: &World, id: usize| {
+        w.actors[id]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| w.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index)
+    };
+    // Complete intro -> Phase 1 -> Phase 2 so wobblers complete Phase 2 setup (`rule[5] -> rule[4]`).
+    for _ in 0..700 {
+        w.step(1.0 / 60.0);
+        if matches!(rule_of(&w, reflux), Some(1 | 13)) {
+            break;
+        }
+    }
+    let r_model = &ai.models[&w.actors[reflux].mind.as_ref().unwrap().model];
+    let global_id = w.find("global").unwrap();
+    w.actors[global_id].mind.as_mut().unwrap().vars[0] = Value::Int(4);
+    w.actors[global_id].mind.as_mut().unwrap().vars[1] = Value::Int(w.clock.time_ms as i32);
+    w.actors[global_id].mind.as_mut().unwrap().vars[2] = Value::Int(15000);
+    w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[4].at);
+    w.actors[reflux].mind.as_mut().unwrap().vars[34] = Value::Int(w.clock.time_ms as i32);
+    w.actors[reflux].mind.as_mut().unwrap().vars[32] = Value::Int(1);
+    w.actors[reflux].collider = Some(crate::Collider {
+        hit: true,
+        priority: 255,
+        kind: 0,
+        reals: [50.0, 50.0, 0.0, 0.0],
+        vectors: [Vec3::ZERO; 4],
+        actors: [Some(ray), None, None, None],
+    });
+    for _ in 0..2000 {
+        w.step(1.0 / 60.0);
+        if rule_of(&w, reflux) == Some(5) {
+            break;
+        }
+    }
+    for _ in 0..300 {
+        w.step(1.0 / 60.0);
+    }
+
+    // Finish Phase 2 with Phase 2 rage `anim_rate = 1.3` (`Float_61 = 130`): `rule[30]` MUST
+    // clamp `anim_rate` back to `1.0` so the stone-rising cutscene is never cut 1.06s short!
+    let back_ptr = w.actors[reflux].mind.as_ref().unwrap().vars[13].ptr().unwrap();
+    let back_id = w.actor_of(back_ptr).unwrap();
+    w.actors[reflux].anim_rate = 1.3;
+    w.actors[reflux].mind.as_mut().unwrap().rule = Some(r_model.rules[20].at);
+    w.actors[reflux].mind.as_mut().unwrap().vars[32] = Value::Int(1);
+    w.actors[back_id].custom_bits |= 1u64 << 32;
+    w.actors[back_id].custom.insert((b'f', 1), Value::Float(100.0));
+    let mut reached_rule9 = false;
+    for _ in 0..1400 {
+        w.step(1.0 / 60.0);
+        let ri = rule_of(&w, reflux);
+        if ri == Some(30) {
+            assert!(
+                (w.actors[reflux].anim_rate - 1.0).abs() < 1e-4,
+                "rule[30] stone-rising cutscene must run at 1.0x anim_rate (not leaked 1.3x)"
+            );
+        }
+        if ri == Some(9) {
+            reached_rule9 = true;
+            break;
+        }
+    }
+    assert!(reached_rule9, "Phase 2->3 transition must reach Phase 3 gameplay rule[9]");
+    assert_eq!(
+        rule_of(&w, wob1),
+        Some(3),
+        "Block 0 (wob1) must have finished rising into place by the time Phase 3 gameplay begins (z={:.2})",
+        w.actors[wob1].position().z
+    );
+
+    // Place Rayman onto Block 0 (`0x10d7e0`) and verify authentic dissolve durations:
+    // - `IntegerArray_23[0] = 5000 ms` untouched solid wait
+    // - Act 1 (`Int_71 == 1`): `~900 ms` stone visible & solid + crystal visible
+    // - Act 1 -> Act 2 flip: `VisualMaterial(0x107ae8)` offset starts cleanly at `-2.0` (no half-shattered pop!)
+    // - Act 2 (`Int_71 == 2`): `~2000 ms` crystal visible & collision STILL solid (`flags & 1 == 0`)
+    // - Total solid duration on Block 0 >= 7800 ms!
+    let spo0_stone = ptr(0x10d7e0);
+    let spo0_crystal = ptr(0x105fbc);
+    let dissolve_mat = ptr(0x107ae8);
+    w.actors[ray].set_position(Vec3::new(6.4, 30.5, 6.2));
+    w.actors[ray].speed = Vec3::ZERO;
+    let mut t_rule16 = None;
+    let mut t_act1 = None;
+    let mut t_act2 = None;
+    let mut t_gone = None;
+    let mut act2_first_offset_y = None;
+    for _ in 0..700 {
+        w.step(1.0 / 60.0);
+        let ri = rule_of(&w, reflux);
+        let m = w.actors[reflux].mind.as_ref().unwrap();
+        let i71 = m.vars[71].int();
+        let i72 = m.vars[72].int();
+        let f_stone = w.spos[w.spo_by_at[&spo0_stone]].flags;
+        let f_crys = w.spos[w.spo_by_at[&spo0_crystal]].flags;
+        if t_rule16.is_none() && ri == Some(16) {
+            t_rule16 = Some(w.clock.time_ms);
+        }
+        if t_act1.is_none() && ri == Some(28) && i71 == 1 && i72 == 0 {
+            t_act1 = Some(w.clock.time_ms);
+            assert_eq!(f_stone, 0, "Block 0 stone must stay visible & solid during Act 1");
+            assert_eq!(f_crys, 0, "Block 0 crystal shell must turn visible at Act 1 start");
+        }
+        if t_act2.is_none() && ri == Some(28) && i71 == 2 && i72 == 0 {
+            t_act2 = Some(w.clock.time_ms);
+            act2_first_offset_y = w.texture_offsets.get(&dissolve_mat).map(|o| o[1]);
+            assert_eq!(f_stone & 1, 0, "Block 0 collision must stay SOLID throughout Act 2 crystal shatter");
+            assert_eq!(f_crys, 0, "Block 0 crystal shell must stay visible throughout Act 2");
+        }
+        if t_act2.is_some() && t_gone.is_none() && i72 == 1 {
+            t_gone = Some(w.clock.time_ms);
+            assert_eq!(f_stone & 1, 1, "Block 0 collision must disable only after full Act 2 completes");
+            assert_eq!(f_crys & 2, 2, "Block 0 crystal shell must hide after Act 2 completes");
+            break;
+        }
+    }
+    let t16 = t_rule16.expect("Rayman landing on Block 0 must start rule[16] countdown");
+    let t1 = t_act1.expect("Block 0 must enter rule[28] Act 1");
+    let t2 = t_act2.expect("Block 0 must transition to rule[28] Act 2");
+    let tg = t_gone.expect("Block 0 must finish dissolving after Act 2");
+    let wait_ms = t1 - t16;
+    let act1_ms = t2 - t1;
+    let act2_ms = tg - t2;
+    assert!((4950..=5150).contains(&wait_ms), "Block 0 solid wait must be ~5000ms (got {wait_ms}ms)");
+    assert!((880..=1000).contains(&act1_ms), "Block 0 Act 1 crystallize must be ~900ms (got {act1_ms}ms)");
+    assert!((1950..=2100).contains(&act2_ms), "Block 0 Act 2 crystal dissolve must be ~2000ms (got {act2_ms}ms)");
+    assert!(
+        act2_first_offset_y.is_some_and(|y| y <= -1.95),
+        "Act 1->2 transition tick must normalize dissolve offset to -2.0 (got {act2_first_offset_y:?})"
     );
 }
 

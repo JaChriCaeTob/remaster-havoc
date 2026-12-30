@@ -3,9 +3,10 @@
 ; Never bundles or modifies original game archives (Gamedatabin / videos).
 
 #define MyAppName      "Rayman 3: Remaster Havoc"
+#define MyAppFileName  "Rayman 3 - Remaster Havoc"
 #define MyAppShortName "Remaster Havoc"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.14.0"
+  #define MyAppVersion "1.15.0"
 #endif
 #define MyAppExeName   "remaster-havoc.exe"
 #define StageDir       "..\..\dist\windows-stage"
@@ -18,7 +19,8 @@ AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=Remaster Havoc Community
 SetupIconFile=..\..\crates\remaster-havoc\assets\icon.ico
 DefaultDirName={code:GetDefaultRayman3Dir}
-DefaultGroupName={#MyAppName}
+DefaultGroupName={#MyAppFileName}
+UsePreviousGroup=no
 DisableProgramGroupPage=yes
 DisableDirPage=no
 DirExistsWarning=no
@@ -56,8 +58,8 @@ Source: "{#StageDir}\rework\*"; DestDir: "{app}\rework"; Flags: ignoreversion re
 Source: "{#StageDir}\ngx\*"; DestDir: "{app}\ngx"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 
 [Icons]
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: startmenuicon
+Name: "{autodesktop}\{#MyAppFileName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Comment: "{#MyAppName}"; Tasks: desktopicon
+Name: "{group}\{#MyAppFileName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Comment: "{#MyAppName}"; Tasks: startmenuicon
 Name: "{group}\Uninstall {#MyAppShortName}"; Filename: "{uninstallexe}"; Tasks: startmenuicon
 
 [Run]
@@ -78,13 +80,24 @@ begin
   Result := HasValidGameData(AddBackslash(Dir) + 'Gamedatabin');
 end;
 
+function SanitizeDirPath(const RawDir: string): string;
+var
+  S: string;
+begin
+  S := Trim(RemoveQuotes(Trim(RawDir)));
+  StringChangeEx(S, '/', '\', True);
+  Result := RemoveBackslashUnlessRoot(S);
+end;
+
 function TryReadRegDir(RootKey: Integer; const SubKey, ValueName: string; var OutDir: string): Boolean;
 begin
   Result := False;
+  if (RootKey = HKLM64) and (not IsWin64) then
+    Exit;
   if RegQueryStringValue(RootKey, SubKey, ValueName, OutDir) then
   begin
-    OutDir := RemoveBackslashUnlessRoot(Trim(OutDir));
-    if IsValidRayman3Root(OutDir) then
+    OutDir := SanitizeDirPath(OutDir);
+    if (OutDir <> '') and IsValidRayman3Root(OutDir) then
       Result := True;
   end;
 end;
@@ -92,14 +105,17 @@ end;
 function GetDefaultRayman3Dir(Param: string): string;
 var
   Candidate: string;
-  Candidates: array[0..8] of string;
+  Candidates: array[0..9] of string;
   I: Integer;
 begin
   // 1. Check standard Windows registry entries (GOG, Retail / Ubisoft)
-  if TryReadRegDir(HKLM32, 'SOFTWARE\GOG.com\Games\1207659132', 'path', Candidate) or
+  if TryReadRegDir(HKLM32, 'SOFTWARE\GOG.com\Games\1207658930', 'path', Candidate) or
+     TryReadRegDir(HKLM64, 'SOFTWARE\GOG.com\Games\1207658930', 'path', Candidate) or
+     TryReadRegDir(HKCU,   'SOFTWARE\GOG.com\Games\1207658930', 'path', Candidate) or
+     TryReadRegDir(HKLM32, 'SOFTWARE\GOG.com\Games\1207659132', 'path', Candidate) or
      TryReadRegDir(HKLM64, 'SOFTWARE\GOG.com\Games\1207659132', 'path', Candidate) or
-     TryReadRegDir(HKLM32, 'SOFTWARE\Ubi Soft\Rayman 3', 'InstallDir', Candidate) or
-     TryReadRegDir(HKCU,   'SOFTWARE\GOG.com\Games\1207659132', 'path', Candidate) then
+     TryReadRegDir(HKCU,   'SOFTWARE\GOG.com\Games\1207659132', 'path', Candidate) or
+     TryReadRegDir(HKLM32, 'SOFTWARE\Ubi Soft\Rayman 3', 'InstallDir', Candidate) then
   begin
     Result := Candidate;
     Exit;
@@ -108,13 +124,14 @@ begin
   // 2. Check common storefront install directories
   Candidates[0] := 'C:\GOG Games\Rayman 3';
   Candidates[1] := ExpandConstant('{pf32}\GOG Galaxy\Games\Rayman 3');
-  Candidates[2] := ExpandConstant('{pf32}\Ubisoft\Ubisoft Game Launcher\games\Rayman 3');
-  Candidates[3] := ExpandConstant('{pf32}\Ubi Soft\Rayman3');
-  Candidates[4] := ExpandConstant('{pf32}\Steam\steamapps\common\Rayman 3');
-  Candidates[5] := 'D:\GOG Games\Rayman 3';
-  Candidates[6] := 'D:\Games\Rayman 3';
-  Candidates[7] := 'D:\SteamLibrary\steamapps\common\Rayman 3';
-  Candidates[8] := 'C:\Games\Rayman 3';
+  Candidates[2] := ExpandConstant('{pf32}\Ubisoft\Ubisoft Game Launcher\games\Rayman 3 Hoodlum Havoc');
+  Candidates[3] := ExpandConstant('{pf32}\Ubisoft\Ubisoft Game Launcher\games\Rayman 3');
+  Candidates[4] := ExpandConstant('{pf32}\Ubi Soft\Rayman3');
+  Candidates[5] := ExpandConstant('{pf32}\Steam\steamapps\common\Rayman 3');
+  Candidates[6] := 'D:\GOG Games\Rayman 3';
+  Candidates[7] := 'D:\Games\Rayman 3';
+  Candidates[8] := 'D:\SteamLibrary\steamapps\common\Rayman 3';
+  Candidates[9] := 'C:\Games\Rayman 3';
 
   for I := 0 to GetArrayLength(Candidates) - 1 do
   begin

@@ -1270,37 +1270,123 @@ impl World {
         self.game_flow.run_secrets.contains(secret_key)
     }
 
-    /// Returns the clean display name of `actor` if it is currently an active
+    /// Returns `(display_name, live_hp, max_hp)` if `actor` is currently an active
     /// boss encounter target, or `None` for regular enemies, allies, props,
-    /// shadow clones, cutscene stand-ins, and captured player-controlled
-    /// contraptions.
-    fn active_boss_display_name(&self, a: &crate::Actor, dist: f32) -> Option<&'static str> {
+    /// shadow clones, cutscene stand-ins, defeated bosses, and captured
+    /// player-controlled contraptions.
+    ///
+    /// Resolves live boss HP directly from each boss's authentic CPA tracking
+    /// variable where scripts do not call `SubHitPoints` (notably `YAM_mRefluxTow40`'s
+    /// `Int_32` across Phases 1–3 and `SET_mTwinBF`'s shared leader `Int_15` across
+    /// `knaar_70` / `mount_50` / `tower_20`), and handles `NIN_m_Razoff`'s `Int_9 = 1`
+    /// survival clamp and `NIN_m_RefluxLept15`'s death cutscene (`rule[10..=12]`).
+    fn active_boss_hud(&self, a: &crate::Actor, dist: f32) -> Option<(&'static str, i32, i32)> {
         let model = a.model.as_deref()?;
         let display = boss_display_name(model, &a.name)?;
+        let rule_idx = a
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| self.ai.behavior_ref(r))
+            .filter(|b| !b.reflex)
+            .map(|b| b.index);
+
+        if model.eq_ignore_ascii_case("YAM_mRefluxTow40") {
+            // `Tower_40` Reflux Phases 1, 2 & 3: CPA stores live HP exclusively in
+            // `Int_32` (`vars[32]`, out of 100) and never calls `SubHitPoints`.
+            // Hide during uninitialized/intro/transition/victory rules where CPA
+            // suppresses `LaunchAGO(5606)`.
+            if dist > 260.0
+                || matches!(
+                    rule_idx,
+                    Some(0 | 3 | 6 | 15 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39)
+                )
+            {
+                return None;
+            }
+            let hp = a.mind.as_ref().and_then(|m| m.vars.get(32)).map_or(0, Value::int).clamp(0, 100);
+            if hp <= 0 {
+                return None;
+            }
+            return Some((display, hp, 100));
+        }
+
+        if model.eq_ignore_ascii_case("SET_mTwinBF") {
+            // Twin Hoodlum Airships (`knaar_70`, `mount_50`, `tower_20`): CPA tracks
+            // shared boss HP in the leader's (`Boolean_5 == true`) `Int_15` (`vars[15]`)
+            // out of `GetHitPointsMax(Me) + GetHitPointsMax(Perso_1)` and never calls
+            // `SubHitPoints`. Hide once shot down (bit 33) or parked undamaged far away.
+            if (a.custom_bits & (1u64 << 33)) != 0 || dist > 260.0 {
+                return None;
+            }
+            let mind = a.mind.as_ref()?;
+            let is_leader = mind.vars.get(5).is_some_and(Value::truthy);
+            let partner = mind
+                .vars
+                .get(1)
+                .and_then(|v| self.actor_of_value(v))
+                .map(|pid| &self.actors[pid]);
+            let leader = if is_leader { a } else { partner.unwrap_or(a) };
+            let hp = leader
+                .mind
+                .as_ref()
+                .and_then(|m| m.vars.get(15))
+                .map_or(0, Value::int)
+                .max(0);
+            let combined_max = a.hit_points_max.max(0) + partner.map_or(0, |p| p.hit_points_max.max(0));
+            let max_hp = if combined_max > 0 { combined_max.max(hp) } else { hp };
+            if hp <= 0 || max_hp <= 0 || (dist > 110.0 && hp >= max_hp) {
+                return None;
+            }
+            return Some((display, hp, max_hp));
+        }
+
         if model.eq_ignore_ascii_case("LAU_mMastercagSnipe") {
             // Once Master Kaag is defeated and Rayman climbs inside to pilot
             // the Stomper (`rule[15 | 18..=27 | 34]`), hide the boss bar.
-            let rule_idx = a
-                .mind
-                .as_ref()
-                .and_then(|m| m.rule)
-                .and_then(|r| self.ai.behavior_ref(r))
-                .filter(|b| !b.reflex)
-                .map(|b| b.index);
             if matches!(rule_idx, Some(15 | 18..=27 | 34)) {
                 return None;
             }
-        } else if model.eq_ignore_ascii_case("SET_mTwinBF") {
-            // Twin Hoodlum Airships (`knaar_70`, `mount_50`, `tower_20`): hide
-            // once shot down (bit 33) or while parked far outside the arena.
-            if (a.custom_bits & (1u64 << 33)) != 0 || (dist > 110.0 && a.hit_points >= a.hit_points_max) {
+        } else if model.eq_ignore_ascii_case("NIN_m_RefluxLept15") {
+            // Final Reflux (`lept_15`): death sequence (`rule[10..=12]`) triggers
+            // at `UByte_16 <= 1` while `hit_points` is still `1`; hide immediately
+            // on defeat, and allow wide orbital ship range.
+            if matches!(rule_idx, Some(10 | 11 | 12)) || dist > 450.0 {
                 return None;
             }
+            let hp = a.hit_points;
+            let eff_max = if a.hit_points_max > 0 {
+                a.hit_points_max.max(hp)
+            } else {
+                a.hit_points_init.0.max(hp)
+            };
+            if hp <= 0 || eff_max <= 0 {
+                return None;
+            }
+            return Some((display, hp, eff_max));
         }
+
         if dist > 260.0 {
             return None;
         }
-        Some(display)
+
+        let hp = if model.eq_ignore_ascii_case("NIN_m_Razoff") {
+            // During uninterruptible `rule[5]` / `rule[13]`, `NIN_m_Razoff` clamps
+            // `Int_9 = 1` without calling `SetHitPoints(Me, 1)` when `hit_points` hits 0.
+            let i9 = a.mind.as_ref().and_then(|m| m.vars.get(9)).map_or(0, Value::int).max(0);
+            if a.hit_points > 0 { a.hit_points } else { i9 }
+        } else {
+            a.hit_points
+        };
+        let eff_max = if a.hit_points_max > 0 {
+            a.hit_points_max.max(hp)
+        } else {
+            a.hit_points_init.0.max(hp)
+        };
+        if hp <= 0 || eff_max <= 0 {
+            return None;
+        }
+        Some((display, hp, eff_max))
     }
 
     /// Extract HUD state (health, score, cages, active boss health bar, on-screen
@@ -1437,25 +1523,24 @@ impl World {
             let mut best: Option<(f32, &crate::Actor)> = None;
             let mut best_boss: Option<(f32, &'static str, i32, i32)> = None;
             for (idx, a) in self.actors.iter().enumerate() {
-                if idx == main || !a.active || a.template || !a.visible() || a.hit_points <= 0 {
+                if idx == main || !a.active || a.template || !a.visible() {
                     continue;
                 }
                 let dist = a.position().distance(main_pos);
                 let is_locked = locked_actor == Some(idx);
 
                 // Boss-only HUD health bar detection (generous range for arena-scale
-                // bosses like Céloche, Count Razoff, and Reflux).
-                if let Some(display_name) = self.active_boss_display_name(a, dist) {
-                    let eff_max = a.hit_points_max.max(a.hit_points_init.0).max(a.hit_points);
-                    if eff_max > 0 {
-                        let score = if is_locked { dist * 0.1 } else { dist };
-                        if best_boss.is_none_or(|(bd, _, _, _)| score < bd) {
-                            best_boss = Some((score, display_name, a.hit_points, eff_max));
-                        }
+                // bosses like Céloche, Count Razoff, and Reflux). Evaluated before
+                // checking `a.hit_points <= 0` so DSG-tracked bosses (`YAM_mRefluxTow40`,
+                // `SET_mTwinBF`) and `NIN_m_Razoff`'s `Int_9 == 1` clamp stay live.
+                if let Some((display_name, bhp, bmax)) = self.active_boss_hud(a, dist) {
+                    let score = if is_locked { dist * 0.1 } else { dist };
+                    if best_boss.is_none_or(|(bd, _, _, _)| score < bd) {
+                        best_boss = Some((score, display_name, bhp, bmax));
                     }
                 }
 
-                if a.hit_points_max <= 0 {
+                if a.hit_points <= 0 || a.hit_points_max <= 0 {
                     continue;
                 }
                 let damaged = a.hit_points < a.hit_points_max;

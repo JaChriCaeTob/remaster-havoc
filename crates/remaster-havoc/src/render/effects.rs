@@ -591,7 +591,7 @@ pub fn teensie_magic(
         let segs = if is_reflux_strike || is_reflux_beam {
             (dist / 1.15).ceil().clamp(12.0, 32.0) as usize
         } else if is_reflux_arc {
-            (dist / 0.42).ceil().clamp(6.0, 14.0) as usize
+            (dist / 0.34).ceil().clamp(7.0, 16.0) as usize
         } else if is_lockjaw {
             (dist / 0.48).ceil().clamp(8.0, 26.0) as usize
         } else if is_storm {
@@ -604,7 +604,7 @@ pub fn teensie_magic(
         } else if is_reflux_beam {
             (dist * 0.055).clamp(0.55, 1.85)
         } else if is_reflux_arc {
-            (dist * 0.14).clamp(0.16, 0.58)
+            (dist * 0.16).clamp(0.18, 0.62)
         } else if is_lockjaw {
             (dist * 0.065).clamp(0.16, 0.42)
         } else if is_storm {
@@ -634,7 +634,7 @@ pub fn teensie_magic(
             } else if is_reflux_beam {
                 3.10
             } else if is_reflux_arc {
-                1.05
+                0.86
             } else if is_storm {
                 1.35
             } else if is_lockjaw {
@@ -652,7 +652,8 @@ pub fn teensie_magic(
         } else if is_reflux_strike {
             [0.42, 0.92, 3.40, 0.48 * ramp]
         } else if is_reflux_arc {
-            [0.52, 0.85, 3.10, 0.42 * ramp]
+            // Vivid deep electric royal-violet / magenta crackling lightning sheath (ultra-low green stays intensely purple over bright skies!)
+            [2.45, 0.08, 4.95, 0.62 * ramp]
         } else if is_lockjaw {
             [0.20, 1.05, 3.15, 0.44]
         } else if is_storm {
@@ -663,7 +664,8 @@ pub fn teensie_magic(
         let core_col = if is_reflux_strike || is_reflux_beam {
             [3.65, 3.85, 4.75, 0.99 * ramp]
         } else if is_reflux_arc {
-            [2.95, 3.45, 4.45, 0.96 * ramp]
+            // Razor-crisp bright electric violet-lavender high-voltage core
+            [3.65, 1.25, 5.45, 0.98 * ramp]
         } else if is_lockjaw {
             [2.95, 3.60, 4.45, 0.99]
         } else if is_storm {
@@ -675,7 +677,7 @@ pub fn teensie_magic(
         push_tube(&bolt_pts, &core_r, core_col, vertices, &mut lo, &mut hi);
 
         // Two forked jagged secondary lightning arcs + dramatic branching forks
-        let arc_count = if is_reflux_arc { 1u32 } else { 2u32 };
+        let arc_count = 2u32;
         for arc_idx in 0..arc_count {
             let arc_tick = ((elapsed * if is_lockjaw || is_reflux_arc { if arc_idx == 0 { 22.0 } else { 31.0 } } else if arc_idx == 0 { 14.0 } else { 21.0 }).floor() as u32).wrapping_add(arc_idx * 977);
             let arc_segs = (segs * 3 / 4).max(5);
@@ -701,7 +703,7 @@ pub fn teensie_magic(
                     p += orbit + jit;
                 }
                 arc_pts.push(p);
-                let aw = if is_reflux_strike || is_reflux_beam { 2.1 } else { 1.0 };
+                let aw = if is_reflux_strike || is_reflux_beam { 2.1 } else if is_reflux_arc { if arc_idx == 0 { 0.88 } else { 0.62 } } else { 1.0 };
                 arc_r.push((0.022 + 0.014 * env) * ramp * aw);
             }
             let col = if is_reflux_beam {
@@ -709,6 +711,12 @@ pub fn teensie_magic(
                     [1.75, 0.65, 3.75, 0.88 * ramp] // intense Leptys violet-blue
                 } else {
                     [2.90, 3.25, 4.35, 0.82 * ramp] // white-cyan plasma core arc
+                }
+            } else if is_reflux_arc {
+                if arc_idx == 0 {
+                    [2.85, 0.10, 4.85, 0.92 * ramp] // intense electric royal-purple / magenta arc
+                } else {
+                    [3.35, 0.92, 5.15, 0.85 * ramp] // razor-crisp hot violet-lilac crackle filament
                 }
             } else if is_reflux {
                 if arc_idx == 0 {
@@ -738,7 +746,7 @@ pub fn teensie_magic(
             // Crackling branch forks snapping off mid-bolt into thin air
             let fork_count = if is_reflux_strike || is_reflux_beam {
                 3
-            } else if is_storm || is_lockjaw {
+            } else if is_storm || is_lockjaw || is_reflux_arc {
                 2
             } else {
                 1
@@ -754,7 +762,7 @@ pub fn teensie_magic(
                 let fork_len = if is_reflux_strike || is_reflux_beam {
                     (dist * 0.22).clamp(1.8, 5.2)
                 } else if is_reflux_arc {
-                    (dist * 0.35).clamp(0.45, 1.4)
+                    (dist * 0.28).clamp(0.35, 1.05)
                 } else {
                     (dist * if is_storm { 0.18 } else if is_lockjaw { 0.14 } else { 0.16 }).clamp(
                         0.35,

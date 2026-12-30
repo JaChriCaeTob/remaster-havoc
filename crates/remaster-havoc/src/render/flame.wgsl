@@ -366,6 +366,43 @@ fn eval_analytic_orb(
     return select(viol_col, gold_col, is_gold) * (twinkle * near_fade * occ_fade);
 }
 
+fn eval_purple_spark(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    t_near: f32,
+    t_far: f32,
+    orb_pos: vec3<f32>,
+    orb_r: f32,
+    is_magenta: bool,
+    twinkle: f32,
+) -> vec3<f32> {
+    let to_orb = orb_pos - ro;
+    let t_c = dot(to_orb, rd);
+    if (t_c < t_near || t_c > t_far) {
+        return vec3<f32>(0.0);
+    }
+    let perp = rd * t_c - to_orb;
+    let d2 = dot(perp, perp);
+    let r2 = max(orb_r * orb_r, 1e-4);
+    if (d2 > r2 * 9.5) {
+        return vec3<f32>(0.0);
+    }
+    let near_fade = smoothstep(0.55, 2.0, t_c);
+    let occ_fade = smoothstep(0.0, orb_r * 1.4, t_far - t_c);
+    let u = d2 / r2;
+    let core = exp(-u * 5.0);
+    let mid = exp(-u * 1.25);
+    let halo = exp(-u * 0.38);
+
+    let violet_col = vec3<f32>(2.40, 1.85, 3.30) * core * 1.30
+        + vec3<f32>(1.15, 0.16, 2.55) * mid * 0.65
+        + vec3<f32>(0.42, 0.05, 1.25) * halo * 0.26;
+    let magenta_col = vec3<f32>(2.85, 1.75, 3.05) * core * 1.25
+        + vec3<f32>(1.95, 0.22, 2.25) * mid * 0.62
+        + vec3<f32>(0.72, 0.06, 1.15) * halo * 0.24;
+    return select(violet_col, magenta_col, is_magenta) * (twinkle * near_fade * occ_fade);
+}
+
 fn portal_iridescence(t: f32) -> vec3<f32> {
     let a = vec3<f32>(0.48, 0.42, 0.62);
     let b = vec3<f32>(0.46, 0.40, 0.36);
@@ -543,6 +580,123 @@ fn fs_flame(in: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         return vec4<f32>(l_accum, front_reverse_z(ro, rd, t_near, t_far));
+    }
+
+    // Palette 11: Leptys Arcane Purple Dark-Magic Sphere (`VolumetricFxKind::LeptysArcane`,
+    // `lept_15` Reflux homing magic balls, orbiting mines, back crystal, `Tower_40` scepter).
+    // Pure spherical churning royal-purple & electric violet-magenta plasma orb with a
+    // radiant lilac-white energy nucleus, twisting plasma tendrils, soft dark-violet aura,
+    // and orbiting purple-lilac arcane sparks (ZERO flame teardrop shape!).
+    if (pal == 11) {
+        let p_steps = select(18, 12, center_dist > 45.0);
+        let dt = (t_far - t_near) / f32(p_steps);
+        let local_ds = length(ld * dt);
+        var p_accum = vec3<f32>(0.0);
+        var p_trans = 1.0;
+
+        let spin_a = time * 3.8 + seed;
+        let ca = cos(spin_a);
+        let sa = sin(spin_a);
+        let spin_b = -time * 2.9 + seed * 1.7;
+        let cb = cos(spin_b);
+        let sb = sin(spin_b);
+
+        for (var i = 0; i < p_steps; i++) {
+            let t_ray = t_near + (f32(i) + jitter) * dt;
+            let p = lo + ld * t_ray;
+            let d2_p = dot(p, p);
+            if (d2_p > 0.9604) {
+                continue;
+            }
+            let d = sqrt(d2_p);
+            let env = smoothstep(0.98, 0.36, d);
+
+            // Counter-twisting 3D domain-warped dark-magic plasma swirls inside the sphere
+            let q1 = vec3<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca, p.z);
+            let q2 = vec3<f32>(p.x, p.y * cb - p.z * sb, p.y * sb + p.z * cb);
+            let n_a = fbm3(q1 * 3.1 + vec3<f32>(seed * 2.1, -time * 1.6, time * 2.1));
+            let n_b = noise3(q2 * 4.6 + vec3<f32>(n_a * 2.0, -n_a * 1.8, -time * 2.8 + seed * 3.3));
+            let swirl = clamp(n_a * 0.56 + n_b * 0.44, 0.0, 1.0);
+
+            // Crisp, high-contrast spherical purple dark-magic orb (NO flat cotton-candy bloom!):
+            // - Pin-sharp radiant lilac-white center nucleus (`d < 0.28`)
+            // - High-contrast swirling deep royal-violet & electric-magenta plasma eddies
+            //   (dark voids right beside crisp luminous filaments so swirls stay sharply legible!)
+            // - Razor-defined spherical energy boundary shell (`d ~ 0.62`) + soft dark-indigo outer aura
+            let pulse = 0.88 + 0.12 * sin(time * 11.0 + seed);
+            let nucleus = exp(-d2_p * 14.5) * pulse;
+            let swirl_fil = smoothstep(0.44, 0.82, swirl) * smoothstep(0.78, 0.16, d);
+            let deep_core = smoothstep(0.74, 0.22, d) * (0.24 + 0.36 * n_a);
+            let rim_shell = exp(-pow((d - 0.62) * 11.5, 2.0)) * (0.60 + 0.65 * smoothstep(0.28, 0.76, n_b)) * env;
+            let aura = exp(-d2_p * 2.9) * env * env;
+
+            let col_nucleus = vec3<f32>(2.75, 1.55, 3.85);
+            let col_magenta = vec3<f32>(2.45, 0.06, 3.20);
+            let col_violet  = vec3<f32>(1.40, 0.03, 3.55);
+            let col_indigo  = vec3<f32>(0.50, 0.02, 1.75);
+
+            var em = col_nucleus * (nucleus * 1.90)
+                + mix(col_violet, col_magenta, smoothstep(0.32, 0.80, n_b)) * (swirl_fil * 1.40 + rim_shell * 1.55)
+                + col_violet * (deep_core * 0.48)
+                + col_indigo * (aura * 0.40);
+            var dens = nucleus * 0.52 + swirl_fil * 0.34 + deep_core * 0.18 + rim_shell * 0.30 + aura * 0.08;
+
+            // 3 razor-sharp counter-orbiting electric violet-magenta plasma ribbons hugging the sphere
+            let r_xy = length(p.xy);
+            let theta = atan2(p.y, p.x);
+            let y_up = p.z * 0.5 + 0.5;
+            for (var k = 0; k < 3; k++) {
+                let fk = f32(k);
+                let dir_k = select(1.0, -1.3, k == 1);
+                let ang_k = y_up * 7.2 * dir_k - time * (5.2 + fk * 1.2) + fk * 2.0943951 + seed;
+                let shell_r = (0.58 + 0.07 * sin(y_up * 6.5 - time * 4.0 + fk)) * sqrt(max(1.0 - p.z * p.z * 0.82, 0.06));
+                let d_arc = wrap_pi(theta - ang_k) * max(r_xy, 0.10);
+                let d_rad = r_xy - shell_r;
+                let dr2 = d_arc * d_arc + d_rad * d_rad;
+                if (dr2 < 0.045) {
+                    let r_core = exp(-dr2 * 380.0);
+                    let r_glow = exp(-dr2 * 76.0);
+                    let r_col = select(vec3<f32>(1.25, 0.06, 3.05), vec3<f32>(2.35, 0.12, 2.85), k == 1);
+                    em += (r_col * r_glow * 0.65 + vec3<f32>(2.65, 1.45, 3.45) * r_core * 1.25) * env;
+                    dens += (r_core * 0.42 + r_glow * 0.14) * env;
+                }
+            }
+
+            if (dens > 0.002) {
+                let step_w = local_ds * 1.15;
+                p_accum += em * step_w * p_trans;
+                p_trans *= exp(-dens * step_w * 0.45);
+                if (p_trans < 0.07) {
+                    break;
+                }
+            }
+        }
+
+        // Orbiting crackling violet & magenta micro-sparks zipping around the purple magic sphere
+        let base_r = clamp(min(radius, half_h) * 0.064, 0.050, 0.14);
+        let orb_n = select(10, 6, center_dist > 50.0);
+        for (var oi = 0; oi < orb_n; oi++) {
+            let rnd = hash33(vec3<i32>(oi * 29 + 11, i32(seed * 19.0) + oi, oi * 43 + 3));
+            let spin = select(-1.0, 1.0, (oi & 1) == 0);
+            let ang = rnd.z * 6.2831853 + time * (3.4 + rnd.x * 3.4) * spin;
+            let elev = sin(time * (2.4 + rnd.y * 2.8) + rnd.x * 12.0) * 0.72;
+            let rad_xy = (0.50 + 0.44 * rnd.x) * sqrt(max(1.0 - elev * elev * 0.65, 0.15));
+            let orb_world = center + vec3<f32>(cos(ang) * rad_xy, sin(ang) * rad_xy, elev) * scale;
+            let twinkle = 0.65 + 0.35 * sin(time * (9.5 + rnd.y * 6.0) + rnd.z * 23.0);
+            let orb_r = base_r * mix(0.60, 1.25, rnd.y);
+            p_accum += eval_purple_spark(ro, rd, t_near, t_far, orb_world, orb_r, rnd.y > 0.45, twinkle) * 0.75;
+        }
+
+        // Soft-knee HDR shoulder keeps the swirling purple eddies, crisp spherical rim,
+        // and orbiting purple lightning razor-legible without blowing out to pink cotton-candy!
+        p_accum = p_accum / (vec3<f32>(1.0) + p_accum * 0.28);
+
+        let fog = fog_amount(center_dist);
+        p_accum *= (1.0 - fog * 0.35);
+        if (dot(p_accum, vec3<f32>(1.0)) < 0.002) {
+            discard;
+        }
+        return vec4<f32>(p_accum, front_reverse_z(ro, rd, t_near, t_far));
     }
 
     // Palette 5: true 3D volumetric glowing Teensie cage conjuration orb / vortex.

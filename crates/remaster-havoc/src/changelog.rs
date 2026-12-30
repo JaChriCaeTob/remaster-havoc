@@ -48,6 +48,41 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.15.0",
+        title: "Final Boss Remaster, Refractive Glass Energy Shields, 3D Knaaren Tower Grates, Boss HUD & Skinning Fixes, and Windows Installer Fix",
+        date: "2026-12-30",
+        summary: "Adds 3D forged Knaaren Tower lattice grates with procedural PBR metalwork, reworks all energy shields game-wide into translucent refractive colored-glass force walls, brightens the final bossfight arena and replaces Reflux's fire orb with a purple dark-magic orb & crackling purple lightning, fixes Dual-Quaternion skinning stretching on Reflux's jaw and back crystal, fixes boss health bars game-wide & Tower_40 Phase 3 dissolving stone timing, and fixes the Windows Inno Setup installer colon error (Issue #4).",
+        highlights: &[
+            "Unified Translucent Refractive Glass Energy Shields across the entire game (Tower_40 rune shield, lept_15 back orb & repel dome, Knaaren & Hoodsorcerer shields) with optical screen-space refraction, subtle runes, and zero HDR blowout.",
+            "3D Forged Knaaren Tower Grates (tow_grid2.gf / tow_grid.gf) + brightened final bossfight (lept_15) lighting with a swirling volumetric purple dark-magic orb and orbiting purple lightning arcs.",
+            "Critical Fixes: Eliminated Reflux's jaw & back-crystal stretching (strict orthonormal/scale-matched DQS fallback), fixed live boss health bars game-wide, fixed Tower_40 Phase 3 stone-block dissolve timing, and fixed the Windows Inno Setup installer colon error (Fixes #4).",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "3D Forged Knaaren Tower Lattice Grates (render/tower_grate.rs, render/level.rs): Replaced 2D cutout grate meshes in Tower_40, Tower_10, and Tower_20 with surface-conforming 3D forged bronze-iron diagonal bars, beveled diamond collars, hammered brass dome rivets, and curled scroll-hooks paired with a 512x512 procedural PBR atlas (Classic F1 & Original Models M untouched).",
+                    "Purple Dark-Magic Orb & Orbiting Lightning VFX (r3-sim/src/effects.rs, render/flame.wgsl, render/effects.rs): Upgraded Reflux's final-stage projectile in lept_15 from a small flame into a swirling volumetric purple arcane orb wrapped in 3 crackling purple lightning arcs.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Unified Refractive Glass Energy Shields (render/crystal.wgsl, render/level.rs, render/characters.rs): Reworked every energy shield in the game into a Stage 3 alpha-blended colored-glass force wall with Beer-Lambert transmission, curved refraction, prismatic dispersion, delicate etched runes, Fresnel reflections, and soft-knee HDR capping.",
+                    "Final Bossfight (lept_15) Arena Lighting (render/lighting.rs, render/characters.rs, render/level.rs): Lifted crushed negative-RLI shadows and zenith-only directional light with balanced 360-degree stormy amethyst lighting, sky rim, and warm magma chest bounce.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Dual-Quaternion Skinning Stretching (render/characters.rs, render/skin.wgsl): Tightened orthogonality and matching-scale checks for GPU & CPU DQS so scaled/sheared squash-and-stretch bones fall back cleanly to exact affine LBS, eliminating Reflux's stretched jaw during attacks and back-crystal tearing when hit.",
+                    "Game-Wide Boss Health Bar HUD & Tower_40 Phase 3 Stone Blocks (r3-sim/src/game_flow.rs, r3-sim/src/world.rs): Fixed live boss HP tracking for Tower_40 Reflux (Int_32), Twin Airships, Razoff, and lept_15 defeat cutscenes, reset Phase 2's leaked 1.3x anim rate entering Phase 3, and smoothed Act 2 stone-block shatter dissolution.",
+                    "Windows Inno Setup Installer Error (packaging/windows/remaster-havoc.iss, packaging/windows/install.ps1, .github/workflows/ci.yml): Removed the illegal colon from the hidden Start Menu group and shortcut filenames (Fixes #4), added a CI static validator + ISCC compile check, and expanded GOG/Ubisoft Connect auto-detection.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.14.0",
         title: "Instant Lazy Startup, Branded Loading Screens, Cutscene Theater & Soundtrack Jukebox, Fairy Council Menu Ambiance & Major QOL Suite",
         date: "2026-12-30",

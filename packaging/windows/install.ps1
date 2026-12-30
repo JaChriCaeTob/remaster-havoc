@@ -76,6 +76,9 @@ function Find-Rayman3Install {
     }
 
     $regKeys = @(
+        @{ Path = "HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games\1207658930"; Name = "path" },
+        @{ Path = "HKLM:\SOFTWARE\GOG.com\Games\1207658930";             Name = "path" },
+        @{ Path = "HKCU:\SOFTWARE\GOG.com\Games\1207658930";             Name = "path" },
         @{ Path = "HKLM:\SOFTWARE\WOW6432Node\GOG.com\Games\1207659132"; Name = "path" },
         @{ Path = "HKLM:\SOFTWARE\GOG.com\Games\1207659132";             Name = "path" },
         @{ Path = "HKCU:\SOFTWARE\GOG.com\Games\1207659132";             Name = "path" },
@@ -92,6 +95,7 @@ function Find-Rayman3Install {
     $relPaths = @(
         "GOG Games\Rayman 3",
         "Program Files (x86)\GOG Galaxy\Games\Rayman 3",
+        "Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\Rayman 3 Hoodlum Havoc",
         "Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\Rayman 3",
         "Program Files (x86)\Ubi Soft\Rayman3",
         "Program Files (x86)\Steam\steamapps\common\Rayman 3",
@@ -253,7 +257,7 @@ if (-not $NoShortcuts) {
 }
 
 $Manifest = @{
-    version          = "1.14.0"
+    version          = "1.15.0"
     files            = $InstalledFiles
     dirs             = $InstalledDirs
     shortcuts        = $Shortcuts

@@ -2166,6 +2166,61 @@ impl Effects {
         }
     }
 
+    /// Emits a glowing 3D purple magic orb (`VolumetricFxKind::LeptysArcane`)
+    /// wrapped in tightly orbiting crackling purple lightning arcs (`kind: 10035`)
+    /// for `lept_15` Reflux's homing projectiles (`NIN_m_Mine_Lept15` `rule[1]`)
+    /// and casting hand charge (`NIN_m_RefluxLept15` `rule[5]`).
+    pub fn emit_leptys_homing_orb(&mut self, position: Vec3, heading: Vec3, seed_id: usize) {
+        let wake = -heading.normalize_or(Vec3::Y) * 2.2;
+        self.emit_volumetric_fx(
+            position,
+            wake,
+            2.75,
+            2.85,
+            VolumetricFxKind::LeptysArcane,
+            0.12,
+            1.8,
+        );
+        // Rate-limit orbiting lightning arcs per projectile (~15 Hz) so each orb
+        // crackles vividly without flooding the shared beam pool.
+        let recent = self.beams.iter().any(|b| {
+            b.kind == 10035 && b.age < 0.065 && b.start.distance_squared(position) < 16.0
+        });
+        if recent {
+            return;
+        }
+        let step_seed = (seed_id as u32).wrapping_mul(747_796_405)
+            ^ (self.elapsed * 18.0).floor().to_bits().wrapping_mul(2_654_435_761);
+        let base_ang = ((step_seed & 0xffff) as f32 / 65535.0) * std::f32::consts::TAU;
+        for k in 0..3u32 {
+            let s = step_seed.wrapping_add(k.wrapping_mul(1_013_904_223));
+            let f0 = ((s & 0xffff) as f32) / 65535.0;
+            let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+            let az0 = base_ang + (k as f32 / 3.0) * std::f32::consts::TAU + (f0 - 0.5) * 0.45;
+            let az1 = az0 + 1.45 + f1 * 0.75;
+            let el0 = ((k as f32 - 1.0) * 0.58 + (f0 - 0.5) * 0.65).clamp(-1.15, 1.15);
+            let el1 = (-el0 * 0.70 + (f1 - 0.5) * 0.80).clamp(-1.15, 1.15);
+            let r0 = 2.55 + f0 * 0.55;
+            let r1 = 2.65 + f1 * 0.55;
+            let p0 = position + Vec3::new(az0.cos() * el0.cos(), az0.sin() * el0.cos(), el0.sin()) * r0;
+            let p1 = position + Vec3::new(az1.cos() * el1.cos(), az1.sin() * el1.cos(), el1.sin()) * r1;
+            if self.beams.len() >= 96 {
+                self.beams.remove(0);
+            }
+            let h = self.alloc_handle();
+            self.beams.push(BeamEffect {
+                handle: h,
+                kind: 10035,
+                start: p0,
+                end: p1,
+                material: self.lockjaw_lightning_mat,
+                width: 0.26,
+                ttl: 0.16,
+                age: 0.0,
+            });
+        }
+    }
+
     /// Emits a glowing 3D cyan-gold turret plasma bolt streak for `lept_15`'s
     /// `ALW_m_Shoot_Last_10` shots so player fire reads crisply across the sky.
     pub fn emit_turret_bolt(&mut self, position: Vec3, heading: Vec3, material: Option<Ptr>) {

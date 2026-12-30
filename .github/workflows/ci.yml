@@ -41,3 +41,73 @@ jobs:
 
       - name: Run unit tests (asset-free)
         run: cargo test --workspace
+
+      - name: Validate Windows Inno Setup script
+        if: runner.os == 'Linux'
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          BAD_DIR_CHARS = set('/:*"<>|?')
+          iss = Path("packaging/windows/remaster-havoc.iss").read_text(encoding="utf-8")
+
+          defines = {}
+          for m in re.finditer(r'^\s*#define\s+(\w+)\s+"([^"]*)"', iss, re.M):
+              defines[m.group(1)] = m.group(2)
+
+          def expand(val: str) -> str:
+              return re.sub(r'\{#(\w+)\}', lambda m: defines[m.group(1)], val)
+
+          def strip_inno_consts(val: str) -> str:
+              return re.sub(r'\{[a-zA-Z0-9_]+\}', '', val)
+
+          section = None
+          checked = 0
+          for lineno, raw in enumerate(iss.splitlines(), 1):
+              line = raw.strip()
+              if not line or line.startswith(';'):
+                  continue
+              if line.startswith('[') and line.endswith(']'):
+                  section = line[1:-1].lower()
+                  continue
+              if section == 'setup':
+                  m = re.match(r'^(DefaultGroupName|OutputBaseFilename|UninstallFilesDir)\s*=\s*(.+)$', line)
+                  if m:
+                      key, val = m.group(1), strip_inno_consts(expand(m.group(2).strip()))
+                      bad = sorted(c for c in val if c in BAD_DIR_CHARS)
+                      if bad:
+                          sys.exit(f"remaster-havoc.iss:{lineno}: {key} contains forbidden Windows path chars {bad}: {val!r}")
+                      checked += 1
+              elif section == 'icons':
+                  m = re.search(r'Name:\s*"([^"]+)"', line)
+                  if m:
+                      val = strip_inno_consts(expand(m.group(1)))
+                      bad = sorted(c for c in val if c in BAD_DIR_CHARS)
+                      if bad:
+                          sys.exit(f"remaster-havoc.iss:{lineno}: [Icons] Name contains forbidden Windows path chars {bad}: {val!r}")
+                      checked += 1
+
+          assert checked >= 6, f"Expected to validate >=6 Inno Setup path entries, got {checked}"
+          print(f"Validated {checked} Inno Setup path/group/icon entries cleanly.")
+          PY
+
+      - name: Compile-check Windows Inno Setup script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) { $iscc = Get-Item $defaultIscc }
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe not found on windows-latest runner"
+          }
+          $stage = Join-Path "dist" "windows-stage"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Set-Content -Path (Join-Path $stage "remaster-havoc.exe") -Value "ci-placeholder"
+          Copy-Item "README.md" (Join-Path $stage "README.txt") -Force
+          Copy-Item "THIRD_PARTY_LICENSES.txt" (Join-Path $stage "THIRD_PARTY_LICENSES.txt") -Force
+          & $iscc.Source "/DMyAppVersion=0.0.0-ci" "packaging\windows\remaster-havoc.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
