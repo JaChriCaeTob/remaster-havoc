@@ -3138,16 +3138,16 @@ mod tests {
         assert!(e.launch(10026, pos, Vec3::NEG_X, None, 3.0));
         assert_eq!(e.shockwaves.len(), 1, "twin Shock Rocket calls must dedupe into one shockwave");
         let sw = &e.shockwaves[0];
-        assert!(sw.is_bomb && sw.end_radius >= 4.0 && sw.end_radius <= 6.0);
+        assert!(sw.is_bomb && sw.end_radius >= 5.0 && sw.end_radius <= 8.0);
+        assert_eq!(sw.color, [1.0, 1.0, 1.0], "Shock Rocket shockwave must be colorless");
         assert!(sw.light_intensity >= 3.5 && sw.light_radius >= 24.0);
         assert!(e.beams.is_empty(), "Shock Rocket explosion must not emit electric lightning beams");
         assert!(e.volumetric_fx.iter().any(|v| v.kind == VolumetricFxKind::SolarFire));
         assert!(e.volumetric_fx.iter().filter(|v| v.kind == VolumetricFxKind::BlastFireball).count() >= 3);
         assert!(e.volumetric_fx.iter().filter(|v| v.kind == VolumetricFxKind::BlastSmoke).count() >= 2);
-        assert_eq!(e.lightning_rings.len(), 1, "Shock Rocket explosion must emit one subtle inner blast ring");
         assert!(
-            e.lightning_rings.iter().all(|r| r.color[0] > r.color[2] * 1.35),
-            "Shock Rocket shockwave ring must be warm pale-gold, not electric blue"
+            e.lightning_rings.is_empty(),
+            "Shock Rocket explosion must not emit a colored blast ring around its colorless refraction shockwave"
         );
         // Classic mode keeps the legacy 10026 dust sprites; Modern mode hides them in favor of 3D volumetric fire/smoke.
         assert!(!e.sprites_with_options(false).is_empty(), "Classic 2003 mode must keep 10026 sprites");
