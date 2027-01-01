@@ -1,7 +1,9 @@
-//! Surface-conforming 3D forged Knaaren Tower lattice grate replacement for
-//! `tower/tow_grid2.gf` (`Tower_40` spiral climb barriers & arena archway screens)
-//! and `tower/tow_grid.gf` (`Tower_10` perimeter walls & `Tower_20` curved bridge
-//! railings / horizontal floor grates).
+//! Surface-conforming 3D forged Knaaren diamond-lattice grate replacement for
+//! `tower/tow_grid2.gf` (`Tower_40` spiral climb barriers & arena archway screens),
+//! `tower/tow_grid.gf` (`Tower_10` perimeter walls & `Tower_20` curved bridge
+//! railings / horizontal floor grates), `maraisbego/raz_grid.gf` (`Swamp_50`,
+//! `raz_map`, `commando`), `factory/fac_grid.gf` (`Fact_22`), and
+//! `gc_bonus/astro_grid2.gf` (`ship_map`).
 //!
 //! Replaces Ubisoft's flat 2D alpha-cutout PNG grate with genuine watertight 3D
 //! metalwork in Modern + Updated Models mode while keeping Classic 2003 (`F1`)
@@ -9,15 +11,24 @@
 //! - **Exact UV-to-3D surface conforming**: builds welded smooth normals and
 //!   UV-consistent smooth surface tangents across curved cylindrical shafts,
 //!   sheared helical spiral ramps, UV wrap seams (`u = 0 <-> 2`), and mirrored
-//!   quads, merging coplanar quad pairs to avoid redundant diagonal bar splits
-//!   and clipping cleanly to open pillar/curb boundaries with flush miter caps.
+//!   quads; collapses coincident back-to-back opposite-facing cards so 3D forged
+//!   grates never double-emit or z-fight; preserves solid degenerate-UV forged
+//!   frame bars (`Swamp_50`/`raz_map`); merges coplanar quad pairs to avoid
+//!   redundant diagonal bar splits; and clips cleanly to open pillar/curb
+//!   boundaries with flush miter caps.
+//! - **Adaptive Mega-Grid LOD**: massive space-scale draws exceeding `1,200`
+//!   estimated junctions (`> 150` UV tiles, e.g. `ship_map`'s 178k m² outer
+//!   `astro_grid2.gf` arena cage) automatically switch to continuous per-face
+//!   diagonal bars + lean 16-triangle forged diamond collar & brass rivet
+//!   junctions, keeping `Tower_10`/`20`/`40`, `Swamp_50`, `raz_map`, `commando`,
+//!   and `Fact_22` at 100% full Hero detail.
 //! - **Authentic Rayman 3 Knaaren Tower silhouette (8 staggered junctions per UV tile)**:
-//!   - Lean 6-sided hexagonal forged wrought-iron/bronze diagonal bars with
-//!     hand-hammered pinched waists and flared gusset shoulders entering every collar.
-//!   - Double-sided sharply beveled asymmetric bronze diamond/trapezoid collar plates
-//!     with crisp 40° chamfers catching golden highlights from both sides.
+//!   - Lean 4-sided smooth-shaded forged wrought-iron/bronze diagonal bars with
+//!     hammered PBR normal relief cleanly embedded inside every collar plate.
+//!   - Double-sided solid forged bronze diamond/trapezoid collar plates whose crisp
+//!     40° outer chamfer bevels are baked into Region B's tangent-space normal map.
 //!   - Raised 6-sided smooth hemispherical hammered brass/bone central rivet studs
-//!     on both faces with the signature cross-peened dimple baked in PBR normals.
+//!     on both faces with dome curvature & cross-peened dimple baked in PBR normals.
 //!   - Signature Knaaren curled forged-iron scroll-hook barbs jutting off each
 //!     junction (deterministic per tile slot so seams wrap 100% seamlessly).
 //! - **Pure-Rust 512×512 4-quadrant MaterialCraft-style PBR atlas**:
@@ -53,23 +64,47 @@ const JUNCTION_DEDUP_SCALE: f32 = 20.0;
 /// Smooth crease threshold for welding curved cylindrical barriers (`cos(70°) ≈ 0.342`).
 const SMOOTH_NORMAL_COS: f32 = 0.342;
 
-/// Hexagonal forged diagonal bar profile sides.
-const BAR_SIDES: usize = 6;
+/// Lean 4-sided smooth-shaded forged diagonal bar profile sides (exact same
+/// width/depth silhouette as 6-sided, with smooth normals + hammered normal map).
+const BAR_SIDES: usize = 4;
 
-/// Smooth hemispherical central rivet dome radial segments (silky round even at macro range).
-const RIVET_SIDES: usize = 8;
+/// Smooth 1-ring hemispherical central rivet dome radial segments (backed by
+/// Region C's baked dome curvature & cross-peened dimple normal map).
+const RIVET_SIDES: usize = 6;
 
-/// Returns `true` when `path` is one of the Knaaren Tower forged diamond-lattice
-/// grate textures (`tower/tow_grid2.gf` in `Tower_40` or `tower/tow_grid.gf` in
-/// `Tower_10` / `Tower_20`). Deliberately excludes `tower/tow_net1.gf` (rope cargo
-/// net) and `templeptz/ptz_grid*.gf` (Teensie temple square grids).
+/// Estimated junction threshold above which massive space-scale grate draws
+/// (e.g. `ship_map`'s 178k m² `gc_bonus/astro_grid2.gf` outer cage) switch to
+/// Mega-Grid LOD: continuous per-face diagonal bars + lean 16-triangle forged
+/// diamond collar & brass rivet junctions. Keeps `Tower_10`, `Tower_20`,
+/// `Tower_40`, `Swamp_50`, `raz_map`, `commando`, and `Fact_22` at full Hero LOD.
+const MEGA_LOD_JUNCTION_THRESHOLD: usize = 1_200;
+
+/// Returns `true` when `path` is one of the Knaaren forged diamond-lattice grate
+/// textures:
+/// - `tower/tow_grid2.gf` (`Tower_40`) & `tower/tow_grid.gf` (`Tower_10`, `Tower_20`)
+/// - `maraisbego/raz_grid.gf` (`Swamp_50`, `raz_map`, `commando`) — 100% identical
+/// - `factory/fac_grid.gf` (`Fact_22`) — 100% RGB / 95.4% alpha match
+/// - `gc_bonus/astro_grid2.gf` (`ship_map`) — 100% alpha match antique bronze recolor
+///
+/// Deliberately excludes `tower/tow_net1.gf` (rope cargo net),
+/// `templeptz/ptz_grid*.gf` (Teensie temple square grids),
+/// `maraisbego/mar_grid1.gf`, and `factory/fac_railings*.gf`.
 pub fn is_tower_grate_texture(path: &str) -> bool {
     let norm = path.trim().to_ascii_lowercase().replace('\\', "/");
-    let stripped = norm.rsplit_once("/tower/").map(|(_, tail)| tail).or_else(|| norm.strip_prefix("tower/"));
-    matches!(
-        stripped,
-        Some("tow_grid2.gf" | "tow_grid2.tga" | "tow_grid.gf" | "tow_grid.tga")
-    )
+    let has_tail = |dir: &str, file: &str| -> bool {
+        let needle = format!("{dir}/{file}");
+        norm == needle || norm.ends_with(&format!("/{needle}"))
+    };
+    has_tail("tower", "tow_grid2.gf")
+        || has_tail("tower", "tow_grid2.tga")
+        || has_tail("tower", "tow_grid.gf")
+        || has_tail("tower", "tow_grid.tga")
+        || has_tail("maraisbego", "raz_grid.gf")
+        || has_tail("maraisbego", "raz_grid.tga")
+        || has_tail("factory", "fac_grid.gf")
+        || has_tail("factory", "fac_grid.tga")
+        || has_tail("gc_bonus", "astro_grid2.gf")
+        || has_tail("gc_bonus", "astro_grid2.tga")
 }
 
 /// Statistics produced by [`build_tower_grate_mesh`] for diagnostics and testing.
@@ -337,6 +372,35 @@ fn node_uv(i: i32, j: i32) -> Vec2 {
     )
 }
 
+/// Unjittered regular checkerboard junction coordinate used in Mega-Grid LOD so
+/// continuous per-face diagonal bars intersect every collar center cleanly.
+#[inline]
+fn node_uv_regular(i: i32, j: i32) -> Vec2 {
+    Vec2::new(0.205 + 0.25 * i as f32, 0.030 + 0.25 * j as f32)
+}
+
+/// Returns `true` when a collapsed degenerate-UV triangle samples a solid forged
+/// bronze collar plate on the Knaaren grate texture (e.g. 3D forged-iron railing
+/// frames sharing `maraisbego/raz_grid.gf` in `Swamp_50` and `raz_map`), while
+/// rejecting degenerate slivers whose UVs fall inside transparent diamond holes.
+#[inline]
+fn is_solid_grate_uv(uv: Vec2) -> bool {
+    let u = uv.x.rem_euclid(1.0);
+    let v = uv.y.rem_euclid(1.0);
+    for j in -1..=5i32 {
+        for i in -1..=5i32 {
+            if (i + j).rem_euclid(2) != 0 {
+                continue;
+            }
+            let c = node_uv(i, j);
+            if (u - c.x).abs() <= 0.080 && (v - c.y).abs() <= 0.080 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // =============================================================================
 // Surface Parameterization, Smooth Welding & Coplanar Quad Merging
 // =============================================================================
@@ -365,6 +429,9 @@ struct TriSurf {
     tv_smooth: [Vec3; 3],
     fn_unit: Vec3,
     area: f32,
+    centroid: Vec3,
+    uv_lo: Vec2,
+    uv_hi: Vec2,
     dp_du: Vec3,
     dp_dv: Vec3,
     du1: Vec2,
@@ -760,7 +827,7 @@ fn push_quad_oriented(out: &mut Vec<Vertex>, v0: Vertex, v1: Vertex, v2: Vertex,
 }
 
 // =============================================================================
-// 3D Forged Diagonal Bar Tube Builder (6-Sided Hexagonal + Pinched Waist)
+// 3D Forged Diagonal Bar Tube Builder (4-Sided Smooth-Shaded Forged Rod)
 // =============================================================================
 
 struct BarRing {
@@ -768,7 +835,6 @@ struct BarRing {
     norms: [Vec3; BAR_SIDES],
     color: [f32; 4],
     u_tex: f32,
-    center: Vec3,
     dir: Vec3,
 }
 
@@ -778,6 +844,7 @@ fn build_bar_ring(
     uv_a: Vec2,
     duv: Vec2,
     t: f32,
+    u_tex_t: f32,
     boundary_edge: Option<usize>,
 ) -> BarRing {
     let q = uv_a + duv * t;
@@ -787,20 +854,17 @@ fn build_bar_ring(
     let ref_a = if dir.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
     let side = s.n.cross(dir).normalize_or(ref_a.cross(dir).normalize_or(Vec3::Y));
 
-    // Authentic Rayman 3 hand-forged pinched waist + flared junction shoulders:
-    // slender forged rod at t=0.5 (`0.0175` UV), flaring smoothly to `0.039` UV into the collar!
-    let dist_mid = (2.0 * (t - 0.5)).abs().clamp(0.0, 1.0);
-    let flare = dist_mid.powf(2.0);
-    let r_uv = 0.0175 + (0.0390 - 0.0175) * flare;
+    // Slender forged wrought-iron diagonal rod width matching the authentic lattice bars.
+    let r_uv = 0.0215f32;
 
     // Perpendicular world-space scale of `r_uv` in the bar's local UV cross-direction.
     let duv_len = duv.length().max(1e-5);
     let uv_perp = Vec2::new(-duv.y, duv.x) / duv_len;
     let perp_world = (s.tu * uv_perp.x + s.tv * uv_perp.y).length();
     let r_side = (r_uv * perp_world).clamp(0.012 * s.uv_scale, 0.044 * s.depth_scale);
-    // Keep bar depth strictly thinner than the beveled diamond plate (`0.020 * depth_scale`)
+    // Keep bar depth strictly thinner than the forged diamond collar plate (`0.019 * depth_scale`)
     // so every diagonal bar embeds cleanly inside the collar without poking out the faces!
-    let max_depth = (0.0130 + 0.0030 * flare) * s.depth_scale;
+    let max_depth = 0.0135 * s.depth_scale;
     let r_depth = (r_side * 0.66).min(max_depth);
 
     let mut verts = [Vec3::ZERO; BAR_SIDES];
@@ -836,22 +900,20 @@ fn build_bar_ring(
     }
 
     // Map bar length cleanly into Atlas Region A (`u ∈ [0.03, 0.47]`)
-    let u_tex = 0.03 + t.clamp(0.0, 1.0) * 0.44;
-    BarRing { verts, norms, color: s.color, u_tex, center: s.pos, dir }
+    let u_tex = 0.03 + u_tex_t.clamp(0.0, 1.0) * 0.44;
+    BarRing { verts, norms, color: s.color, u_tex, dir }
 }
 
 fn emit_bar_cap(out: &mut Vec<Vertex>, ring: &BarRing, outward_dir: Vec3) {
     let n = outward_dir.normalize_or(ring.dir);
-    let c_uv = [0.25, 0.25];
-    let center_v = make_vertex(ring.center, n, c_uv, ring.color);
-    for k in 0..BAR_SIDES {
-        let kn = (k + 1) % BAR_SIDES;
-        let va = make_vertex(ring.verts[k], n, [0.22, 0.22], ring.color);
-        let vb = make_vertex(ring.verts[kn], n, [0.28, 0.25], ring.color);
-        push_tri_oriented(out, center_v, va, vb, n);
-    }
+    let v0 = make_vertex(ring.verts[0], n, [0.22, 0.22], ring.color);
+    let v1 = make_vertex(ring.verts[1], n, [0.28, 0.22], ring.color);
+    let v2 = make_vertex(ring.verts[2], n, [0.28, 0.28], ring.color);
+    let v3 = make_vertex(ring.verts[3], n, [0.22, 0.28], ring.color);
+    push_quad_oriented(out, v0, v1, v2, v3, n);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_bar_segment(
     out: &mut Vec<Vertex>,
     face: &PlanarFace,
@@ -862,14 +924,34 @@ fn emit_bar_segment(
     t_exit: f32,
     enter_edge: Option<usize>,
     exit_edge: Option<usize>,
+    trim_ends: bool,
 ) -> bool {
-    // Trim bar endpoints slightly inside the beveled diamond collar plates (`[0.10, 0.90]`)
-    let start_clamped = t_enter < 0.10;
-    let end_clamped = t_exit > 0.90;
-    let ta = t_enter.max(0.10);
-    let tb = t_exit.min(0.90);
-    if tb - ta < 0.03 {
-        return false;
+    // In Hero LOD (`trim_ends == true`), trim bar endpoints cleanly inside the solid forged
+    // diamond collar plates (`[0.15, 0.85]`) so zero buried bar stubs are emitted inside collars.
+    // In Mega-Grid LOD (`trim_ends == false`), emit continuous face-spanning diagonal rods.
+    let (ta, tb, start_clamped, end_clamped, u0_t, u1_t) = if trim_ends {
+        let sc = t_enter < 0.15;
+        let ec = t_exit > 0.85;
+        let a = t_enter.max(0.15);
+        let b = t_exit.min(0.85);
+        if b - a < 0.03 {
+            return false;
+        }
+        (a, b, sc, ec, a, b)
+    } else {
+        if t_exit - t_enter < 1e-5 {
+            return false;
+        }
+        (t_enter, t_exit, false, false, 0.0, 1.0)
+    };
+
+    let duv = uv_b - uv_a;
+    if !trim_ends {
+        let p_a = face.eval(tris, uv_a + duv * ta).pos;
+        let p_b = face.eval(tris, uv_a + duv * tb).pos;
+        if (p_b - p_a).length_squared() < 4e-4 {
+            return false;
+        }
     }
 
     let enter_bnd = (!start_clamped)
@@ -881,67 +963,43 @@ fn emit_bar_segment(
         .flatten()
         .filter(|&ei| face.edges[ei].is_boundary);
 
-    let duv = uv_b - uv_a;
-    // Insert a single forged pinched-waist midpoint ring when the bar spans cleanly across `t = 0.5`
-    let has_waist = ta < 0.32 && tb > 0.68;
-    let mut ts = [0.0f32; 3];
-    let mut bnds = [None; 3];
-    let count = if has_waist {
-        ts[0] = ta;
-        ts[1] = 0.5;
-        ts[2] = tb;
-        bnds[0] = enter_bnd;
-        bnds[1] = None;
-        bnds[2] = exit_bnd;
-        3
-    } else {
-        ts[0] = ta;
-        ts[1] = tb;
-        bnds[0] = enter_bnd;
-        bnds[1] = exit_bnd;
-        2
-    };
+    let r0 = build_bar_ring(face, tris, uv_a, duv, ta, u0_t, enter_bnd);
+    let r1 = build_bar_ring(face, tris, uv_a, duv, tb, u1_t, exit_bnd);
 
-    let rings: Vec<BarRing> = (0..count)
-        .map(|idx| build_bar_ring(face, tris, uv_a, duv, ts[idx], bnds[idx]))
-        .collect();
-
-    // Emit 6-sided hexagonal tube quads between consecutive rings (Atlas Region A: v ∈ [0.03, 0.47])
-    for r in 0..count - 1 {
-        let r0 = &rings[r];
-        let r1 = &rings[r + 1];
-        for k in 0..BAR_SIDES {
-            let kn = (k + 1) % BAR_SIDES;
-            let v_a = 0.03 + (k as f32 / BAR_SIDES as f32) * 0.44;
-            let v_b = 0.03 + ((k + 1) as f32 / BAR_SIDES as f32) * 0.44;
-            // Subtle cavity AO darkening on the side seams of the forged bar
-            let ao0 = 0.88 + 0.12 * (r0.norms[k].dot(r0.norms[k])).min(1.0);
-            let c0 = [r0.color[0] * ao0, r0.color[1] * ao0, r0.color[2] * ao0, 1.0];
-            let c1 = [r1.color[0] * ao0, r1.color[1] * ao0, r1.color[2] * ao0, 1.0];
-            let p00 = make_vertex(r0.verts[k], r0.norms[k], [r0.u_tex, v_a], c0);
-            let p10 = make_vertex(r1.verts[k], r1.norms[k], [r1.u_tex, v_a], c1);
-            let p11 = make_vertex(r1.verts[kn], r1.norms[kn], [r1.u_tex, v_b], c1);
-            let p01 = make_vertex(r0.verts[kn], r0.norms[kn], [r0.u_tex, v_b], c0);
-            let hint = (r0.norms[k] + r0.norms[kn] + r1.norms[k] + r1.norms[kn]).normalize_or(r0.norms[k]);
-            push_quad_oriented(out, p00, p10, p11, p01, hint);
-        }
+    // Emit 4-sided smooth-shaded tube quads (8 tris/bar, Atlas Region A: v ∈ [0.03, 0.47])
+    for k in 0..BAR_SIDES {
+        let kn = (k + 1) % BAR_SIDES;
+        let v_a = 0.03 + (k as f32 / BAR_SIDES as f32) * 0.44;
+        let v_b = 0.03 + ((k + 1) as f32 / BAR_SIDES as f32) * 0.44;
+        // Subtle edge AO darkening along the side flanks of the forged rod
+        let ao_k = if k % 2 == 0 { 0.94 } else { 1.0 };
+        let ao_kn = if kn % 2 == 0 { 0.94 } else { 1.0 };
+        let c00 = [r0.color[0] * ao_k, r0.color[1] * ao_k, r0.color[2] * ao_k, 1.0];
+        let c10 = [r1.color[0] * ao_k, r1.color[1] * ao_k, r1.color[2] * ao_k, 1.0];
+        let c11 = [r1.color[0] * ao_kn, r1.color[1] * ao_kn, r1.color[2] * ao_kn, 1.0];
+        let c01 = [r0.color[0] * ao_kn, r0.color[1] * ao_kn, r0.color[2] * ao_kn, 1.0];
+        let p00 = make_vertex(r0.verts[k], r0.norms[k], [r0.u_tex, v_a], c00);
+        let p10 = make_vertex(r1.verts[k], r1.norms[k], [r1.u_tex, v_a], c10);
+        let p11 = make_vertex(r1.verts[kn], r1.norms[kn], [r1.u_tex, v_b], c11);
+        let p01 = make_vertex(r0.verts[kn], r0.norms[kn], [r0.u_tex, v_b], c01);
+        let hint = (r0.norms[k] + r0.norms[kn] + r1.norms[k] + r1.norms[kn]).normalize_or(r0.norms[k]);
+        push_quad_oriented(out, p00, p10, p11, p01, hint);
     }
 
     // Cap open boundary terminations so bars sit solid & flush against stone pillars/curbs
     if enter_bnd.is_some() {
-        emit_bar_cap(out, &rings[0], -rings[0].dir);
+        emit_bar_cap(out, &r0, -r0.dir);
     }
     if exit_bnd.is_some() {
-        let last = &rings[count - 1];
-        emit_bar_cap(out, last, last.dir);
+        emit_bar_cap(out, &r1, r1.dir);
     }
     true
 }
 
 // =============================================================================
-// Ornate Knaaren Junction Builder:
-//   1. Double-Sided 40° Beveled Forged Bronze Diamond/Trapezoid Collar Plate (20 tris)
-//   2. Front & Back Raised 6-Sided Domed Hammered Brass/Bone Rivet Studs (36 tris)
+// Ornate Knaaren Junction Builder (36 tris/junction — 2.44× leaner!):
+//   1. Solid Forged Bronze Diamond/Trapezoid Collar Plate + Baked 40° Bevel (12 tris)
+//   2. Front & Back Raised 6-Sided Smooth Domed Hammered Rivet Studs (12 tris)
 //   3. Signature Curled Forged-Iron Knaaren Scroll-Hook Barb (12 tris)
 // =============================================================================
 
@@ -961,31 +1019,28 @@ fn emit_junction(
         face.clamp_to_open_boundaries(p)
     };
 
-    // --- 1. Double-Sided Beveled Diamond/Trapezoid Forged Bronze Collar Plate (20 tris) ---
-    // Compact hand-cut forged trapezoid/lozenge whose 4 corners grip the 4 incoming diagonal bars
-    // (`inner_scale = 0.77` gives a crisp, authentic forged bronze chamfer matching `tow_grid2.png`).
+    // --- 1. Solid Double-Sided Forged Bronze Diamond Collar Plate (12 tris) ---
+    // Compact hand-cut forged trapezoid/lozenge whose 4 corners grip the 4 incoming diagonal bars;
+    // crisp 40° outer chamfer bevels are baked cleanly into Atlas Region B's normal map!
     const BASE_CORNERS: [[f32; 2]; 4] = [
         [-0.072, -0.068], // NW
         [0.075, -0.070],  // NE
         [0.070, 0.074],   // SE
         [-0.074, 0.069],  // SW
     ];
-    let mut outer = [Vec3::ZERO; 4];
-    let mut inner_f = [Vec3::ZERO; 4];
-    let mut inner_b = [Vec3::ZERO; 4];
+    let mut outer_f = [Vec3::ZERO; 4];
+    let mut outer_b = [Vec3::ZERO; 4];
     for k in 0..4 {
         let bx = BASE_CORNERS[k][0] * spec.corner_scale[k];
         let by = BASE_CORNERS[k][1] * spec.corner_scale[k];
         let rx = bx * ct - by * st;
         let ry = bx * st + by * ct;
-        outer[k] = uv_to_world(rx, ry, 0.0);
-        inner_f[k] = uv_to_world(rx * 0.76, ry * 0.76, h_plate);
-        inner_b[k] = uv_to_world(rx * 0.76, ry * 0.76, -h_plate);
+        outer_f[k] = uv_to_world(rx, ry, h_plate);
+        outer_b[k] = uv_to_world(rx, ry, -h_plate);
     }
 
     // Atlas Region B (`u ∈ [0.53, 0.97], v ∈ [0.03, 0.47]`): beveled bronze diamond plate
     const B_OUTER_UV: [[f32; 2]; 4] = [[0.53, 0.03], [0.97, 0.03], [0.97, 0.47], [0.53, 0.47]];
-    const B_INNER_UV: [[f32; 2]; 4] = [[0.59, 0.09], [0.91, 0.09], [0.91, 0.41], [0.59, 0.41]];
 
     let c_face = s.color;
     let c_bevel = [
@@ -995,31 +1050,28 @@ fn emit_junction(
         1.0,
     ];
 
-    for side_sign in [1.0f32, -1.0f32] {
-        let n_face = n * side_sign;
-        let inner = if side_sign > 0.0 { &inner_f } else { &inner_b };
-
-        // 4 crisp beveled edge quads catching gleaming antique bronze highlights
-        for k in 0..4 {
-            let kn = (k + 1) % 4;
-            let mid_out = ((outer[k] + outer[kn]) * 0.5 - s.pos).normalize_or_zero();
-            let bn = (n_face * 0.68 + mid_out * 0.73).normalize_or(n_face);
-            let v0 = make_vertex(outer[k], bn, B_OUTER_UV[k], c_bevel);
-            let v1 = make_vertex(outer[kn], bn, B_OUTER_UV[kn], c_bevel);
-            let v2 = make_vertex(inner[kn], bn, B_INNER_UV[kn], c_bevel);
-            let v3 = make_vertex(inner[k], bn, B_INNER_UV[k], c_bevel);
-            push_quad_oriented(out, v0, v1, v2, v3, bn);
-        }
-
-        // Flat hammered center face (2 tris)
-        let f0 = make_vertex(inner[0], n_face, B_INNER_UV[0], c_face);
-        let f1 = make_vertex(inner[1], n_face, B_INNER_UV[1], c_face);
-        let f2 = make_vertex(inner[2], n_face, B_INNER_UV[2], c_face);
-        let f3 = make_vertex(inner[3], n_face, B_INNER_UV[3], c_face);
+    // Front & back diamond faces carrying the baked 40° chamfer bevel, chased groove & socket AO (4 tris)
+    for (pts, n_face) in [(&outer_f, n), (&outer_b, -n)] {
+        let f0 = make_vertex(pts[0], n_face, B_OUTER_UV[0], c_face);
+        let f1 = make_vertex(pts[1], n_face, B_OUTER_UV[1], c_face);
+        let f2 = make_vertex(pts[2], n_face, B_OUTER_UV[2], c_face);
+        let f3 = make_vertex(pts[3], n_face, B_OUTER_UV[3], c_face);
         push_quad_oriented(out, f0, f1, f2, f3, n_face);
     }
 
-    // --- 2. Front & Back Raised 6-Sided Domed Hammered Brass/Bone Rivet Studs (36 tris) ---
+    // 4 solid forged edge thickness quads catching burnished bronze rim highlights (8 tris)
+    for k in 0..4 {
+        let kn = (k + 1) % 4;
+        let mid_out = (outer_f[k] + outer_f[kn] + outer_b[k] + outer_b[kn]) * 0.25 - s.pos;
+        let en = (mid_out - n * mid_out.dot(n)).normalize_or(s.tu.normalize_or(Vec3::X));
+        let v0 = make_vertex(outer_f[k], en, [0.55, 0.035], c_bevel);
+        let v1 = make_vertex(outer_f[kn], en, [0.95, 0.035], c_bevel);
+        let v2 = make_vertex(outer_b[kn], en, [0.95, 0.065], c_bevel);
+        let v3 = make_vertex(outer_b[k], en, [0.55, 0.065], c_bevel);
+        push_quad_oriented(out, v0, v1, v2, v3, en);
+    }
+
+    // --- 2. Front & Back Raised 6-Sided Smooth Domed Hammered Brass/Bone Rivet Studs (12 tris) ---
     // Align `t_iso_y` with `s.tv`'s sign so UV-tangent + isotropic tangent ALWAYS reinforce
     // (never cancel!) producing a plump, proud hammered oval-circular dome matching `tow_grid2.png`!
     let t_iso_x = s.tu.normalize_or(Vec3::X);
@@ -1049,8 +1101,7 @@ fn emit_junction(
     for side_sign in [1.0f32, -1.0f32] {
         let n_side = n * side_sign;
         let base_h = (h_plate - 0.002 * s.depth_scale) * side_sign;
-        let sh_h = (h_plate + h_dome * 0.66) * side_sign;
-        let peak_h = (h_plate + h_dome) * side_sign;
+        let peak_h = (h_plate + h_dome * 0.88) * side_sign;
 
         let apex_p = face.clamp_to_open_boundaries(s.pos + n * peak_h);
         let apex_v = make_vertex(apex_p, n_side, [C_CX, C_CY], c_rivet_top);
@@ -1064,7 +1115,6 @@ fn emit_junction(
             wind: [0.0; 4],
             normal: [0.0, 0.0, 1.0],
         }; RIVET_SIDES];
-        let mut sh_ring = base_ring;
 
         for k in 0..RIVET_SIDES {
             let ang = (k as f32 / RIVET_SIDES as f32) * TAU + spec.plate_tilt;
@@ -1073,54 +1123,40 @@ fn emit_junction(
             let rad_dir = rad_vec.normalize_or(t_iso_x);
 
             let bp = face.clamp_to_open_boundaries(s.pos + rad_vec + n * base_h);
-            let sp = face.clamp_to_open_boundaries(s.pos + rad_vec * 0.64 + n * sh_h);
-            let bn = (rad_dir * 0.84 + n_side * 0.54).normalize_or(n_side);
-            let sn = (rad_dir * 0.40 + n_side * 0.92).normalize_or(n_side);
-
+            let bn = (rad_dir * 0.78 + n_side * 0.62).normalize_or(n_side);
             let buv = [C_CX + ca * C_R, C_CY + sa * C_R];
-            let suv = [C_CX + ca * (C_R * 0.62), C_CY + sa * (C_R * 0.62)];
-
             base_ring[k] = make_vertex(bp, bn, buv, c_rivet_base);
-            sh_ring[k] = make_vertex(sp, sn, suv, c_rivet_top);
         }
 
         for k in 0..RIVET_SIDES {
             let kn = (k + 1) % RIVET_SIDES;
-            let hint_side = (Vec3::from(base_ring[k].normal) + Vec3::from(sh_ring[kn].normal)).normalize_or(n_side);
-            push_quad_oriented(out, base_ring[k], base_ring[kn], sh_ring[kn], sh_ring[k], hint_side);
-            push_tri_oriented(out, sh_ring[k], sh_ring[kn], apex_v, n_side);
+            push_tri_oriented(out, base_ring[k], base_ring[kn], apex_v, n_side);
         }
     }
 
-    // --- 3. Signature Curled Forged-Iron Knaaren Scroll-Hook Lug (20 tris) ---
+    // --- 3. Signature Curled Forged-Iron Knaaren Scroll-Hook Lug (12 tris) ---
     // Authentic rounded-curl forged iron ear/scroll barb matching `tow_grid2.png`:
     // sweeps out from the diamond collar and curls ~115° into a blunt forged scroll hook!
     let hd_uv = Vec2::from(spec.hook_dir).normalize_or(Vec2::X);
     let hp_uv = Vec2::new(-hd_uv.y, hd_uv.x) * spec.hook_curl;
 
     let sp0 = hd_uv * 0.048;
-    let sp1 = hd_uv * 0.090 + hp_uv * 0.015;
-    let sp2 = hd_uv * 0.112 + hp_uv * 0.048;
-    let sp3 = hd_uv * 0.098 + hp_uv * 0.070; // smooth blunt Knaaren scroll curl matching `tow_grid2.png`!
+    let sp1 = hd_uv * 0.104 + hp_uv * 0.036;
+    let sp2 = hd_uv * 0.098 + hp_uv * 0.070; // smooth blunt Knaaren scroll curl matching `tow_grid2.png`!
 
     let w0 = uv_to_world(sp0.x, sp0.y, 0.0);
     let w1 = uv_to_world(sp1.x, sp1.y, 0.0);
     let w2 = uv_to_world(sp2.x, sp2.y, 0.0);
-    let w3 = uv_to_world(sp3.x, sp3.y, 0.0);
 
     let t0 = (w1 - w0).normalize_or(t_iso_x);
     let t1 = (w2 - w0).normalize_or(t0);
-    let t2 = (w3 - w1).normalize_or(t1);
     let side0 = n.cross(t0).normalize_or(t_iso_y);
     let side1 = n.cross(t1).normalize_or(side0);
-    let side2 = n.cross(t2).normalize_or(side1);
 
     let rw0 = 0.022 * s.depth_scale;
     let rd0 = 0.0125 * s.depth_scale;
-    let rw1 = 0.017 * s.depth_scale;
-    let rd1 = 0.0105 * s.depth_scale;
-    let rw2 = 0.0115 * s.depth_scale;
-    let rd2 = 0.0080 * s.depth_scale;
+    let rw1 = 0.0145 * s.depth_scale;
+    let rd1 = 0.0092 * s.depth_scale;
 
     let c_hook = [s.color[0] * 0.90, s.color[1] * 0.88, s.color[2] * 0.84, 1.0];
     let make_diamond_ring = |center: Vec3, side_v: Vec3, rw: f32, rd: f32, u_t: f32| -> [Vertex; 4] {
@@ -1138,42 +1174,178 @@ fn emit_junction(
     };
 
     let hr0 = make_diamond_ring(w0, side0, rw0, rd0, 0.54);
-    let hr1 = make_diamond_ring(w1, side1, rw1, rd1, 0.70);
-    let hr2 = make_diamond_ring(w2, side2, rw2, rd2, 0.85);
-    let tip_dir = (w3 - w2).normalize_or(t2);
-    let tip_v = make_vertex(w3, tip_dir, [0.95, 0.74], c_hook);
+    let hr1 = make_diamond_ring(w1, side1, rw1, rd1, 0.78);
+    let tip_dir = (w2 - w1).normalize_or(t1);
+    let tip_v = make_vertex(w2, tip_dir, [0.95, 0.74], c_hook);
 
     for k in 0..4 {
         let kn = (k + 1) % 4;
         let hint0 = (Vec3::from(hr0[k].normal) + Vec3::from(hr0[kn].normal)).normalize_or(n);
         push_quad_oriented(out, hr0[k], hr1[k], hr1[kn], hr0[kn], hint0);
-        let hint1 = (Vec3::from(hr1[k].normal) + Vec3::from(hr1[kn].normal)).normalize_or(n);
-        push_quad_oriented(out, hr1[k], hr2[k], hr2[kn], hr1[kn], hint1);
-        let hint2 = (Vec3::from(hr2[k].normal) + Vec3::from(hr2[kn].normal) + tip_dir * 0.4).normalize_or(n);
-        push_tri_oriented(out, hr2[k], tip_v, hr2[kn], hint2);
+        let hint1 = (Vec3::from(hr1[k].normal) + Vec3::from(hr1[kn].normal) + tip_dir * 0.4).normalize_or(n);
+        push_tri_oriented(out, hr1[k], tip_v, hr1[kn], hint1);
     }
+}
+
+/// Lean 16-triangle Mega-Grid LOD junction for massive space-scale grates
+/// (`> 1,200` junctions, e.g. `ship_map`'s 178k m² `gc_bonus/astro_grid2.gf` cage):
+///   1. Watertight 8-triangle double-sided octahedral bronze diamond collar (Atlas Region B)
+///   2. Watertight 8-triangle double-sided 4-sided hammered brass rivet stud (Atlas Region C)
+fn emit_junction_mega(out: &mut Vec<Vertex>, face: &PlanarFace, s: &SurfSample) {
+    let n = s.n;
+    let h_plate = 0.019 * s.depth_scale;
+    let h_dome = 0.022 * s.depth_scale;
+
+    let uv_to_world = |du: f32, dv: f32, h: f32| -> Vec3 {
+        let p = s.pos + s.tu * du + s.tv * dv + n * h;
+        face.clamp_to_open_boundaries(p)
+    };
+
+    const BASE_CORNERS: [[f32; 2]; 4] = [
+        [-0.072, -0.068], // NW
+        [0.075, -0.070],  // NE
+        [0.070, 0.074],   // SE
+        [-0.074, 0.069],  // SW
+    ];
+    const B_OUTER_UV: [[f32; 2]; 4] = [[0.53, 0.03], [0.97, 0.03], [0.97, 0.47], [0.53, 0.47]];
+
+    let mut eq_pos = [Vec3::ZERO; 4];
+    let mut eq_dir = [Vec3::X; 4];
+    for k in 0..4 {
+        let p = uv_to_world(BASE_CORNERS[k][0], BASE_CORNERS[k][1], 0.0);
+        eq_pos[k] = p;
+        let rel = p - s.pos;
+        eq_dir[k] = (rel - n * rel.dot(n)).normalize_or(s.tu.normalize_or(Vec3::X));
+    }
+
+    let c_edge = [
+        (s.color[0] * 1.03).min(1.25),
+        (s.color[1] * 1.02).min(1.25),
+        (s.color[2] * 1.00).min(1.25),
+        1.0,
+    ];
+    let c_face = s.color;
+
+    // 1. Watertight 8-triangle octahedral forged bronze diamond collar (4 front + 4 back)
+    for side_sign in [1.0f32, -1.0f32] {
+        let n_side = n * side_sign;
+        let center_p = face.clamp_to_open_boundaries(s.pos + n_side * h_plate);
+        let center_v = make_vertex(center_p, n_side, [0.75, 0.25], c_face);
+        let mut outer_v = [center_v; 4];
+        for k in 0..4 {
+            let bn = (eq_dir[k] * 0.70 + n_side * 0.71).normalize_or(n_side);
+            outer_v[k] = make_vertex(eq_pos[k], bn, B_OUTER_UV[k], c_edge);
+        }
+        for k in 0..4 {
+            let kn = (k + 1) % 4;
+            push_tri_oriented(out, outer_v[k], outer_v[kn], center_v, n_side);
+        }
+    }
+
+    // 2. Watertight 8-triangle 4-sided raised hammered brass central rivet dome (4 front + 4 back)
+    let t_iso_x = s.tu.normalize_or(Vec3::X);
+    let mut t_iso_y = n.cross(t_iso_x).normalize_or(Vec3::Y);
+    if t_iso_y.dot(s.tv) < 0.0 {
+        t_iso_y = -t_iso_y;
+    }
+    let r_rivet_uv = 0.0435f32;
+    let r_iso = r_rivet_uv * s.uv_scale;
+    let rivet_ax = (s.tu * r_rivet_uv) * 0.45 + (t_iso_x * r_iso) * 0.55;
+    let rivet_ay = (s.tv * r_rivet_uv) * 0.45 + (t_iso_y * r_iso) * 0.55;
+
+    const C_CX: f32 = 0.25;
+    const C_CY: f32 = 0.75;
+    const C_R: f32 = 0.21;
+    const RIVET_DIRS: [[f32; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+
+    let c_rivet_base = [s.color[0] * 0.86, s.color[1] * 0.84, s.color[2] * 0.80, 1.0];
+    let c_rivet_top = [
+        (s.color[0] * 1.12).min(1.25),
+        (s.color[1] * 1.10).min(1.25),
+        (s.color[2] * 1.06).min(1.25),
+        1.0,
+    ];
+
+    for side_sign in [1.0f32, -1.0f32] {
+        let n_side = n * side_sign;
+        // Seat the rivet skirt cleanly inside the sloped octahedral collar (`0.30 * h_plate < 0.40 * h_plate`).
+        let base_h = (h_plate * 0.30) * side_sign;
+        let peak_h = (h_plate + h_dome * 0.88) * side_sign;
+        let apex_p = face.clamp_to_open_boundaries(s.pos + n * peak_h);
+        let apex_v = make_vertex(apex_p, n_side, [C_CX, C_CY], c_rivet_top);
+        let mut base_v = [apex_v; 4];
+        for k in 0..4 {
+            let [ca, sa] = RIVET_DIRS[k];
+            let rad_vec = rivet_ax * ca + rivet_ay * sa;
+            let rad_dir = rad_vec.normalize_or(t_iso_x);
+            let bp = face.clamp_to_open_boundaries(s.pos + rad_vec + n * base_h);
+            let bn = (rad_dir * 0.78 + n_side * 0.62).normalize_or(n_side);
+            let buv = [C_CX + ca * C_R, C_CY + sa * C_R];
+            base_v[k] = make_vertex(bp, bn, buv, c_rivet_base);
+        }
+        for k in 0..4 {
+            let kn = (k + 1) % 4;
+            push_tri_oriented(out, base_v[k], base_v[kn], apex_v, n_side);
+        }
+    }
+}
+
+/// Preserves a solid 3D forged-iron railing/frame triangle whose original UVs
+/// were collapsed onto an opaque metal pixel of the grate texture (e.g.
+/// `Swamp_50` / `raz_map` `raz_grid.gf` balustrade bars), projecting planar UVs
+/// cleanly into Atlas Region A (hammered forged iron-bronze).
+fn emit_solid_frame_tri(out: &mut Vec<Vertex>, p: [Vec3; 3], fn_unit: Vec3, colors: [[f32; 4]; 3]) {
+    let t1 = (p[1] - p[0]).normalize_or(Vec3::X);
+    let t2 = fn_unit.cross(t1).normalize_or(Vec3::Y);
+    let mut xs = [0.0f32; 3];
+    let mut ys = [0.0f32; 3];
+    for k in 0..3 {
+        let d = p[k] - p[0];
+        xs[k] = d.dot(t1);
+        ys[k] = d.dot(t2);
+    }
+    let min_x = xs[0].min(xs[1]).min(xs[2]);
+    let max_x = xs[0].max(xs[1]).max(xs[2]);
+    let min_y = ys[0].min(ys[1]).min(ys[2]);
+    let max_y = ys[0].max(ys[1]).max(ys[2]);
+    let span = (max_x - min_x).max(max_y - min_y).max(1e-4);
+    let scale = 0.14f32.min(0.40 / span);
+
+    let verts = [0, 1, 2].map(|k| {
+        let u = 0.04 + (xs[k] - min_x) * scale;
+        let v = 0.04 + (ys[k] - min_y) * scale;
+        let c = [
+            colors[k][0].clamp(0.40, 1.25),
+            colors[k][1].clamp(0.40, 1.25),
+            colors[k][2].clamp(0.40, 1.25),
+            1.0,
+        ];
+        make_vertex(p[k], fn_unit, [u, v], c)
+    });
+    push_tri_oriented(out, verts[0], verts[1], verts[2], fn_unit);
 }
 
 // =============================================================================
 // Top-Level Surface-Conforming 3D Lattice Generator
 // =============================================================================
 
-/// Generates the full surface-conforming 3D forged Knaaren Tower lattice mesh for
+/// Generates the full surface-conforming 3D forged Knaaren lattice mesh for
 /// an input triangle list `orig_verts` (e.g. a static `DrawData`'s vertices).
 ///
 /// Handles arbitrary curved cylindrical arches, sheared spiral ramps, flat walls,
-/// horizontal floor grates, UV wrap seams (`u = 0 <-> 2`), mirrored quads, and
-/// degenerate UV triangles cleanly.
+/// horizontal floor grates, coincident back-to-back two-sided cards, UV wrap
+/// seams (`u = 0 <-> 2`), mirrored quads, solid degenerate-UV frame bars, and
+/// massive space-scale cages (`ship_map` Mega-Grid LOD) cleanly.
 pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrateStats) {
     let input_triangles = orig_verts.len() / 3;
     if input_triangles == 0 {
         return (Vec::new(), TowerGrateStats::default());
     }
 
-    // 1. Parse valid triangles & accumulate world edge adjacency + spatial vertex table.
+    // 1. Parse valid triangles, deduplicate coincident back-to-back opposite-facing cards
+    //    so 3D forged grates never double-emit or z-fight, and preserve solid metal frame tris.
     let mut tris: Vec<TriSurf> = Vec::with_capacity(input_triangles);
-    let mut edge_counts: HashMap<([i32; 3], [i32; 3]), u16> = HashMap::with_capacity(input_triangles * 2);
-    let mut vert_tris: HashMap<[i32; 3], Vec<usize>> = HashMap::with_capacity(input_triangles);
+    let mut solid_frame_tris: Vec<([Vec3; 3], Vec3, [[f32; 4]; 3])> = Vec::new();
 
     for tri in orig_verts.chunks_exact(3) {
         let p = [
@@ -1192,6 +1364,8 @@ pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrate
             continue;
         }
         let fn_unit = face_n / area2;
+        let area = area2 * 0.5;
+        let centroid = (p[0] + p[1] + p[2]) / 3.0;
 
         let uv = [
             Vec2::from(tri[0].uv0),
@@ -1205,6 +1379,10 @@ pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrate
         let du2 = uv[2] - uv[0];
         let det_uv = du1.x * du2.y - du1.y * du2.x;
         if det_uv.abs() < 1e-7 {
+            let uv_avg = (uv[0] + uv[1] + uv[2]) / 3.0;
+            if is_solid_grate_uv(uv_avg) {
+                solid_frame_tris.push((p, fn_unit, [tri[0].color, tri[1].color, tri[2].color]));
+            }
             continue;
         }
         let inv_det = 1.0 / det_uv;
@@ -1213,17 +1391,25 @@ pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrate
         if !dp_du.is_finite() || !dp_dv.is_finite() {
             continue;
         }
+        let uv_lo = uv[0].min(uv[1]).min(uv[2]);
+        let uv_hi = uv[0].max(uv[1]).max(uv[2]);
 
-        let keys = [vkey(p[0]), vkey(p[1]), vkey(p[2])];
-        let ti = tris.len();
-        for k in 0..3 {
-            let kn = (k + 1) % 3;
-            if keys[k] != keys[kn] {
-                *edge_counts.entry(ekey(keys[k], keys[kn])).or_insert(0) += 1;
-            }
-            vert_tris.entry(keys[k]).or_default().push(ti);
+        // Collapse coincident back-to-back opposite-facing cards (`<= 0.20u` apart, matching
+        // `rope_net.rs`, while staying strictly below distinct adjacent cage walls like `Swamp_50`).
+        let is_backface_dup = tris.iter().any(|prev| {
+            prev.fn_unit.dot(fn_unit) < -0.92
+                && (prev.centroid - centroid).length_squared() < 0.04
+                && (prev.area - area).abs() <= 0.18 * prev.area.max(area)
+                && prev.uv_lo.x <= uv_hi.x + 0.25
+                && prev.uv_hi.x >= uv_lo.x - 0.25
+                && prev.uv_lo.y <= uv_hi.y + 0.25
+                && prev.uv_hi.y >= uv_lo.y - 0.25
+        });
+        if is_backface_dup {
+            continue;
         }
 
+        let keys = [vkey(p[0]), vkey(p[1]), vkey(p[2])];
         tris.push(TriSurf {
             p,
             uv,
@@ -1232,7 +1418,10 @@ pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrate
             tu_smooth: [dp_du; 3],
             tv_smooth: [dp_dv; 3],
             fn_unit,
-            area: area2 * 0.5,
+            area,
+            centroid,
+            uv_lo,
+            uv_hi,
             dp_du,
             dp_dv,
             du1,
@@ -1242,11 +1431,25 @@ pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrate
         });
     }
 
-    if tris.is_empty() {
+    if tris.is_empty() && solid_frame_tris.is_empty() {
         return (Vec::new(), TowerGrateStats { input_triangles, ..Default::default() });
     }
 
-    // 2. Compute smooth welded vertex normals & UV-compatible smooth surface tangents.
+    // 2. Build spatial edge/vertex tables & compute smooth welded normals + UV tangents.
+    let mut edge_counts: HashMap<([i32; 3], [i32; 3]), u16> = HashMap::with_capacity(tris.len() * 2);
+    let mut vert_tris: HashMap<[i32; 3], Vec<usize>> = HashMap::with_capacity(tris.len());
+    let mut total_uv_area = 0.0f32;
+    for (ti, t) in tris.iter().enumerate() {
+        total_uv_area += 0.5 * t.det_uv.abs();
+        for k in 0..3 {
+            let kn = (k + 1) % 3;
+            if t.keys[k] != t.keys[kn] {
+                *edge_counts.entry(ekey(t.keys[k], t.keys[kn])).or_insert(0) += 1;
+            }
+            vert_tris.entry(t.keys[k]).or_default().push(ti);
+        }
+    }
+
     let mut smooth_n = vec![[Vec3::Z; 3]; tris.len()];
     let mut smooth_tu = vec![[Vec3::X; 3]; tris.len()];
     let mut smooth_tv = vec![[Vec3::Y; 3]; tris.len()];
@@ -1293,11 +1496,13 @@ pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrate
         t.tv_smooth = smooth_tv[ti];
     }
 
-    // 3. Merge adjacent coplanar quad pairs to cut redundant diagonal bar splits cleanly.
+    // 3. Merge adjacent coplanar quad pairs & choose adaptive LOD tier.
     let faces = build_planar_faces(&tris, &edge_counts);
+    let estimated_junctions = (total_uv_area * 8.0).round() as usize;
+    let mega_lod = estimated_junctions > MEGA_LOD_JUNCTION_THRESHOLD;
 
-    // 4. Emit clipped 3D hexagonal diagonal bars & deduplicated ornate diamond junctions.
-    let mut out: Vec<Vertex> = Vec::with_capacity(faces.len() * 180);
+    // 4. Emit clipped 3D forged diagonal bars & deduplicated diamond collar junctions.
+    let mut out: Vec<Vertex> = Vec::with_capacity(faces.len() * 180 + solid_frame_tris.len() * 3);
     let mut emitted_junctions: HashSet<[i32; 3]> = HashSet::with_capacity(faces.len() * 4);
     let mut bar_segments = 0usize;
 
@@ -1313,53 +1518,122 @@ pub fn build_tower_grate_mesh(orig_verts: &[Vertex]) -> (Vec<Vertex>, TowerGrate
             continue;
         }
 
-        for j in j_min..=j_max {
-            let i_start = if (i_min + j).rem_euclid(2) == 0 { i_min } else { i_min + 1 };
-            let mut i = i_start;
-            while i <= i_max {
-                let uva = node_uv(i, j);
+        if mega_lod {
+            // Mega-Grid LOD (`ship_map` 178k m² outer cage): emit 1 continuous face-spanning
+            // 4-sided bar per diagonal lattice line + lean 16-triangle collar & rivet junctions.
+            let s_lo = j_min as f32;
+            let s_hi = j_max as f32;
 
-                // Emit the 2 outgoing diagonal bars `(i,j) -> (i+1,j+1)` and `(i,j) -> (i-1,j+1)`
-                for di in [-1i32, 1i32] {
-                    let uvb = node_uv(i + di, j + 1);
-                    let seg_lo = uva.min(uvb);
-                    let seg_hi = uva.max(uvb);
-                    if seg_hi.x < face.uv_lo.x - 1e-4
-                        || seg_lo.x > face.uv_hi.x + 1e-4
-                        || seg_hi.y < face.uv_lo.y - 1e-4
-                        || seg_lo.y > face.uv_hi.y + 1e-4
-                    {
-                        continue;
+            // Positive-slope diagonal family: `d_plus = i - j` (even)
+            let dp_raw_min = (((face.uv_lo.x - face.uv_hi.y) - 0.175) / 0.25).floor() as i32 - 2;
+            let dp_max = (((face.uv_hi.x - face.uv_lo.y) - 0.175) / 0.25).ceil() as i32 + 2;
+            let mut dp = if dp_raw_min.rem_euclid(2) == 0 { dp_raw_min } else { dp_raw_min - 1 };
+            while dp <= dp_max {
+                let uva = Vec2::new(0.205 + 0.25 * (dp as f32 + s_lo), 0.030 + 0.25 * s_lo);
+                let uvb = Vec2::new(0.205 + 0.25 * (dp as f32 + s_hi), 0.030 + 0.25 * s_hi);
+                if let Some((te, tx, ee, ex)) = face.clip_segment(uva, uvb) {
+                    if emit_bar_segment(&mut out, face, &tris, uva, uvb, te, tx, ee, ex, false) {
+                        bar_segments += 1;
                     }
-                    if let Some((te, tx, ee, ex)) = face.clip_segment(uva, uvb) {
-                        if emit_bar_segment(&mut out, face, &tris, uva, uvb, te, tx, ee, ex) {
-                            bar_segments += 1;
+                }
+                dp += 2;
+            }
+
+            // Negative-slope diagonal family: `d_minus = i + j` (even)
+            let dm_raw_min = (((face.uv_lo.x + face.uv_lo.y) - 0.235) / 0.25).floor() as i32 - 2;
+            let dm_max = (((face.uv_hi.x + face.uv_hi.y) - 0.235) / 0.25).ceil() as i32 + 2;
+            let mut dm = if dm_raw_min.rem_euclid(2) == 0 { dm_raw_min } else { dm_raw_min - 1 };
+            while dm <= dm_max {
+                let uva = Vec2::new(0.205 + 0.25 * (dm as f32 - s_lo), 0.030 + 0.25 * s_lo);
+                let uvb = Vec2::new(0.205 + 0.25 * (dm as f32 - s_hi), 0.030 + 0.25 * s_hi);
+                if let Some((te, tx, ee, ex)) = face.clip_segment(uva, uvb) {
+                    if emit_bar_segment(&mut out, face, &tris, uva, uvb, te, tx, ee, ex, false) {
+                        bar_segments += 1;
+                    }
+                }
+                dm += 2;
+            }
+
+            // Deduplicated lean 16-triangle forged collar + rivet studs on the regular lattice.
+            for j in j_min..=j_max {
+                let i_start = if (i_min + j).rem_euclid(2) == 0 { i_min } else { i_min + 1 };
+                let mut i = i_start;
+                while i <= i_max {
+                    let uva = node_uv_regular(i, j);
+                    if uva.x >= face.uv_lo.x - 1e-4
+                        && uva.x <= face.uv_hi.x + 1e-4
+                        && uva.y >= face.uv_lo.y - 1e-4
+                        && uva.y <= face.uv_hi.y + 1e-4
+                        && face.contains_uv(uva, 1e-4)
+                    {
+                        let sample = face.eval(&tris, uva);
+                        let jkey = [
+                            (sample.pos.x * JUNCTION_DEDUP_SCALE).round() as i32,
+                            (sample.pos.y * JUNCTION_DEDUP_SCALE).round() as i32,
+                            (sample.pos.z * JUNCTION_DEDUP_SCALE).round() as i32,
+                        ];
+                        if emitted_junctions.insert(jkey) {
+                            emit_junction_mega(&mut out, face, &sample);
                         }
                     }
+                    i += 2;
                 }
+            }
+        } else {
+            // Hero LOD (`Tower_10`, `Tower_20`, `Tower_40`, `Swamp_50`, `raz_map`, `commando`, `Fact_22`)
+            for j in j_min..=j_max {
+                let i_start = if (i_min + j).rem_euclid(2) == 0 { i_min } else { i_min + 1 };
+                let mut i = i_start;
+                while i <= i_max {
+                    let uva = node_uv(i, j);
 
-                // Emit the beveled diamond junction plate + domed rivets + curled hook once per node
-                if uva.x >= face.uv_lo.x - 1e-4
-                    && uva.x <= face.uv_hi.x + 1e-4
-                    && uva.y >= face.uv_lo.y - 1e-4
-                    && uva.y <= face.uv_hi.y + 1e-4
-                    && face.contains_uv(uva, 1e-4)
-                {
-                    let sample = face.eval(&tris, uva);
-                    let jkey = [
-                        (sample.pos.x * JUNCTION_DEDUP_SCALE).round() as i32,
-                        (sample.pos.y * JUNCTION_DEDUP_SCALE).round() as i32,
-                        (sample.pos.z * JUNCTION_DEDUP_SCALE).round() as i32,
-                    ];
-                    if emitted_junctions.insert(jkey) {
-                        let spec = JUNCTION_SPECS[junction_slot(i, j)];
-                        emit_junction(&mut out, face, &sample, spec);
+                    // Emit the 2 outgoing diagonal bars `(i,j) -> (i+1,j+1)` and `(i,j) -> (i-1,j+1)`
+                    for di in [-1i32, 1i32] {
+                        let uvb = node_uv(i + di, j + 1);
+                        let seg_lo = uva.min(uvb);
+                        let seg_hi = uva.max(uvb);
+                        if seg_hi.x < face.uv_lo.x - 1e-4
+                            || seg_lo.x > face.uv_hi.x + 1e-4
+                            || seg_hi.y < face.uv_lo.y - 1e-4
+                            || seg_lo.y > face.uv_hi.y + 1e-4
+                        {
+                            continue;
+                        }
+                        if let Some((te, tx, ee, ex)) = face.clip_segment(uva, uvb) {
+                            if emit_bar_segment(&mut out, face, &tris, uva, uvb, te, tx, ee, ex, true) {
+                                bar_segments += 1;
+                            }
+                        }
                     }
-                }
 
-                i += 2;
+                    // Emit the beveled diamond junction plate + domed rivets + curled hook once per node
+                    if uva.x >= face.uv_lo.x - 1e-4
+                        && uva.x <= face.uv_hi.x + 1e-4
+                        && uva.y >= face.uv_lo.y - 1e-4
+                        && uva.y <= face.uv_hi.y + 1e-4
+                        && face.contains_uv(uva, 1e-4)
+                    {
+                        let sample = face.eval(&tris, uva);
+                        let jkey = [
+                            (sample.pos.x * JUNCTION_DEDUP_SCALE).round() as i32,
+                            (sample.pos.y * JUNCTION_DEDUP_SCALE).round() as i32,
+                            (sample.pos.z * JUNCTION_DEDUP_SCALE).round() as i32,
+                        ];
+                        if emitted_junctions.insert(jkey) {
+                            let spec = JUNCTION_SPECS[junction_slot(i, j)];
+                            emit_junction(&mut out, face, &sample, spec);
+                        }
+                    }
+
+                    i += 2;
+                }
             }
         }
+    }
+
+    // 5. Preserve solid forged-iron railing/frame triangles that shared the grate texture.
+    for (p, fn_unit, colors) in solid_frame_tris {
+        emit_solid_frame_tri(&mut out, p, fn_unit, colors);
     }
 
     let stats = TowerGrateStats {
@@ -1518,17 +1792,18 @@ fn eval_quadrant_material(q: usize, lu: f32, lv: f32) -> (f32, [f32; 3], f32, f3
             let grain = fbm_periodic(lu, lv, 8, 4, 257);
             let micro = fbm_periodic(lu, lv, 28, 2, 307);
 
-            // Outer chamfer bevel band (`edge_d ∈ [0.36..0.50]` matches `B_INNER_UV..B_OUTER_UV`)
-            let bevel_band = smoothstep(0.35, 0.41, edge_d);
+            // Outer 40° chamfer bevel ramp baked directly into Region B's tangent-space normal map
+            // (`B_OUTER_UV` maps `edge_d ∈ [0.00..0.44]` across the diamond collar face!).
+            let bevel_band = smoothstep(0.33, 0.45, edge_d);
             // Subtle hand-chased inner border line just inside the flat plate face
-            let groove_dist = (edge_d - 0.320).abs();
-            let groove = 1.0 - smoothstep(0.006, 0.020, groove_dist);
+            let groove_dist = (edge_d - 0.305).abs();
+            let groove = 1.0 - smoothstep(0.006, 0.018, groove_dist);
             // Snug warm-dark forged crevice AO embracing the plump central rivet dome (no bright outer halo!)
             let socket_ao = 1.0 - 0.56 * smoothstep(0.34, 0.20, r_radial);
             let socket_rim = (1.0 - smoothstep(0.010, 0.036, (r_radial - 0.285).abs())) * 0.55;
 
             let h = 0.28 * hammer + 0.18 * grain + 0.10 * micro - 0.30 * groove - 0.26 * socket_rim
-                + 0.16 * bevel_band;
+                - 3.4 * bevel_band;
 
             // Rich weathered dark Knaaren cast bronze with tasteful burnished chamfer edges
             let dark_bronze = [0.24, 0.17, 0.095];
@@ -1574,7 +1849,7 @@ fn eval_quadrant_material(q: usize, lu: f32, lv: f32) -> (f32, [f32; 3], f32, f3
             let skirt_ao = 1.0 - 0.56 * smoothstep(0.66, 1.04, r);
             let dome_profile = (1.0 - (r * 0.85).min(1.0).powi(2)).max(0.0).sqrt();
 
-            let h = 0.62 * dome_profile + 0.24 * hammer + 0.12 * micro - 0.34 * forge_dimple;
+            let h = 1.15 * dome_profile + 0.24 * hammer + 0.12 * micro - 0.34 * forge_dimple;
 
             // Warm luminous pale antique ivory-brass / gilded bronze dome that pops cleanly
             // against the darker forged bronze plates (matching Screenshot 2 & `tow_grid2.png`)!
@@ -1767,10 +2042,20 @@ mod tests {
         assert!(is_tower_grate_texture("TOWER\\TOW_GRID2.TGA"));
         assert!(is_tower_grate_texture("tower/tow_grid.gf"));
         assert!(is_tower_grate_texture("textures/tower/tow_grid.tga"));
+        assert!(is_tower_grate_texture("maraisbego/raz_grid.gf"));
+        assert!(is_tower_grate_texture("MARAISBEGO\\RAZ_GRID.TGA"));
+        assert!(is_tower_grate_texture("factory/fac_grid.gf"));
+        assert!(is_tower_grate_texture("textures/factory/fac_grid.tga"));
+        assert!(is_tower_grate_texture("gc_bonus/astro_grid2.gf"));
+        assert!(is_tower_grate_texture("GC_BONUS\\ASTRO_GRID2.TGA"));
 
         assert!(!is_tower_grate_texture("tower/tow_net1.gf"));
         assert!(!is_tower_grate_texture("templeptz/ptz_grid.gf"));
         assert!(!is_tower_grate_texture("templeptz/ptzblue_grid.gf"));
+        assert!(!is_tower_grate_texture("maraisbego/mar_grid1.gf"));
+        assert!(!is_tower_grate_texture("factory/fac_railings.gf"));
+        assert!(!is_tower_grate_texture("factory/fac_railings02.gf"));
+        assert!(!is_tower_grate_texture("gc_bonus/astro_grid.gf"));
         assert!(!is_tower_grate_texture("tower/tow_wall01_40.gf"));
     }
 
@@ -1791,8 +2076,8 @@ mod tests {
         assert!(stats.bar_segments >= 80, "expected forged diagonal bars, got {}", stats.bar_segments);
         assert_eq!(mesh.len(), stats.output_triangles * 3);
         assert!(
-            (3_000..=10_000).contains(&stats.output_triangles),
-            "expected lean ~4k-8k tris for a full curved barrier bay, got {}",
+            (2_000..=6_000).contains(&stats.output_triangles),
+            "expected lean ~3k-4.5k tris for a full curved barrier bay, got {}",
             stats.output_triangles
         );
 
@@ -1849,6 +2134,136 @@ mod tests {
         for v in &mesh {
             assert!(Vec3::from(v.position).is_finite());
             assert!((Vec3::from(v.normal).length() - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn back_to_back_stacked_grate_cards_are_deduplicated() {
+        let p00 = Vec3::new(0.0, 0.0, 0.0);
+        let p10 = Vec3::new(8.0, 0.0, 0.0);
+        let p11 = Vec3::new(8.0, 0.0, 8.0);
+        let p01 = Vec3::new(0.0, 0.0, 8.0);
+        let off = Vec3::new(0.0, -0.05, 0.0);
+        let src = vec![
+            // Front (+Y)
+            mk_vert(p00, [0.0, 0.0], Vec3::Y),
+            mk_vert(p10, [2.0, 0.0], Vec3::Y),
+            mk_vert(p11, [2.0, 2.0], Vec3::Y),
+            mk_vert(p00, [0.0, 0.0], Vec3::Y),
+            mk_vert(p11, [2.0, 2.0], Vec3::Y),
+            mk_vert(p01, [0.0, 2.0], Vec3::Y),
+            // Coincident reversed back-face (-Y, 5cm behind)
+            mk_vert(p00 + off, [0.0, 0.0], -Vec3::Y),
+            mk_vert(p11 + off, [2.0, 2.0], -Vec3::Y),
+            mk_vert(p10 + off, [2.0, 0.0], -Vec3::Y),
+            mk_vert(p00 + off, [0.0, 0.0], -Vec3::Y),
+            mk_vert(p01 + off, [0.0, 2.0], -Vec3::Y),
+            mk_vert(p11 + off, [2.0, 2.0], -Vec3::Y),
+        ];
+
+        let (mesh, stats) = build_tower_grate_mesh(&src);
+        assert_eq!(stats.input_triangles, 4);
+        assert_eq!(stats.merged_faces, 1, "coincident back-to-back grate card must collapse to 1 face");
+        assert!(
+            (28..=36).contains(&stats.junctions),
+            "expected ~32 junctions on single 2x2 UV bay (not doubled), got {}",
+            stats.junctions
+        );
+        assert!(
+            stats.output_triangles < 2_500,
+            "deduplicated 2x2 bay should stay lean, got {}",
+            stats.output_triangles
+        );
+        for v in &mesh {
+            assert!(Vec3::from(v.position).is_finite());
+            assert!((Vec3::from(v.normal).length() - 1.0).abs() < 1e-3);
+            assert!((0.0..=1.0).contains(&v.uv0[0]) && (0.0..=1.0).contains(&v.uv0[1]));
+        }
+    }
+
+    #[test]
+    fn mega_grid_space_cage_switches_to_lean_lod() {
+        // Mirrors `ship_map`'s massive 178k m² `gc_bonus/astro_grid2.gf` outer cage
+        // (52 separate 2x2 UV-tile quads = 208 UV tiles = 1,664 junctions).
+        let mut src = Vec::with_capacity(52 * 6);
+        let tile_w = 55.0f32;
+        for row in 0..4usize {
+            for col in 0..13usize {
+                let x0 = col as f32 * tile_w;
+                let x1 = x0 + tile_w;
+                let z0 = row as f32 * tile_w;
+                let z1 = z0 + tile_w;
+                let n = Vec3::Y;
+                src.push(mk_vert(Vec3::new(x0, 0.0, z0), [0.0, 0.0], n));
+                src.push(mk_vert(Vec3::new(x1, 0.0, z0), [2.0, 0.0], n));
+                src.push(mk_vert(Vec3::new(x1, 0.0, z1), [2.0, 2.0], n));
+                src.push(mk_vert(Vec3::new(x0, 0.0, z0), [0.0, 0.0], n));
+                src.push(mk_vert(Vec3::new(x1, 0.0, z1), [2.0, 2.0], n));
+                src.push(mk_vert(Vec3::new(x0, 0.0, z1), [0.0, 2.0], n));
+            }
+        }
+
+        let (mesh, stats) = build_tower_grate_mesh(&src);
+        assert_eq!(stats.merged_faces, 52);
+        assert!(stats.junctions > MEGA_LOD_JUNCTION_THRESHOLD, "expected Mega-Grid LOD trigger, got {} junctions", stats.junctions);
+        assert!(
+            stats.output_triangles < 45_000,
+            "Mega-Grid LOD must keep massive 208-tile space cage lean (<45k tris), got {}",
+            stats.output_triangles
+        );
+        let mut flipped = 0usize;
+        for tri in mesh.chunks_exact(3) {
+            for v in tri {
+                assert!(Vec3::from(v.position).is_finite());
+                assert!((Vec3::from(v.normal).length() - 1.0).abs() < 1e-3);
+                assert!((0.0..=1.0).contains(&v.uv0[0]) && (0.0..=1.0).contains(&v.uv0[1]));
+            }
+            let a = Vec3::from(tri[0].position);
+            let b = Vec3::from(tri[1].position);
+            let c = Vec3::from(tri[2].position);
+            let gn = (b - a).cross(c - a);
+            assert!(gn.length_squared() > 1e-12, "degenerate Mega-Grid output triangle");
+            let avg_n = (Vec3::from(tri[0].normal) + Vec3::from(tri[1].normal) + Vec3::from(tri[2].normal)).normalize_or_zero();
+            if gn.dot(avg_n) < -1e-4 {
+                flipped += 1;
+            }
+        }
+        assert_eq!(flipped, 0, "expected 100% outward-facing CCW winding in Mega-Grid LOD");
+    }
+
+    #[test]
+    fn solid_degenerate_uv_frame_triangles_are_preserved() {
+        let base = vec![
+            mk_vert(Vec3::new(0.0, 0.0, 0.0), [0.0, 0.0], Vec3::Y),
+            mk_vert(Vec3::new(4.0, 0.0, 0.0), [1.0, 0.0], Vec3::Y),
+            mk_vert(Vec3::new(4.0, 0.0, 4.0), [1.0, 1.0], Vec3::Y),
+            mk_vert(Vec3::new(0.0, 0.0, 0.0), [0.0, 0.0], Vec3::Y),
+            mk_vert(Vec3::new(4.0, 0.0, 4.0), [1.0, 1.0], Vec3::Y),
+            mk_vert(Vec3::new(0.0, 0.0, 4.0), [0.0, 1.0], Vec3::Y),
+        ];
+        let (_, base_stats) = build_tower_grate_mesh(&base);
+
+        let mut with_frame = base;
+        // Solid iron railing triangle pinned onto collar `(1, 1)` (`Swamp_50`/`raz_map` `raz_grid.gf`)
+        with_frame.push(mk_vert(Vec3::new(0.0, 0.0, 4.0), [0.494, 0.313], Vec3::Z));
+        with_frame.push(mk_vert(Vec3::new(4.0, 0.0, 4.0), [0.494, 0.313], Vec3::Z));
+        with_frame.push(mk_vert(Vec3::new(4.0, 0.3, 4.0), [0.497, 0.313], Vec3::Z));
+        // Transparent-hole degenerate triangle (`[0.5, 0.5]`) must remain discarded
+        with_frame.push(mk_vert(Vec3::new(10.0, 0.0, 0.0), [0.5, 0.5], Vec3::Y));
+        with_frame.push(mk_vert(Vec3::new(12.0, 0.0, 0.0), [0.5, 0.5], Vec3::Y));
+        with_frame.push(mk_vert(Vec3::new(11.0, 0.0, 2.0), [0.5, 0.5], Vec3::Y));
+
+        let (mesh, stats) = build_tower_grate_mesh(&with_frame);
+        assert_eq!(stats.merged_faces, 1);
+        assert_eq!(
+            stats.output_triangles,
+            base_stats.output_triangles + 1,
+            "solid collar-UV frame triangle must be preserved while transparent sliver is skipped"
+        );
+        for v in &mesh {
+            assert!(Vec3::from(v.position).is_finite());
+            assert!((Vec3::from(v.normal).length() - 1.0).abs() < 1e-3);
+            assert!((0.0..=1.0).contains(&v.uv0[0]) && (0.0..=1.0).contains(&v.uv0[1]));
         }
     }
 

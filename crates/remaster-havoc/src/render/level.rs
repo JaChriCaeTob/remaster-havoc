@@ -1738,7 +1738,22 @@ impl LevelSceneData {
                     let box_w = (hi.x - lo.x).max(hi.y - lo.y);
                     let box_h = hi.z - lo.z;
                     let layer0_path = out.textures[out.materials[index].layers[0].texture].path.as_str();
+                    let layer1_path = out.materials[index]
+                        .layers
+                        .get(1)
+                        .and_then(|l| out.textures.get(l.texture))
+                        .map(|t| t.path.as_str())
+                        .unwrap_or("");
                     let is_tower_grate_part = super::tower_grate::is_tower_grate_texture(layer0_path);
+                    let rope_net_kind = super::rope_net::rope_net_kind(layer0_path);
+                    let factory_railing_kind = super::factory_railing::railing_kind(layer0_path);
+                    let hanging_chain_kind = super::hanging_chain::chain_kind(layer0_path);
+                    let temple_filigree_kind = super::temple_filigree::filigree_kind(layer0_path);
+                    let is_wicker_trellis_part = super::wicker_trellis::is_wicker_trellis_texture(layer0_path);
+                    let is_knaaren_garland_part = super::knaaren_garland::is_knaaren_garland_texture(layer0_path);
+                    let rope_cable_kind = super::rope_cable::rope_cable_kind(layer0_path);
+                    let is_breakable_door_part = super::breakable_door::is_breakable_door_texture(layer0_path)
+                        || super::breakable_door::is_breakable_door_texture(layer1_path);
                     let flame_pal = super::flame::flame_palette(layer0_path);
                     let is_torch_flame = !initially_hidden && !flipped && flame_pal.is_some() && box_w < 6.0 && box_h > 0.12 && box_h < 12.0;
                     let portal_pal = (!initially_hidden && !flipped && !is_torch_flame)
@@ -2348,6 +2363,7 @@ impl LevelSceneData {
                             Some(match biome {
                                 super::vortex_screw::ScrewBiome::Limestone => 9u8,
                                 super::vortex_screw::ScrewBiome::ForestSlate => 10u8,
+                                super::vortex_screw::ScrewBiome::Swamp => 12u8,
                             })
                         } else if super::action_props::is_standalone_mansion_candelabra(mesh, layer0_path) {
                             Some(11u8)
@@ -2442,6 +2458,9 @@ impl LevelSceneData {
                             11 => super::action_props::append_mansion_candelabra_modern_geometry(
                                 &mut out, mesh, inst_mat, avg_lit,
                             ),
+                            12 => super::vortex_screw::append_vortex_screw_modern_geometry(
+                                &mut out, mesh, super::vortex_screw::ScrewBiome::Swamp, inst_mat, avg_lit,
+                            ),
                             _ => super::wooden_stake::append_wooden_stake_modern_geometry(
                                 &mut out, mesh, inst_mat, avg_lit,
                             ),
@@ -2490,6 +2509,202 @@ impl LevelSceneData {
                             }
                             draw_modern_vertices = Some(grate_range);
                             draw_modern_material = Some(grate_mat);
+                        }
+                    }
+                    if let Some(net_kind) = rope_net_kind {
+                        if draw_modern_vertices.is_none()
+                            && static_rework.is_none()
+                            && !initially_hidden
+                            && mesh.look_at == 0
+                        {
+                            let net_fog = out.materials[draw_material].sector_fog;
+                            if let Some((net_range, net_mat)) =
+                                super::rope_net::append_rope_net_modern_geometry(
+                                    &mut out,
+                                    start..end,
+                                    net_kind,
+                                    net_fog,
+                                )
+                            {
+                                for v in &out.vertices[net_range.start as usize..net_range.end as usize] {
+                                    let wp = Vec3::from(v.position);
+                                    lo = lo.min(wp);
+                                    hi = hi.max(wp);
+                                }
+                                draw_modern_vertices = Some(net_range);
+                                draw_modern_material = Some(net_mat);
+                            }
+                        }
+                    }
+                    if let Some(railing_kind) = factory_railing_kind {
+                        if draw_modern_vertices.is_none()
+                            && static_rework.is_none()
+                            && !initially_hidden
+                            && mesh.look_at == 0
+                        {
+                            let railing_fog = out.materials[draw_material].sector_fog;
+                            if let Some((railing_range, railing_mat)) =
+                                super::factory_railing::append_factory_railing_modern_geometry(
+                                    &mut out,
+                                    start..end,
+                                    railing_kind,
+                                    railing_fog,
+                                )
+                            {
+                                for v in &out.vertices[railing_range.start as usize..railing_range.end as usize] {
+                                    let wp = Vec3::from(v.position);
+                                    lo = lo.min(wp);
+                                    hi = hi.max(wp);
+                                }
+                                draw_modern_vertices = Some(railing_range);
+                                draw_modern_material = Some(railing_mat);
+                            }
+                        }
+                    }
+                    if let Some(chain_kind) = hanging_chain_kind {
+                        if draw_modern_vertices.is_none()
+                            && static_rework.is_none()
+                            && !initially_hidden
+                            && mesh.look_at == 0
+                        {
+                            let chain_fog = out.materials[draw_material].sector_fog;
+                            if let Some((chain_range, chain_mat)) =
+                                super::hanging_chain::append_hanging_chain_modern_geometry(
+                                    &mut out,
+                                    start..end,
+                                    chain_kind,
+                                    chain_fog,
+                                )
+                            {
+                                for v in &out.vertices[chain_range.start as usize..chain_range.end as usize] {
+                                    let wp = Vec3::from(v.position);
+                                    lo = lo.min(wp);
+                                    hi = hi.max(wp);
+                                }
+                                draw_modern_vertices = Some(chain_range);
+                                draw_modern_material = Some(chain_mat);
+                            }
+                        }
+                    }
+                    if let Some(filigree_kind) = temple_filigree_kind {
+                        if draw_modern_vertices.is_none()
+                            && static_rework.is_none()
+                            && !initially_hidden
+                            && mesh.look_at == 0
+                        {
+                            let filigree_fog = out.materials[draw_material].sector_fog;
+                            if let Some((filigree_range, filigree_mat)) =
+                                super::temple_filigree::append_temple_filigree_modern_geometry(
+                                    &mut out,
+                                    start..end,
+                                    filigree_kind,
+                                    filigree_fog,
+                                )
+                            {
+                                for v in &out.vertices[filigree_range.start as usize..filigree_range.end as usize] {
+                                    let wp = Vec3::from(v.position);
+                                    lo = lo.min(wp);
+                                    hi = hi.max(wp);
+                                }
+                                draw_modern_vertices = Some(filigree_range);
+                                draw_modern_material = Some(filigree_mat);
+                            }
+                        }
+                    }
+                    if is_wicker_trellis_part
+                        && draw_modern_vertices.is_none()
+                        && static_rework.is_none()
+                        && !initially_hidden
+                        && mesh.look_at == 0
+                    {
+                        let wicker_fog = out.materials[draw_material].sector_fog;
+                        if let Some((wicker_range, wicker_mat)) =
+                            super::wicker_trellis::append_wicker_trellis_modern_geometry(
+                                &mut out,
+                                start..end,
+                                wicker_fog,
+                            )
+                        {
+                            for v in &out.vertices[wicker_range.start as usize..wicker_range.end as usize] {
+                                let wp = Vec3::from(v.position);
+                                lo = lo.min(wp);
+                                hi = hi.max(wp);
+                            }
+                            draw_modern_vertices = Some(wicker_range);
+                            draw_modern_material = Some(wicker_mat);
+                        }
+                    }
+                    if is_knaaren_garland_part
+                        && draw_modern_vertices.is_none()
+                        && static_rework.is_none()
+                        && !initially_hidden
+                        && mesh.look_at == 0
+                    {
+                        let garland_fog = out.materials[draw_material].sector_fog;
+                        if let Some((garland_range, garland_mat)) =
+                            super::knaaren_garland::append_knaaren_garland_modern_geometry(
+                                &mut out,
+                                start..end,
+                                garland_fog,
+                            )
+                        {
+                            for v in &out.vertices[garland_range.start as usize..garland_range.end as usize] {
+                                let wp = Vec3::from(v.position);
+                                lo = lo.min(wp);
+                                hi = hi.max(wp);
+                            }
+                            draw_modern_vertices = Some(garland_range);
+                            draw_modern_material = Some(garland_mat);
+                        }
+                    }
+                    if let Some(cable_kind) = rope_cable_kind {
+                        if draw_modern_vertices.is_none()
+                            && static_rework.is_none()
+                            && !initially_hidden
+                            && mesh.look_at == 0
+                        {
+                            let cable_fog = out.materials[draw_material].sector_fog;
+                            if let Some((cable_range, cable_mat)) =
+                                super::rope_cable::append_rope_cable_modern_geometry(
+                                    &mut out,
+                                    start..end,
+                                    cable_kind,
+                                    cable_fog,
+                                )
+                            {
+                                for v in &out.vertices[cable_range.start as usize..cable_range.end as usize] {
+                                    let wp = Vec3::from(v.position);
+                                    lo = lo.min(wp);
+                                    hi = hi.max(wp);
+                                }
+                                draw_modern_vertices = Some(cable_range);
+                                draw_modern_material = Some(cable_mat);
+                            }
+                        }
+                    }
+                    // Heavy-Metal-Fist Breakable Doors 7-piece kit (`obj_breakable*`, `tow_breakable`, `kna_dbreakable`):
+                    // intentionally includes `initially_hidden` draws because broken `stump` (`53t`) and `rubble` (`57t`)
+                    // SPO meshes start hidden until Rayman punches the door!
+                    if is_breakable_door_part
+                        && draw_modern_vertices.is_none()
+                        && static_rework.is_none()
+                        && mesh.look_at == 0
+                    {
+                        let bd_fog = out.materials[draw_material].sector_fog;
+                        if let Some((bd_range, bd_mat)) =
+                            super::breakable_door::append_breakable_door_modern_geometry(
+                                &mut out,
+                                start..end,
+                                bd_fog,
+                            )
+                        {
+                            for v in &out.vertices[bd_range.start as usize..bd_range.end as usize] {
+                                let wp = Vec3::from(v.position);
+                                lo = lo.min(wp);
+                                hi = hi.max(wp);
+                            }
+                            draw_modern_vertices = Some(bd_range);
+                            draw_modern_material = Some(bd_mat);
                         }
                     }
                     mirrored.push(flipped);
@@ -2920,7 +3135,18 @@ impl LevelSceneData {
             out.sky_height_map = super::rain::SkyHeightMap::build(&out);
         }
         out.darken_peeking_eye_hollows();
+        super::sk8_track::upgrade_teensie_highway_tracks(&mut out);
         super::static_geo::refine_static_geometry(&mut out);
+        super::knaaren_teeth_wall::upgrade_knaaren_teeth_walls(&mut out);
+        super::knaaren_setpieces::upgrade_knaaren_setpieces(&mut out);
+        super::climbable_walls_wave4::upgrade_wave4_climbable_walls(&mut out);
+        super::mansion_props_wave4::upgrade_mansion_props_wave4(&mut out);
+        super::knaaren_eggbox::upgrade_knaaren_eggboxes(&mut out);
+        super::factory_props_wave5::upgrade_factory_props_wave5(&mut out);
+        super::fairy_temple_wave5::upgrade_fairy_temple_wave5(&mut out);
+        super::giant_veined_mushroom::upgrade_giant_veined_mushrooms(&mut out);
+        super::world_props_wave5::upgrade_world_props_wave5(&mut out);
+        super::action_setpieces_wave5::upgrade_action_setpieces_wave5(&mut out);
         out.pin_deform_boundaries();
         out
     }
@@ -6557,8 +6783,10 @@ struct MoverPart {
     is_cauldron_legacy: bool,
     /// True when this SPO part is a legacy flame/portal mesh replaced volumetrically in modern mode.
     is_flame: bool,
-    /// True when this SPO part is synthesized exclusively for modern mode (e.g. SPO rising lava heat haze).
+    /// True when this SPO part is synthesized exclusively for modern mode (e.g. SPO rising lava heat haze or Teensie Highway laser deck).
     modern_only: bool,
+    /// True when this SPO part is a Teensie Highway refractive laser deck (`sk8_plank_laser.gf`), gated on `features.modern_models`.
+    is_sk8_laser: bool,
 }
 
 impl Mover {
@@ -6582,10 +6810,15 @@ impl Mover {
                 *dst = super::GpuMoverTransform::from_delta(delta);
             }
             for part in &self.parts {
+                let modern_only_ok = if part.is_sk8_laser {
+                    features.modern_models
+                } else {
+                    features.modern_water_glass
+                };
                 let show = visible
                     && !(features.modern_water_glass && part.is_cauldron_legacy)
                     && !(features.modern_vfx && part.is_flame)
-                    && !(!features.modern_water_glass && part.modern_only);
+                    && !(part.modern_only && !modern_only_ok);
                 let active_range = if show {
                     if features.modern_models {
                         part.modern_range.clone().unwrap_or_else(|| part.vertices.clone())
@@ -6607,10 +6840,15 @@ impl Mover {
         }
         let mut cpu_verts = 0usize;
         for part in &self.parts {
+            let modern_only_ok = if part.is_sk8_laser {
+                features.modern_models
+            } else {
+                features.modern_water_glass
+            };
             let show = visible
                 && !(features.modern_water_glass && part.is_cauldron_legacy)
                 && !(features.modern_vfx && part.is_flame)
-                && !(!features.modern_water_glass && part.modern_only);
+                && !(part.modern_only && !modern_only_ok);
             let Some((rest, modern_rest)) = part.cpu_rest.as_ref() else { continue };
             let (dst_range, src_rest) = match (part.modern_range.as_ref(), modern_rest.as_deref(), features.modern_models) {
                 (Some(m_range), Some(m_rest), true) => (m_range, m_rest),
@@ -7579,9 +7817,14 @@ impl LevelScene {
         let mut static_lamp_mover_slots: HashMap<NodeId, u32> = HashMap::new();
         let mut movers = Vec::new();
         if let Some(world) = data.world.as_ref() {
-            let mut by_spo: HashMap<usize, Vec<(usize, bool, bool, bool, bool, Range<u32>, Option<Range<u32>>, Vec3, Vec3)>> = HashMap::new();
+            let mut by_spo: HashMap<usize, Vec<(usize, bool, bool, bool, bool, bool, Range<u32>, Option<Range<u32>>, Vec3, Vec3)>> = HashMap::new();
             for (i, d) in data.draws.iter().enumerate() {
-                if d.modern_only && data.materials[d.material].heat_haze().is_none() {
+                let is_sk8_laser = data.materials[d.material].rune_shield().is_some()
+                    && data.materials[d.material]
+                        .layers
+                        .first()
+                        .is_some_and(|l| data.textures[l.texture].path == super::sk8_plank::SK8_PLANK_LASER_TEX_PATH);
+                if d.modern_only && data.materials[d.material].heat_haze().is_none() && !is_sk8_laser {
                     continue;
                 }
                 let Some(spo) = world.spo_for_node(d.node) else { continue };
@@ -7595,6 +7838,7 @@ impl LevelScene {
                     d.is_cauldron_legacy,
                     d.is_flame,
                     d.modern_only,
+                    is_sk8_laser,
                     d.vertices.clone(),
                     d.modern_vertices.clone(),
                     Vec3::from(d.lo),
@@ -7615,7 +7859,7 @@ impl LevelScene {
                     None
                 };
                 let mut parts = Vec::with_capacity(raw_parts.len());
-                for (draw, is_bird, is_cauldron_legacy, is_flame, modern_only, vertices, modern_range, lo, hi) in raw_parts {
+                for (draw, is_bird, is_cauldron_legacy, is_flame, modern_only, is_sk8_laser, vertices, modern_range, lo, hi) in raw_parts {
                     if let Some(slot) = gpu_slot {
                         slot_of_draw.insert(draw, slot);
                     }
@@ -7639,6 +7883,7 @@ impl LevelScene {
                         is_cauldron_legacy,
                         is_flame,
                         modern_only,
+                        is_sk8_laser,
                     });
                 }
                 movers.push(Mover { spo, gpu_slot, seen: 0, has_birds, parts });
@@ -7795,6 +8040,8 @@ impl LevelScene {
                             2.0
                         } else if p0 == "sfx/protection.gf" {
                             4.0
+                        } else if p0 == super::sk8_plank::SK8_PLANK_LASER_TEX_PATH {
+                            5.0
                         } else {
                             0.0
                         };
@@ -7819,7 +8066,7 @@ impl LevelScene {
                     (None, None, None, None, None, None, None, None, None, Some(sf), _) => (
                         [
                             if feat.updated_textures { sf.pom } else { 0.0 },
-                            if feat.updated_textures { sf.sss } else { 0.0 },
+                            if feat.updated_textures && sf.sss > -7.5 { sf.sss } else { 0.0 },
                             if feat.updated_textures { sf.wetness } else { 0.0 },
                             if feat.modern_foliage_cloth { sf.deform } else { 0.0 },
                         ],
@@ -7886,6 +8133,27 @@ impl LevelScene {
                     } else if p0 == "templeptz/game_shootingstar1.gf" {
                         // Smooth volumetric shimmering light shafts (`moor_60` ghost chamber & portals).
                         water2[0] = 7.0;
+                    } else if p0 == "lande/lan_dallemagic.gf" {
+                        // Bioluminescent pulsing Teensie spectral rune overlays (`moor_60`, `moor_19`).
+                        water2[0] = 8.0;
+                    } else if p0 == "lande/lan_magicdoor02.gf" {
+                        // Swirling ethereal cyan-violet arcane doorway portal (`moor_60`).
+                        water2[0] = 9.0;
+                    } else if p0 == "sfx/ringofpower_fix.gf" || p0 == "sfx/ringofpower_slide.gf" {
+                        // Dynamic arc-plasma charge & tornado power rings (all 60 levels).
+                        water2[0] = 10.0;
+                        water2[1] = if p0 == "sfx/ringofpower_slide.gf" { 1.0 } else { 0.0 };
+                    } else if p0 == "sfx/biground.gf" || p0 == "sfx/eclat2_impact.gf" {
+                        // Turbulent volcanic magma-fire waves, meteors & impact bursts (`Knaar_60`, `Tower_40`).
+                        water2[0] = 11.0;
+                    } else if let Some(sf) = m.surface().filter(|s| s.sss < -7.5) {
+                        // Wave 5 `materials.toml` `kind = 'additive_vfx'` shaders (modes 8..16):
+                        // forward mode in `water2[0]` and TOML palette tint in `water2[1..4]`
+                        // strictly gated on `feat.modern_vfx` (Classic 2003 untouched).
+                        water2 = [-sf.sss, sf.sss_color[0], sf.sss_color[1], sf.sss_color[2]];
+                        if (-sf.sss - 10.0).abs() < 0.5 {
+                            water2[1] = sf.wetness;
+                        }
                     }
                 }
                 let wind = if let Some(foam) = liquid_foam {
@@ -7900,7 +8168,20 @@ impl LevelScene {
                 let offset_z = if is_arcane_dissolve { self.arcane_dissolve_stage } else { sparkle };
                 let sphere0 = m.layers.first().is_some_and(|l| l.sphere_map);
                 let sphere1 = m.layers.get(1).is_some_and(|l| l.sphere_map);
-                let mat_flags = u32::from(!m.receives_shadow) | (u32::from(sphere0) << 1) | (u32::from(sphere1) << 2);
+                let is_layer1_chrome = !sphere0
+                    && sphere1
+                    && m.layers.len() > 1
+                    && m.operation == 1
+                    && m.water().is_none()
+                    && m.glass().is_none()
+                    && m.layers.get(1).is_some_and(|l| {
+                        let p1 = self.data.textures[l.texture].path.as_str();
+                        p1.contains("bronze") || p1.contains("chrome")
+                    });
+                let mat_flags = u32::from(!m.receives_shadow)
+                    | (u32::from(sphere0) << 1)
+                    | (u32::from(sphere1) << 2)
+                    | (u32::from(is_layer1_chrome) << 3);
                 let u = MaterialUniform {
                     scroll: [m.layers[0].scroll[0] * scroll_mul, m.layers[0].scroll[1] * scroll_mul, scroll1[0] * scroll_mul, scroll1[1] * scroll_mul],
                     params: [m.layers.len() as u32, m.operation, blend.shader_code(), mat_flags],
@@ -7959,7 +8240,14 @@ impl LevelScene {
             .iter()
             .enumerate()
             .map(|(idx, d)| {
-                let modern_only_on = if self.data.materials[d.material].heat_haze().is_some() {
+                let is_sk8_laser = self.data.materials[d.material].rune_shield().is_some()
+                    && self.data.materials[d.material]
+                        .layers
+                        .first()
+                        .is_some_and(|l| self.data.textures[l.texture].path == super::sk8_plank::SK8_PLANK_LASER_TEX_PATH);
+                let modern_only_on = if is_sk8_laser {
+                    feat.modern_models
+                } else if self.data.materials[d.material].heat_haze().is_some() {
                     feat.modern_vfx
                 } else {
                     feat.modern_water_glass
@@ -10970,7 +11258,7 @@ impl LevelScene {
                             let fwd = if speed > 0.3 {
                                 vel_xy / speed
                             } else {
-                                let (_, f, _) = player_info.unwrap();
+                                let f = player_info.map_or_else(|| a.sighting(), |(_, f, _)| f);
                                 glam::Vec2::new(f.x, f.y).normalize_or_zero()
                             };
                             let side = glam::Vec2::new(-fwd.y, fwd.x);
@@ -11761,6 +12049,8 @@ pub(crate) fn blend_of_features(m: &MaterialData, textures: &[TextureSlot], feat
     let bubble_on = m.bubble().is_some_and(|b| {
         if b.iridescence < 0.0 {
             features.modern_models || features.modern_vfx
+        } else if b.arcane {
+            features.modern_water_glass || features.modern_vfx
         } else {
             features.modern_water_glass
         }
@@ -11772,8 +12062,12 @@ pub(crate) fn blend_of_features(m: &MaterialData, textures: &[TextureSlot], feat
             features.modern_vfx
         }
     });
+    let sk8_laser_on = (features.modern_models || features.modern_vfx)
+        && m.rune_shield().is_some()
+        && textures[m.layers[0].texture].path == super::sk8_plank::SK8_PLANK_LASER_TEX_PATH;
     if bubble_on
         || shockwave_on
+        || sk8_laser_on
         || (features.modern_vfx && (m.rune_shield().is_some() || m.heat_haze().is_some() || m.vortex_tornado().is_some()))
     {
         return Blend::Crystal;

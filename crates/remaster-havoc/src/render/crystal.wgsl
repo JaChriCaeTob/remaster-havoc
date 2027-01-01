@@ -1253,6 +1253,23 @@ fn hex_wall(p: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(max(edge, 0.0), hash);
 }
 
+// Seam-free 360° cylindrical hexagonal lattice wrapping X modulo an exact integer
+// `period_x` so spherical Hoodsorcerer & Reflux domes have ZERO meridian seam at `±π`.
+fn hex_wall_cyl(p: vec2<f32>, period_x: f32) -> vec2<f32> {
+    let s = vec2<f32>(1.0, 1.7320508);
+    let h = s * 0.5;
+    let a = p - s * floor(p / s) - h;
+    let b = (p - h) - s * floor((p - h) / s) - h;
+    let gv = select(b, a, dot(a, a) < dot(b, b));
+    let id = p - gv;
+    let ag = abs(gv);
+    let edge = 0.5 - max(dot(ag, normalize(s)), ag.x);
+    let wrap_x = id.x - period_x * floor(id.x / period_x);
+    let id_q = floor(vec2<f32>(wrap_x, id.y) * 2.0 + vec2<f32>(0.5));
+    let hash = fract(sin(dot(id_q, vec2<f32>(127.1, 311.7))) * 43758.5453);
+    return vec2<f32>(max(edge, 0.0), hash);
+}
+
 // Mode 7 (`material.water2.x >= 6.5 && < 7.5`) — Unified Translucent Colored-Glass
 // Refractive Energy-Shield Force Wall (Stage 3 `level post-blend refract`,
 // `ALPHA_BLENDING`, `depth_write = false`, reading complete post-glass + post-blended `scene_bg`):
@@ -1427,12 +1444,16 @@ fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f
         glass_hue = vec3<f32>(0.54, 0.20, 0.94);
         rim_hue = vec3<f32>(0.80, 0.54, 1.0);
     } else if (is_sphere_dome) {
-        // 3D Spherical arcane force domes (lept_15 25u repel barrier + Hoodsorcerer domes):
-        // dichroic royal-amethyst & sapphire-cyan crystal glass shifting gently with viewing angle.
+        // 3D Spherical arcane force domes (`lept_15` 25u repel barrier + Hoodsorcerer domes
+        // `sfx/shockwave.gf` / `sorcerer_shield_material`): dichroic royal-amethyst, electric
+        // sapphire & arcane emerald-cyan crystal glass shifting organically with view angle.
         let dichroic = clamp(0.5 + 0.5 * sin(om * 4.2 + wp.z * 2.2 - t * 1.45), 0.0, 1.0);
+        let teal_shift = clamp(0.5 + 0.5 * cos(angle * 3.0 + wp.z * 1.8 - t * 1.85), 0.0, 1.0);
         let irid = bubble_iridescence(470.0 + om * 260.0 + sin(wp.z * 2.6 - t * 2.1) * 55.0);
-        glass_hue = mix(vec3<f32>(0.50, 0.24, 0.96), vec3<f32>(0.16, 0.72, 0.96), dichroic * 0.62);
-        rim_hue = mix(glass_hue, irid, 0.42);
+        let amethyst_sapphire = mix(vec3<f32>(0.50, 0.24, 0.96), vec3<f32>(0.16, 0.72, 0.96), dichroic * 0.64);
+        let emerald_arcane = vec3<f32>(0.12, 0.84, 0.78);
+        glass_hue = mix(amethyst_sapphire, emerald_arcane, select(teal_shift * 0.36, 0.0, is_boss_dome));
+        rim_hue = mix(mix(glass_hue, vec3<f32>(0.58, 0.92, 1.0), 0.24), irid, 0.42);
     } else if (is_mandala) {
         // Knaar_* `sfx/shlid.gf`: authentic deep indigo-violet & glacier-sapphire mandala glass
         let tex_hue = tex_rgb / max(tex_luma, 0.14);
@@ -1523,18 +1544,22 @@ fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f
 
     // 5. Delicate acid-etched translucent runes + whisper-subtle crystalline hex facets
     //    (adaptive thresholds prevent bright `shield_l15.gf` from blowing out!)
+    let sphere_period_x = select(12.0, 18.0, is_boss_dome);
+    let sphere_az_01 = angle * 0.15915494 + 0.5;
+    let sphere_lat = asin(clamp(n_smooth.z, -0.999, 0.999)) * 0.31830989;
+    let pole_fade = smoothstep(0.985, 0.72, abs(n_smooth.z));
     let wall_uv = select(
-        select(
-            vec2<f32>(angle * (1.6 + f32(ring_id) * 1.0), r_norm * 3.0),
-            in.world.xy * 0.45 + vec2<f32>(in.world.z * 0.55, -t * 0.45),
-            is_curtain,
-        ),
-        vec2<f32>(atan2(n_smooth.y, n_smooth.x) * 3.2, n_smooth.z * 5.2),
-        is_sphere_dome,
+        vec2<f32>(angle * (1.6 + f32(ring_id) * 1.0), r_norm * 3.0),
+        in.world.xy * 0.45 + vec2<f32>(in.world.z * 0.55, -t * 0.45),
+        is_curtain,
     );
-    let hex_scale = select(2.2, select(1.9, 3.0, is_boss_dome), is_sphere_dome);
-    let hex = hex_wall(wall_uv * hex_scale + vec2<f32>(t * 0.24 * spin_dir, -t * 0.18));
-    let hex_line = 1.0 - smoothstep(0.012, 0.064, hex.x);
+    let hex_flat = hex_wall(wall_uv * 2.2 + vec2<f32>(t * 0.24 * spin_dir, -t * 0.18));
+    let hex_sphere = hex_wall_cyl(
+        vec2<f32>(sphere_az_01 * sphere_period_x + t * 0.22, sphere_lat * select(5.8, 8.6, is_boss_dome) - t * 0.20),
+        sphere_period_x,
+    );
+    let hex = select(hex_flat, hex_sphere, is_sphere_dome);
+    let hex_line = (1.0 - smoothstep(0.012, 0.064, hex.x)) * select(1.0, pole_fade, is_sphere_dome);
     let cell_shimmer = 0.5 + 0.5 * sin(hex.y * 6.283 + t * 2.6 - f32(ring_id) * 1.2);
     let sweep = pow(0.5 + 0.5 * sin(r_total * 7.5 - t * 2.6 + wp.z * 1.2), 5.0);
 
@@ -1543,9 +1568,14 @@ fn shade_rune_shield(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f
     var floor_ring = vec3<f32>(0.0);
 
     if (is_sphere_dome) {
-        // Flowing translucent energy wave ripples + subtle hexagonal glass facet shimmer
+        // Seam-free hexagonal arcane glass lattice + double-harmonic rising energy ripple veins
+        // matching Reflux's reworked translucent colored-glass shield (crystal-clear center,
+        // crisp jewel-toned energy veins & Fresnel silhouette rim, zero whiteout!).
         let wave_band = pow(0.5 + 0.5 * sin(wp.z * 4.2 - t * 3.2 + rip_x * 1.8), 3.0);
-        etched_rune = glass_hue * (wave_band * 0.08 + hex_line * (0.055 + 0.065 * cell_shimmer) * (0.28 + 0.72 * pow(om, 1.15)));
+        let spiral_vein = pow(0.5 + 0.5 * sin(angle * 4.0 + wp.z * 3.1 - t * 2.75 + rip_y * 1.4), 5.0) * pole_fade;
+        let hex_vis = hex_line * (0.075 + 0.095 * cell_shimmer) * (0.26 + 0.74 * pow(om, 1.10));
+        etched_rune = glass_hue * (wave_band * 0.095 + hex_vis)
+                    + rim_hue * ((spiral_vein * 0.115 + hex_line * wave_band * 0.085) * (0.35 + 0.65 * om));
         if (is_boss_dome) {
             // Crisp ground-contact perimeter ring showing the exact 25u repel radius on the arena floor
             let dz_floor = abs(in.world.z - in.uv1.x);
@@ -1956,11 +1986,14 @@ fn shade_doppler_shot(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
 }
 
 // =============================================================================
-// Mode 2D (`water2.x == 2.0 && crystal.y < -2.5`) — Knaaren Shadow Spirit Body
-// (Stage 1 non-glass pass, `depth_write = true`, `cull = true`):
-// Clean outward front-face-only spectral ghost body (ZERO backface tangles or
-// internal limb clipping!), 100% solid crisp glowing emerald eyes with ZERO
-// horizontal background lines/stripes, and luminous blue head plumes!
+// Mode 2D (`water2.x == 2.0 && crystal.y < -2.5`) — Spectral Ghost Shaders
+// (Stage 1 non-glass pass, `depth_write = true`):
+// - `crystal.y in [-3.5..-2.5)` (`-3.0`): Knaaren Shadow Spirit (`Mic_mEvilShadow`),
+//   clean front-face spectral body + crisp un-distorted glowing emerald eyes & plumes!
+// - `crystal.y in (-5.5..-3.5)` (`-4.0` head/hands, `-4.5` tattered hem): Teensie Ghost
+//   (`SET_mTeensyGhost`), aquamarine-cyan ethereal ectoplasm with real-time screen-space
+//   refraction + prismatic turquoise/violet dispersion, rising spirit wisps, wispy
+//   dissolving hem (`-4.5`), and strict ink-black preservation of crisp eyes & grin!
 // =============================================================================
 fn shade_ghost_spirit(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
     let t = camera.time.x;
@@ -1969,6 +2002,107 @@ fn shade_ghost_spirit(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<
     let raw_bg = textureSampleLevel(scene_bg, linear_clamp, screen_uv, 0.0).rgb;
     let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
     let om = 1.0 - ndv;
+
+    // Teensie Ghost (`SET_mTeensyGhost`, `crystal.y = -4.0` body/head, `-4.5` tattered wispy hem)
+    if (material.crystal.y < -3.5) {
+        let is_hem = material.crystal.y < -4.25;
+        let ior = clamp(material.crystal.x, 1.05, 1.42);
+        let disp_base = clamp(material.crystal.z, 0.05, 0.60);
+        let spec_mul = clamp(material.crystal.w, 0.20, 2.20);
+        let tg_luma = dot(tex_s.rgb, vec3<f32>(0.299, 0.587, 0.114));
+
+        // Animated rising ectoplasmic spirit wisps drifting upward along world Z
+        let wisp_a = 0.5 + 0.5 * sin(in.world.z * 5.6 - t * 3.6 + in.world.x * 2.9 + cos(in.world.y * 3.4 - t * 2.2) * 0.9);
+        let wisp_b = 0.5 + 0.5 * cos(in.world.z * 10.4 - t * 5.1 - in.world.y * 3.5 + in.world.x * 2.5);
+        let wisp_wave = wisp_a * 0.60 + wisp_b * 0.40;
+
+        let refr_dir = refract(-view, n_smooth, 1.0 / ior);
+        let bend = refr_dir + view;
+        let bend_screen = vec2<f32>(
+            dot(bend, pass_data.view_right.xyz),
+            -dot(bend, pass_data.view_up.xyz),
+        );
+        let dist_scale = clamp(0.088 / clamp(dist * 0.09, 0.36, 3.6), 0.005, 0.046);
+        let fresnel_rim = pow(om, 2.15);
+        let prism_rim = mix(
+            vec3<f32>(0.34, 0.98, 1.08),
+            vec3<f32>(0.68, 0.54, 1.24),
+            0.30 + 0.34 * sin(in.world.z * 3.8 - t * 2.9 + om * 4.2),
+        );
+        let key_dir = normalize(view + pass_data.view_up.xyz * 0.52 + pass_data.view_right.xyz * 0.38);
+        let h_key = normalize(key_dir + view);
+        let spec_glint = pow(max(dot(n_smooth, h_key), 0.0), 110.0) * spec_mul;
+
+        if (is_hem) {
+            // Part[1] (`charact/teen_ghost02_ad.gf`, tattered wispy conical ghost robe/hem):
+            // Cleanly dissolve tattered alpha boundary & dark fringe into glowing cyan mist!
+            let raw_mask = tex_s.a * smoothstep(0.03, 0.24, tg_luma);
+            let edge_wisp = (wisp_wave - 0.5) * 0.16 * (1.0 - smoothstep(0.55, 0.95, raw_mask));
+            let edge_dissolve = smoothstep(0.04, 0.70, raw_mask + edge_wisp);
+            if (edge_dissolve <= 0.015) {
+                discard;
+            }
+            let h_off = (bend_screen * dist_scale * (0.34 + 0.78 * om) + vec2<f32>(wisp_a - 0.5, wisp_b - 0.5) * 0.0036) * edge_dissolve;
+            let disp = disp_base * (0.45 + 0.75 * om) * edge_dissolve;
+            let refr_bg = vec3<f32>(
+                textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + h_off * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).r,
+                textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + h_off, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).g,
+                textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + h_off * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b,
+            );
+            // Lift dark alpha-fringe texels into pure translucent aquamarine-cyan mist
+            let unpremul = tex_s.rgb / max(tex_s.a, 0.24);
+            let clean_cloth = mix(vec3<f32>(0.48, 0.94, 0.98), unpremul, smoothstep(0.24, 0.88, tex_s.a));
+            let aqua_cloth = clamp(clean_cloth, vec3<f32>(0.24, 0.62, 0.72), vec3<f32>(0.96, 1.0, 1.0));
+
+            let robe_alpha = clamp((0.36 + 0.42 * pow(om, 1.08)) * edge_dissolve, 0.0, 0.84);
+            let refr_mix = mix(raw_bg, refr_bg, clamp(edge_dissolve * 0.84, 0.0, 0.86));
+            let ecto_body = refr_mix * vec3<f32>(0.80, 0.98, 1.04) * 0.42
+                          + aqua_cloth * vec3<f32>(0.74, 1.05, 1.12) * (0.88 + 0.16 * wisp_a);
+            let wisp_glow = vec3<f32>(0.34, 0.96, 1.08) * (wisp_a * wisp_b * (0.20 + 0.34 * fresnel_rim));
+            let rim_glow = prism_rim * (fresnel_rim * 0.64) + vec3<f32>(0.88, 0.99, 1.05) * (spec_glint * 0.36);
+
+            var rgb = mix(refr_mix, ecto_body, robe_alpha) + (wisp_glow + rim_glow) * edge_dissolve;
+            rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * robe_alpha * 0.42);
+            return vec4<f32>(rgb, 1.0);
+        }
+
+        // Part[0] (`charact/teen_ghost01_ad.gf`, head & floating hands):
+        // Strictly detect dark ink texels (`tg_luma < 0.28`: jet-black eyes & cheerful grin)
+        // and lock them opaque obsidian ink-black with ZERO refraction washout or blurring!
+        let ink_mask = 1.0 - smoothstep(0.14, 0.28, tg_luma);
+        let refr_gate = 1.0 - ink_mask;
+
+        let b_off = (bend_screen * dist_scale * (0.38 + 0.82 * om) + vec2<f32>(wisp_a - 0.5, wisp_b - 0.5) * 0.0030) * refr_gate;
+        let disp = disp_base * (0.48 + 0.78 * om) * refr_gate;
+        let refr_bg = vec3<f32>(
+            textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + b_off * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).r,
+            textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + b_off, vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).g,
+            textureSampleLevel(scene_bg, linear_clamp, clamp(screen_uv + b_off * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).b,
+        );
+
+        // Preserve delicate turquoise cheek & forehead swirls with crisp teal contrast
+        let swirl_accent = smoothstep(0.76, 0.44, tg_luma) * refr_gate;
+        let face_tint = mix(
+            tex_s.rgb * vec3<f32>(0.84, 1.04, 1.08),
+            tex_s.rgb * vec3<f32>(0.64, 0.98, 1.06),
+            swirl_accent * 0.45,
+        ) * (0.92 + 0.12 * wisp_a);
+
+        let body_alpha = clamp(0.46 + 0.38 * pow(om, 1.05), 0.0, 0.88);
+        let refr_mix = mix(raw_bg, refr_bg, clamp(0.84 * refr_gate, 0.0, 0.86));
+        let ecto_rgb = mix(refr_mix, refr_mix * vec3<f32>(0.78, 0.98, 1.04) * 0.38 + face_tint * 1.06, body_alpha)
+                     + prism_rim * (fresnel_rim * 0.72 * refr_gate)
+                     + vec3<f32>(0.42, 0.98, 1.08) * (wisp_a * wisp_b * 0.18 * refr_gate)
+                     + vec3<f32>(0.90, 0.99, 1.05) * (spec_glint * 0.44 * refr_gate);
+
+        // Crisp glossy opaque ink-black eyes & smile (ZERO background lines or refraction!)
+        let ink_spec = pow(max(dot(n_smooth, h_key), 0.0), 160.0) * 0.55;
+        let ink_rgb = tex_s.rgb * 0.18 + vec3<f32>(0.008, 0.014, 0.018) + vec3<f32>(0.85, 0.98, 1.0) * ink_spec;
+
+        var rgb = mix(ecto_rgb, ink_rgb, ink_mask);
+        rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * max(body_alpha, ink_mask) * 0.42);
+        return vec4<f32>(rgb, 1.0);
+    }
 
     let tex_rgb = tex_s.rgb;
     let tex_luma = max(tex_rgb.r, max(tex_rgb.g, tex_rgb.b));
@@ -2186,6 +2320,147 @@ fn shade_ghost_volumetric_trail(in: VertexOut, view: vec3<f32>, dist: f32, n_w: 
     let fogged_accum = mix(accum_rgb, fog_tint(in.world) * out_alpha, fog_amount(in.world) * 0.35);
     let premul_rgb = refr_bg * vec3<f32>(0.90, 0.97, 1.06) * (out_alpha * 0.72) + fogged_accum;
     let out_rgb = max(premul_rgb / max(out_alpha, 1e-4), vec3<f32>(0.0));
+    return vec4<f32>(out_rgb, out_alpha);
+}
+
+// =============================================================================
+// Mode 2E (`water2.x == 2.0 && crystal.y in [-6.25..-5.5)`) — Reflux Boss
+// 3D Volumetric Solar-Magma Fireball Core (`Tower_40` `YAM_mRefluxProj`,
+// Stage 1 non-glass pass, `depth_write = true`, `cull = true`):
+// Churning domain-warped 3D molten magma orb with dark volcanic basalt crust
+// islands, incandescent orange-gold magma fissures, and bounded HDR solar glow!
+// =============================================================================
+fn shade_reflux_fireball_core(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+
+    // Seamless pole-free 3D coordinate rotating organically over the sphere surface
+    let spin_a = t * 0.85;
+    let cs = cos(spin_a);
+    let sn = sin(spin_a);
+    let n_rot = vec3<f32>(
+        n_smooth.x * cs - n_smooth.y * sn,
+        n_smooth.x * sn + n_smooth.y * cs,
+        n_smooth.z,
+    );
+    let seed_p = n_rot * 2.45 + in.world * 0.35;
+
+    // Two-stage domain-warped 3D turbulent magma convection
+    let f1 = ghost_fbm3(seed_p + vec3<f32>(0.0, 0.0, -t * 1.15));
+    let warp = vec3<f32>(
+        f1 - 0.5,
+        ghost_fbm3(seed_p + vec3<f32>(5.3, -2.7, 8.1) + vec3<f32>(t * 0.65, 0.0, -t * 0.90)) - 0.5,
+        ghost_fbm3(seed_p + vec3<f32>(-4.1, 7.2, 3.4) + vec3<f32>(0.0, t * 0.72, -t * 1.05)) - 0.5,
+    );
+    let f2 = ghost_fbm3(seed_p * 1.85 + warp * 1.95 + vec3<f32>(0.0, 0.0, -t * 1.60));
+    let f3 = ghost_fbm3(seed_p * 3.60 - warp * 1.35 + vec3<f32>(t * 0.90, -t * 0.75, -t * 2.10));
+
+    // Cooled dark volcanic basalt plates vs blazing glowing magma fissures
+    let ridge = 1.0 - abs(f2 * 2.0 - 1.0);
+    let crack_vein = pow(clamp(ridge, 0.0, 1.0), 2.8);
+    let fine_crack = pow(clamp(1.0 - abs(f3 * 2.0 - 1.0), 0.0, 1.0), 3.4) * 0.55;
+    let magma_heat = clamp(crack_vein * 0.88 + fine_crack * 0.46 + smoothstep(0.42, 0.82, f1) * 0.48, 0.0, 1.25);
+    let crust_mask = smoothstep(0.54, 0.24, magma_heat);
+    let pulse = 0.90 + 0.10 * sin(t * 7.5 + f1 * 5.2);
+
+    // Sculptural 3D lighting on dark volcanic crust islands (never a flat dead black patch!)
+    let key_dir = normalize(view + pass_data.view_up.xyz * 0.48 + pass_data.view_right.xyz * 0.36);
+    let h_key = normalize(key_dir + view);
+    let crust_spec = pow(max(dot(n_smooth, h_key), 0.0), 42.0) * 0.45 * crust_mask;
+    let crust_col = vec3<f32>(0.11, 0.032, 0.014) + vec3<f32>(0.42, 0.12, 0.03) * (pow(om, 1.75) * 0.55 + crust_spec);
+
+    // Rich volcanic magma spectrum: crimson lava -> blazing orange -> solar gold -> white-gold veins
+    let col_red = vec3<f32>(0.98, 0.14, 0.02);
+    let col_orange = vec3<f32>(1.42, 0.48, 0.05);
+    let col_gold = vec3<f32>(1.65, 1.08, 0.24);
+    let col_hot = vec3<f32>(1.78, 1.48, 0.88);
+
+    var magma_col = mix(col_red, col_orange, smoothstep(0.18, 0.54, magma_heat));
+    magma_col = mix(magma_col, col_gold, smoothstep(0.50, 0.86, magma_heat));
+    magma_col = mix(magma_col, col_hot, smoothstep(0.84, 1.18, magma_heat) * (0.45 + 0.55 * ndv));
+
+    // Incandescent limb-brightening solar plasma corona rim framing the molten core
+    let limb_glow = mix(col_orange, col_gold, 0.45 + 0.35 * f3) * (pow(om, 1.95) * (0.72 + 0.36 * f1));
+    let raw_rgb = (mix(magma_col, crust_col, crust_mask * 0.78) * pulse + limb_glow)
+                * clamp(1.0 - smoothstep(140.0, 260.0, dist) * 0.25, 0.75, 1.0);
+    // Strict HDR soft-knee cap: vivid blazing molten magma without ever blowing out to flat white!
+    var rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(1.42), vec3<f32>(0.0)) * 0.62);
+    rgb = mix(rgb, fog_tint(in.world), fog_amount(in.world) * 0.28);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// =============================================================================
+// Mode 6D (`water2.x == 6.0 && crystal.x < -2.5`) / Mode 2F (`crystal.y < -6.25`) —
+// Reflux Boss Fireball Translucent Optical Heat-Refraction & Golden-Ember Solar
+// Corona Shell (Stage 3 `ALPHA_BLENDING`, `depth_write = false`, `cull = true`):
+// Refracts the Stage-1 molten magma core & Tower_40 backdrop with shimmering
+// convective thermal waves + golden-amber solar prominence halo fading to exact 0!
+// =============================================================================
+fn shade_reflux_fireball_corona(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let ndv = clamp(dot(n_smooth, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+
+    // Smooth radial outer-boundary fade: GUARANTEED 0.0 at sphere silhouette (zero hard edge!)
+    let edge_fade = smoothstep(0.02, 0.34, ndv);
+    if (edge_fade <= 0.003) {
+        discard;
+    }
+
+    // Convective rising 3D thermal turbulence & licking solar prominence streamers
+    let flow_p = in.world * 1.45 + n_smooth * 1.35 + vec3<f32>(0.0, 0.0, -t * 3.1);
+    let h1 = ghost_fbm3(flow_p);
+    let h2 = ghost_fbm3(flow_p * 1.95 + vec3<f32>(h1 * 1.4, -h1 * 1.2, -t * 2.4));
+    let swirl_prom = pow(clamp(smoothstep(0.28, 0.84, h1 * 0.45 + h2 * 0.55), 0.0, 1.0), 1.45);
+
+    // Peak corona ring sits right around the inner magma core's limb (`ndv ~ 0.30..0.72`),
+    // staying crystal-translucent over the center (`ndv -> 1.0`) so crust cracks read sharply!
+    let corona_ring = edge_fade * smoothstep(0.98, 0.42, ndv);
+    let center_shimmer = smoothstep(0.32, 0.92, ndv) * 0.24;
+    let heat_env = clamp((corona_ring * (0.65 + 0.55 * h1) + center_shimmer * (0.55 + 0.45 * h2)) * edge_fade, 0.0, 1.0);
+
+    // Screen-space convective thermal refraction + subtle fiery RGB chromatic dispersion
+    let refr_dir = refract(-view, n_smooth, 1.0 / 1.18);
+    let bend = refr_dir + view;
+    let bend_screen = vec2<f32>(
+        dot(bend, pass_data.view_right.xyz),
+        -dot(bend, pass_data.view_up.xyz),
+    );
+    let turb_vec = vec2<f32>(h1 - 0.5, h2 - 0.5) * 0.014;
+    let dist_scale = clamp(0.095 / clamp(dist * 0.09, 0.38, 3.8), 0.005, 0.048);
+    let offset = (bend_screen * dist_scale * (0.45 + 0.85 * om) + turb_vec) * heat_env;
+    let raw_disp = select(material.crystal.z, material.crystal.y, material.water2.x >= 5.5);
+    let disp = clamp(raw_disp, 0.20, 0.65) * (0.28 + 0.42 * corona_ring);
+
+    let uv_r = clamp(screen_uv + offset * (1.0 - disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + offset * (1.0 + disp), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refr_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Golden-ember solar corona halo & hot drifting ember flecks around the fireball limb
+    let ember_col = vec3<f32>(1.42, 0.46, 0.06);
+    let gold_col = vec3<f32>(1.65, 1.06, 0.28);
+    let spark_fleck = smoothstep(0.66, 0.88, h2) * smoothstep(0.54, 0.80, h1) * corona_ring;
+    let corona_energy = clamp(corona_ring * (0.22 + 0.78 * swirl_prom) + spark_fleck * 0.65 + center_shimmer * 0.14, 0.0, 1.15);
+    let raw_corona = mix(ember_col, gold_col, clamp(swirl_prom * 0.75 + spark_fleck * 0.50, 0.0, 1.0)) * (corona_energy * 0.78);
+    let corona_rgb = raw_corona / (vec3<f32>(1.0) + max(raw_corona - vec3<f32>(1.15), vec3<f32>(0.0)) * 0.65);
+
+    let refr_w = clamp(heat_env * 0.68, 0.0, 0.78);
+    let glow_a = clamp(corona_energy * 0.34, 0.0, 0.48);
+    let out_alpha = clamp(max(refr_w, glow_a), 0.0, 0.86);
+    if (out_alpha <= 0.004) {
+        discard;
+    }
+
+    let fogged_corona = mix(corona_rgb, fog_tint(in.world) * glow_a, fog_amount(in.world) * 0.28);
+    let premul_rgb = refr_bg * vec3<f32>(1.04, 0.99, 0.94) * out_alpha + fogged_corona;
+    let out_rgb = clamp(premul_rgb / max(out_alpha, 1e-4), vec3<f32>(0.0), vec3<f32>(2.4));
     return vec4<f32>(out_rgb, out_alpha);
 }
 
@@ -2715,6 +2990,178 @@ fn shade_vortex_tornado(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec
     return vec4<f32>(out_rgb, out_alpha);
 }
 
+// Mode 7 Submode 5 (`material.water2.x >= 6.5 && < 7.5 && material.water2.y >= 4.5`) —
+// Teensie Highway Refractive Laser Hard-Light Bridge (`sk8_plank_laser.gf`,
+// Stage 3 `level post-blend refract`, `ALPHA_BLENDING`, `depth_write = false`, double-sided):
+//
+// Stretches across the open center of the lightweight brushed-metal hover-rail frame:
+// - True screen-space optical refraction (`scene_bg`) with prismatic RGB chromatic
+//   dispersion warping the psychedelic disco tunnel stars, flowers & candy stripes beneath
+// - 10 luminous golden-amber / incandescent white-core transverse laser beams aligned
+//   1:1 with the 10 machined emitter nozzle pairs along both brushed-metal side rails
+//   (`v_i = (i + 0.5) / 10.0`), honoring Ubisoft's iconic glowing energy bars
+// - Animated harmonic hard-light wave ripples & emitter contact flares along `u = 0 / 1`
+// - Crystal-clear translucent containment field (~16-28% soft tint + Fresnel glass sheen)
+//   so the disco highway shines right through without ever turning opaque or blown out!
+fn shade_sk8_laser_deck(in: VertexOut, view: vec3<f32>, dist: f32, n_smooth: vec3<f32>) -> vec4<f32> {
+    let t = camera.time.x;
+    let u = clamp(in.uv0.x, 0.0, 1.0); // 0 = left emitter rail, 1 = right emitter rail
+    let v = in.uv0.y;                  // UNCLAMPED: 0..1 on sk8_plank, 0..N/10 on long highway ribbons & 24-spoke rings
+
+    // Closed circular portal rings pass `in.liquid.x <= -0.5` (`v` in `0..2.4` -> 24 exact radial spokes);
+    // rescale slow continuous sine-wave phase onto `0..2.0` so all travelling harmonics wrap 360° seamlessly.
+    // Track ribbons pass `in.liquid.x = v_max` (total strip length in V units); dynamic `sk8_plank` has `0.0` (-> `1.0`).
+    let is_ring = in.liquid.x <= -0.5;
+    let v_wave = select(v, v * (2.0 / 2.4), is_ring);
+    let v_end = select(in.liquid.x, 1.0, !is_ring && in.liquid.x <= 0.001);
+    let has_ends = select(1.0, 0.0, is_ring);
+
+    // Smooth orthonormal surface tangent basis from screen derivatives (strictly uniform CF).
+    let dpx = dpdx(in.world);
+    let dpy = dpdy(in.world);
+    let duvx = dpdx(in.uv0);
+    let duvy = dpdy(in.uv0);
+    let dp1 = dpx - n_smooth * dot(dpx, n_smooth);
+    let dp2 = dpy - n_smooth * dot(dpy, n_smooth);
+    let sign_w = select(1.0, -1.0, dot(cross(dp1, dp2), n_smooth) < 0.0);
+    let raw_t = (cross(dp2, n_smooth) * duvx.x + cross(n_smooth, dp1) * duvy.x) * sign_w;
+    let raw_b = (cross(dp2, n_smooth) * duvx.y + cross(n_smooth, dp1) * duvy.y) * sign_w;
+    let fallback_t = normalize(cross(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n_smooth.z) > 0.9), n_smooth));
+    let fallback_b = normalize(cross(n_smooth, fallback_t));
+    let t_dir = select(fallback_t, normalize(raw_t), dot(raw_t, raw_t) > 1e-6);
+    let b_dir = select(fallback_b, normalize(raw_b), dot(raw_b, raw_b) > 1e-6);
+
+    // Crisp transverse laser rungs (10 per 1.0 V unit) matching rail emitter nozzle pairs at (i + 0.5)/10.
+    let rung_pos = fract(v * 10.0) - 0.5;
+    let rung_d2 = rung_pos * rung_pos;
+
+    // Gentle travelling shimmer wave sweeping down the highway + cross-beam harmonic oscillation
+    let travel_wave = 0.84 + 0.16 * sin(v_wave * 12.56637 - t * 4.4 + sin(u * 3.14159) * 0.9);
+    let beam_ripple = sin(u * 18.8495 + t * 5.2 + floor(v * 10.0) * 1.7) * 0.012;
+    let d_wavy = rung_pos + beam_ripple * sin(u * 3.14159);
+    let d_wavy2 = d_wavy * d_wavy;
+
+    // Tight incandescent laser core + radiant plasma bloom halo around each rung
+    let laser_core = exp(-d_wavy2 / 0.0026) * travel_wave;
+    let laser_inner = exp(-rung_d2 / 0.014) * (0.86 + 0.14 * sin(v_wave * 6.28318 - t * 3.1));
+    let laser_halo = exp(-rung_d2 / 0.075);
+
+    // Brighter focused emitter flares right where each beam launches out of the metal rail nozzles
+    let edge_u = min(u, 1.0 - u);
+    let edge_v = max(min(v, v_end - v), 0.0);
+    let emitter_flare = exp(-edge_u * edge_u / 0.0045) * exp(-rung_d2 / 0.022);
+    let rail_lock_glow = exp(-edge_u * edge_u / 0.0018) * (0.65 + 0.35 * sin(v_wave * 31.4159 - t * 4.8));
+    let end_bar_glow = exp(-edge_v * edge_v / 0.0009) * 0.55 * has_ends;
+
+    // Subtle holographic longitudinal guide filaments & delicate wave interference
+    let center_filament = exp(-pow(u - 0.5, 2.0) / 0.0014) * (0.35 + 0.25 * sin(v_wave * 25.1327 - t * 6.2));
+    let wave_interference = 0.5 + 0.5 * sin(v_wave * 62.83185 - t * 5.8 + sin(u * 9.42478 + t * 2.2) * 1.6);
+
+    // Analytical optical-lens + energy-ripple surface normal for crisp screen-space refraction:
+    // - Smooth cylindrical lens bow across width `u` so the tunnel bends visibly through the deck
+    // - Sharp refraction ridge along every laser rung (each beam bends light like a cylindrical prism!)
+    // - Subtle travelling plasma ripple between rungs
+    let lens_u = (u - 0.5) * 1.45;
+    let rung_slope = -rung_pos * exp(-rung_d2 / 0.020) * 11.5;
+    let ripple_u = cos(u * 15.708 + t * 2.9) * sin(v_wave * 31.416 - t * 3.8) * 0.24;
+    let ripple_v = sin(u * 15.708 + t * 2.9) * cos(v_wave * 31.416 - t * 3.8) * 0.28;
+    let n_refr = normalize(
+        n_smooth
+        + t_dir * (lens_u * 0.42 + ripple_u)
+        + b_dir * (rung_slope * 0.38 + ripple_v)
+    );
+
+    // True directional screen-space refraction + prismatic RGB chromatic dispersion (`scene_bg`)
+    let screen_uv = in.clip.xy * pass_data.screen.zw;
+    let refr_vec = n_refr - n_smooth;
+    let refr_screen = vec2<f32>(
+        dot(refr_vec, pass_data.view_right.xyz),
+        -dot(refr_vec, pass_data.view_up.xyz),
+    );
+    let dist_scale = clamp(12.0 / max(dist, 2.5), 0.30, 1.35);
+    let base_off = refr_screen * (0.042 * dist_scale);
+    let off_len = length(base_off);
+    let clamped_off = select(base_off, base_off * (0.068 / max(off_len, 1e-6)), off_len > 0.068);
+
+    // Prismatic R/G/B dispersion strongest around laser rungs & glancing angles
+    let ndv = max(dot(n_smooth, view), 0.04);
+    let fresnel = pow(1.0 - ndv, 3.2);
+    let disp_amt = 0.28 + 0.36 * laser_inner + 0.25 * fresnel;
+    let uv_r = clamp(screen_uv + clamped_off * (1.0 - disp_amt), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen_uv + clamped_off, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen_uv + clamped_off * (1.0 + disp_amt), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refr_bg = vec3<f32>(
+        textureSampleLevel(scene_bg, linear_clamp, uv_r, 0.0).r,
+        textureSampleLevel(scene_bg, linear_clamp, uv_g, 0.0).g,
+        textureSampleLevel(scene_bg, linear_clamp, uv_b, 0.0).b,
+    );
+
+    // Per-track disco color tinting via `in.color.rgb`:
+    // - Near white `(1,1,1)` (`sk8_plank` & golden `sk8_way`/`sk8_way2`): exact existing golden-amber palette!
+    // - Tinted (rose-magenta `sk8_wayd2`, sapphire-cyan `sk8_waye2`): vivid disco plasma, halo, flares & glaze
+    //   while keeping the laser core incandescent white-hot!
+    let tint_raw = max(in.color.rgb, vec3<f32>(0.0));
+    let tint_max = max(tint_raw.r, max(tint_raw.g, tint_raw.b));
+    let tint_min = min(tint_raw.r, min(tint_raw.g, tint_raw.b));
+    let is_tinted = smoothstep(0.05, 0.25, tint_max - tint_min);
+    let tint_norm = tint_raw / max(tint_max, 0.01);
+
+    // Subtle crystal-clear iridescent hard-light transmittance tint (never darkens the tunnel!)
+    let glass_tint_gold = mix(
+        vec3<f32>(1.04, 0.99, 0.95),
+        vec3<f32>(1.06, 0.96, 1.12),
+        0.35 + 0.45 * fresnel + 0.20 * wave_interference,
+    );
+    let glass_tint_disco = mix(
+        vec3<f32>(1.02, 1.01, 1.03),
+        mix(vec3<f32>(1.0), tint_norm, 0.26) * 1.10,
+        0.35 + 0.45 * fresnel + 0.20 * wave_interference,
+    );
+    let glass_tint = mix(glass_tint_gold, glass_tint_disco, is_tinted);
+    var col = refr_bg * glass_tint;
+
+    // Luminous laser beams: preserve exact golden-amber for white vertex color, tint richly for magenta/sapphire tracks
+    let col_beam_gold = vec3<f32>(1.28, 0.80, 0.16);
+    let col_hot_gold = vec3<f32>(1.62, 1.48, 1.02);
+    let col_accent_gold = vec3<f32>(0.32, 0.96, 1.25);
+
+    let col_beam_disco = tint_norm * 1.38;
+    let col_hot_disco = mix(vec3<f32>(1.66, 1.62, 1.70), tint_norm * 1.62, 0.30);
+    let col_accent_disco = mix(
+        vec3<f32>(0.58, 0.92, 1.36),
+        vec3<f32>(1.18, 0.58, 1.38),
+        clamp(tint_norm.b - tint_norm.r + 0.5, 0.0, 1.0),
+    );
+
+    let col_beam = mix(col_beam_gold, col_beam_disco, is_tinted);
+    let col_hot = mix(col_hot_gold, col_hot_disco, is_tinted);
+    let col_accent = mix(col_accent_gold, col_accent_disco, is_tinted);
+
+    // Glossy optical Fresnel reflection sheen + crisp glancing specular shimmer
+    let refl_dir = reflect(-view, n_refr);
+    let sheen_a = mix(vec3<f32>(0.95, 0.78, 0.42), tint_norm * 1.05, is_tinted);
+    let sheen_b = mix(vec3<f32>(0.55, 0.92, 1.05), col_accent * 0.82, is_tinted);
+    let env_sheen = mix(sheen_a, sheen_b, 0.45 + 0.40 * sin(u * 6.283 + v_wave * 9.425 - t * 2.1));
+    let spec_k1 = pow(max(dot(refl_dir, normalize(vec3<f32>(0.35, -0.25, 0.90))), 0.0), 42.0);
+    col += env_sheen * (fresnel * 0.34 + spec_k1 * 0.28 + wave_interference * 0.055);
+
+    // Additive-style glowing laser radiance layered cleanly on top of the refracted tunnel backdrop!
+    col += col_beam * (laser_halo * 0.30 + laser_inner * 0.62 + emitter_flare * 0.55);
+    col += col_hot * (laser_core * 0.85 + emitter_flare * 0.48);
+    col += col_accent * (rail_lock_glow * 0.45 + center_filament * 0.42 + end_bar_glow * 0.35 + laser_inner * fresnel * 0.24);
+
+    // Keep HDR bounded so disco tunnel bloom adds a clean laser halo without blowing out to flat white
+    col = min(col, vec3<f32>(1.85, 1.72, 1.65));
+
+    // Smooth opacity: mostly translucent refractive energy window (0.86..0.98) so our
+    // custom refracted `scene_bg` fully replaces the unrefracted pixel cleanly without
+    // double-blending ghosting, while feathering softly at the very inner edge.
+    let alpha = clamp(0.84 + 0.14 * max(laser_inner, max(fresnel, rail_lock_glow)), 0.0, 0.98);
+    let fog_a = fog_amount(in.world) * 0.35;
+    col = mix(col, fog_tint(in.world), fog_a);
+    return vec4<f32>(col, alpha);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let to_eye = camera.eye.xyz - in.world;
@@ -2742,9 +3189,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         return shade_heat_haze(in, view, dist, n_smooth);
     }
     if (material.water2.x >= 6.5) {
+        if (material.water2.y >= 4.5) {
+            return shade_sk8_laser_deck(in, view, dist, n_smooth);
+        }
         return shade_rune_shield(in, view, dist, n_smooth);
     }
     if (material.water2.x >= 5.5) {
+        if (material.crystal.x < -2.5) {
+            return shade_reflux_fireball_corona(in, view, dist, n_smooth);
+        }
         if (material.crystal.x < -1.5) {
             return shade_doppler_shot(in, view, dist, n_smooth);
         }
@@ -2763,6 +3216,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
         return shade_gold(in, view, n_geo, n_smooth);
     }
     if (material.water2.x >= 1.5) {
+        if (material.crystal.y < -6.25) {
+            return shade_reflux_fireball_corona(in, view, dist, n_smooth);
+        }
+        if (material.crystal.y < -5.5) {
+            return shade_reflux_fireball_core(in, view, dist, n_smooth);
+        }
         if (material.crystal.y < -2.5) {
             return shade_ghost_spirit(in, view, dist, n_smooth);
         }

@@ -1274,10 +1274,10 @@ impl CharacterSceneData {
                     "sfx/harpoon2.gf" => {
                         return super::boss_ordnance::try_build_razoff_harpoon_rework(mesh, &bones, scene);
                     }
-                    "charact/celoche03.gf" | "charact/celoche04.gf" => {
+                    "charact/celoche03.gf" | "charact/celoche04.gf" if bones.is_empty() => {
                         return super::boss_ordnance::try_build_celoche_torpedo_rework(mesh, &bones, scene);
                     }
-                    "charact/celoche02.gf" => {
+                    "charact/celoche02.gf" if bones.is_empty() => {
                         return super::boss_ordnance::try_build_hoodlum_cannonball_rework(mesh, &bones, scene);
                     }
                     // High-fidelity Sculta + 1024px MaterialCraft World Mechanical & Relic Gear Pack
@@ -1338,6 +1338,9 @@ impl CharacterSceneData {
                     "charact/rayhands_grappin.gf" if bones.is_empty() => {
                         return super::powerup_gear::try_build_lockjaw_cutscene_rework(*at, mesh, &bones, &characters, scene);
                     }
+                    "charact/chain_grapin.gf" if bones.len() == 6 => {
+                        return super::lockjaw_chain::build_lockjaw_chain_mesh(&verts, &weights, &bones, scene);
+                    }
                     // Sprint-24 Shaders, VFX, Glacial Ice, Animated Ship Flag, Snowball & Creature Fixes
                     "sfx/cag_projectil_ad.gf" => {
                         return super::vfx_props::try_build_cag_projectile_rework(mesh, &bones, scene);
@@ -1362,6 +1365,12 @@ impl CharacterSceneData {
                     }
                     "charact/evilshadow.gf" => {
                         return super::vfx_props::try_build_evil_shadow_rework(&verts, &weights, &parts, &bones, scene);
+                    }
+                    "charact/teen_ghost01_ad.gf" if bones.len() == 8 => {
+                        return super::vfx_props::try_build_teensie_ghost_rework(&verts, &weights, &parts, &bones, scene);
+                    }
+                    "sfx/reflux_fireball.gf" if bones.is_empty() || bones.len() == 2 => {
+                        return super::vfx_props::try_build_reflux_fireball_rework(mesh, &bones, scene);
                     }
                     "mountain/snowball.gf" => {
                         return super::vfx_props::try_build_snowball_rework(mesh, &parts, &bones, scene);
@@ -1408,6 +1417,73 @@ impl CharacterSceneData {
                     }
                     "charact/masterportic.gf" if bones.len() == 7 => {
                         return super::boss_machines::try_build_master_kaag_gantry_rework(mesh, &bones, scene);
+                    }
+                    // Wave 2 Hero Dynamic Props & Track Planks (Teensie Highway Planks, Shoe Kart, Slapdash Paddle, Razoff Padlock)
+                    "sk8/sk8_way.gf" if bones.is_empty() => {
+                        return super::sk8_plank::build_sk8_plank_mesh(mesh, &bones, scene);
+                    }
+                    "charact/rayman.gf" if bones.is_empty() => {
+                        return super::hero_props_wave2::try_replace_shoe_kart(*at, mesh, &bones, level, &characters, scene);
+                    }
+                    "charact/cagbaffe_baffe.gf" => {
+                        return super::hero_props_wave2::try_replace_slapdash_paddle(mesh, &bones, scene);
+                    }
+                    "charact/raz_padlock.gf" if bones.is_empty() => {
+                        return super::hero_props_wave2::try_replace_razoff_padlock(mesh, &bones, scene);
+                    }
+                    // Wave 3 Hero Mechanical Vehicles & Gear (Anglerfish Warship, Plum-Juice Machine, Razorfly Turret, Murfy's Manual)
+                    "charact/celoche01.gf" if bones.is_empty() => {
+                        return super::hoodlum_warship::try_replace_hoodlum_warship(mesh, &bones, scene);
+                    }
+                    "charact/plum_machine.gf" if bones.len() == 8 => {
+                        return super::plum_machine::try_replace_plum_machine(mesh, &bones, scene);
+                    }
+                    "charact/razorfly_gun.gf" if bones.is_empty() => {
+                        return super::hero_props_wave3::try_replace_razorfly_turret(mesh, &bones, scene);
+                    }
+                    "charact/booklet.gf" if bones.len() == 4 => {
+                        return super::hero_props_wave3::try_replace_murfy_booklet(mesh, &bones, scene);
+                    }
+                    // Wave 4 Track W4-A — Céloche Colossal Tripod Submarine Boss (Slot 0 18-bone body/legs & Slot 1 10-bone pop-out turret)
+                    "charact/celoche01.gf" if bones.len() == 18 => {
+                        return super::celoche_boss::try_build_celoche_boss_rework(mesh, &bones, scene);
+                    }
+                    "charact/celoche03.gf" | "charact/celoche04.gf" if bones.len() == 10 => {
+                        return super::celoche_boss::try_build_celoche_turret_rework(mesh, &bones, scene);
+                    }
+                    // Wave 4 Track W4-C — Enemy & Hero Mechanical Gear Pack #3 (Hard-Surface Only!)
+                    "charact/cagflap_body.gf" if bones.len() == 5 => {
+                        return super::enemy_gear_pack3::try_build_lavomatrix_gear_rework(mesh, &verts, &weights, &parts, &bones, scene);
+                    }
+                    "charact/skate_guard.gf" if bones.is_empty() => {
+                        if let Some(reworked) = super::enemy_gear_pack3::try_build_sk8_guard_copter_slot_rework(mesh, &bones, scene) {
+                            return Some(reworked);
+                        }
+                    }
+                    "charact/razoff_hat.gf" if bones.is_empty() => {
+                        return super::enemy_gear_pack3::try_build_razoff_hat_rework(mesh, &bones, scene);
+                    }
+                    "charact/glob_sungla.gf" if bones.is_empty() => {
+                        return super::enemy_gear_pack3::try_build_globox_sunglasses_rework(mesh, &bones, scene);
+                    }
+                    "charact/beg_chair.gf" if bones.is_empty() => {
+                        return super::enemy_gear_pack3::try_build_begoniax_chair_rework(mesh, &bones, scene);
+                    }
+                    // Wave 5 Track W5-C2 — Colossal Architectural Columns & Rigid Character Gear Pack #4
+                    "tower/tow_growall01txy.gf" if bones.len() == 13 => {
+                        return super::enemy_gear_pack4::try_build_mic_column_shatter_rework(mesh, &bones, scene);
+                    }
+                    "tower/tow_growall01txy.gf" if bones.is_empty() => {
+                        return super::enemy_gear_pack4::try_build_mic_column_static_rework(mesh, &bones, scene);
+                    }
+                    "charact/teensi_forest.gf" if bones.is_empty() => {
+                        return super::enemy_gear_pack4::try_build_forest_teensie_hat_rework(mesh, &bones, scene);
+                    }
+                    "knagrott/iron01.gf" if bones.is_empty() => {
+                        return super::enemy_gear_pack4::try_build_razoff_shackle_rework(mesh, &bones, scene);
+                    }
+                    "charact/cagsniper_card.gf" if bones.is_empty() => {
+                        return super::enemy_gear_pack4::try_build_sniper_card_rework(mesh, &bones, scene);
                     }
                     _ => {}
                 }
@@ -2651,7 +2727,10 @@ impl CharacterSceneData {
                 }
             }
             let char_dist = char_dist_sq.sqrt();
-            let rework_lod_dist = (mesh_r.clamp(6.0, 28.0) * 7.5).clamp(64.0, 160.0);
+            // Scale the rework LOD cutoff with the character's bounding radius so small/medium
+            // actors stay at 64..160 m while colossal bosses & ships (Céloche ~90 m radius,
+            // Hoodlum Warship, Winged Reflux) never pop back to 2003 geometry while filling the screen.
+            let rework_lod_dist = (mesh_r.max(6.0) * 7.5).clamp(64.0, 640.0);
             let mut eff_dist = char_dist;
             let mut use_rework_lod = features.modern_models && eff_dist < rework_lod_dist;
             let can_cache = pose_cache.is_some()

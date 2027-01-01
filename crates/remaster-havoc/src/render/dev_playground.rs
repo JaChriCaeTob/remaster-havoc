@@ -788,16 +788,42 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Rayman's Shoe Kart",
-            subtitle: "Miniaturized Rayman Driving His Oversized Shoe (`Mic_mRayKart`)",
+            subtitle: "Oversized Drivable Sneaker Kart (`Mic_mRayKart`)",
             category: Props,
             donor: "moor_00",
             model: "Mic_mRayKart",
-            state: Some(1),
+            state: Some(0),
             frame: 0.0,
-            keep_objects: Some(&[4]),
+            keep_objects: None,
             hover_z: None,
             yaw_deg: 28.0,
             usage_note: "4 levels · Shoe-chasing & Kart minigame",
+        }),
+        Char(CharSpec {
+            title: "Plum-Juice Dispenser",
+            subtitle: "8-Bone Rigid Jack-in-the-Box Hoodlum Contraption (`NIK_mPlum`)",
+            category: Props,
+            donor: "wood_10",
+            model: "NIK_mPlum",
+            state: Some(15),
+            frame: 0.0,
+            keep_objects: Some(&[2]),
+            hover_z: None,
+            yaw_deg: 20.0,
+            usage_note: "3 levels · Clearleaf & Land of the Livid Dead",
+        }),
+        Char(CharSpec {
+            title: "Razorfly Gunner Turret",
+            subtitle: "First-Person Blunderbuss Turret Viewmodel (`Mic_mRazorFly` Slot 22)",
+            category: Props,
+            donor: "Tower_30",
+            model: "Mic_mRazorFly",
+            state: Some(4),
+            frame: 0.0,
+            keep_objects: None,
+            hover_z: Some(0.85),
+            yaw_deg: 155.0,
+            usage_note: "4 levels · Tower, Leptys & Ship-Map turret sections",
         }),
 
         // =====================================================================
@@ -942,13 +968,13 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
         }),
         Char(CharSpec {
             title: "Forest Teensie (Freed)",
-            subtitle: "Loop-Subdivided Woodland Teensie + Sculpted 3D Carved Crook Staff (OptiX Cycles PBR)",
+            subtitle: "Loop-Subdivided Woodland Teensie + Sculpted 3D Carved Crook Staff & Forest Hat (OptiX Cycles PBR)",
             category: Characters,
             donor: "wood_11",
             model: "ODA_mTeenWoodCage",
             state: Some(2),
             frame: 0.0,
-            keep_objects: Some(&[0, 2]),
+            keep_objects: Some(&[0, 1, 2]),
             hover_z: None,
             yaw_deg: 0.0,
             usage_note: "10 levels · Freed forest cage Teensie",
@@ -1393,12 +1419,12 @@ fn showcase_catalog() -> Vec<ShowcaseEntry> {
             usage_note: "Swamp_60 · Bog of Murk ambient critter",
         }),
         Char(CharSpec {
-            title: "Swamp Padlock Creature",
-            subtitle: "Razoff's Mansion Padlock Critter (`ODA_mUglyThing`)",
+            title: "Razoff's Giant Padlock",
+            subtitle: "Forged Iron Mansion Door Padlock (`ODA_mUglyThing`)",
             category: Creatures,
             donor: "Swamp_50",
             model: "ODA_mUglyThing",
-            state: Some(4),
+            state: Some(1),
             frame: 0.0,
             keep_objects: None,
             hover_z: None,
@@ -3321,7 +3347,7 @@ mod tests {
         let (_, tris_classic) = data.characters.measure_pose(&data.dev_showcase_runtimes, Vec3::new(5.0, -6.0, 2.0), false, false);
         assert_ne!(tris_on, tris_off, "toggling updated_models must swap upgraded geometry live");
         assert!(
-            tris_on > tris_classic + 5_000 && tris_on < 460_000,
+            tris_on > tris_classic + 5_000 && tris_on < 490_000,
             "updated_models=true ({tris_on} tris) must upgrade over classic ({tris_classic} tris) while staying performance-lean!"
         );
 
@@ -3439,6 +3465,7 @@ mod tests {
         let preview_dir = std::env::var_os("DEV_PREVIEW_DIR").map(std::path::PathBuf::from);
         let size = if preview_dir.is_some()
             || std::env::var_os("SUIT_PREVIEW_DIR").is_some()
+            || std::env::var_os("WAVE2_PREVIEW_DIR").is_some()
             || std::env::var_os("WAVE3_PREVIEW_DIR").is_some()
             || std::env::var_os("OVERNIGHT_PREVIEW_DIR").is_some()
             || std::env::var_os("MORNING_PREVIEW_DIR").is_some()
@@ -3838,6 +3865,743 @@ mod tests {
             snap_suit("Vortex Tornado Fist", Vec3::new(-0.58, -1.25, 0.32), Vec3::new(0.0, 0.0, 0.02), true, true, "11_gear_vortex.png");
             snap_suit("Vortex Tornado Fist", Vec3::new(-0.58, -1.25, 0.32), Vec3::new(0.0, 0.0, 0.02), false, false, "11b_gear_vortex_classic.png");
             snap_suit("Throttle Copter Rotor", Vec3::new(-0.65, -2.25, 0.55), Vec3::new(0.0, 0.0, 0.10), true, true, "12_gear_rotor.png");
+        }
+
+        // 10. Optional Wave 2 Hero Props & Shader live Vulkan verification captures!
+        if let Some(w2_dir) = std::env::var_os("WAVE2_PREVIEW_DIR").map(std::path::PathBuf::from) {
+            let _ = std::fs::create_dir_all(&w2_dir);
+            let look_cam = |eye: Vec3, tgt: Vec3| -> FlyCamera {
+                let d = (tgt - eye).normalize();
+                FlyCamera::new(eye, d.y.atan2(d.x), d.z.clamp(-0.99, 0.99).asin())
+            };
+            let bays = scene.dev_showcase().to_vec();
+            let mut snap_w2 = |title_exact: &str, eye_off: Vec3, tgt_off: Vec3, is_modern: bool, updated: bool, fname: &str| {
+                if let Some(bay) = bays.iter().find(|b| b.title == title_exact) {
+                    let c = look_cam(bay.focus + eye_off, bay.focus + tgt_off);
+                    scene.set_modern(&device, &queue, &mut renderer, is_modern);
+                    scene.set_updated_models(&device, &queue, &mut renderer, updated);
+                    renderer.cancel_era_transition();
+                    scene.update_characters(&device, &queue, 0.0, &c, false);
+                    let mut u = super::super::CameraUniform {
+                        view_proj: c.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                        eye: [c.position.x, c.position.y, c.position.z, 1.0],
+                        time: [2.2, if is_modern { 1.0 } else { 0.0 }, 0.0, 0.0],
+                        fog_color: [0.0; 4],
+                        fog: [0.0; 4],
+                        background: [0.64, 0.75, 0.88, 1.0],
+                        clip: [0.0; 4],
+                        wind: super::super::wind::WindUniform::CALM,
+                        water_boxes: [[0.0; 4]; 4],
+                        water_zs: [-1.0e9; 4],
+                        water_mask_rect: [0.0; 4],
+                    };
+                    u.set_fog(scene.fog_at(c.position));
+                    let wi = super::super::water::WaterInput { focus: c.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    let pre = renderer.draw(&device, &queue, &mut enc, &view, size, &scene, &u, &wi, super::super::post::PostOverrides::default());
+                    queue.submit(pre.into_iter().chain([enc.finish()]));
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                    crate::capture::save_png(&device, &queue, &tex, &w2_dir.join(fname)).expect("save wave2 preview");
+                    eprintln!("W2 bay '{}' orig={} modern={} -> {}", bay.title, bay.orig_tris, bay.modern_tris, fname);
+                }
+            };
+            // Teensie Highway Plank (3/4, close top deck, original 2003 comparison)
+            snap_w2("Teensie Highway Plank", Vec3::new(-4.8, -8.5, 4.2), Vec3::new(0.0, 0.0, 0.0), true, true, "01_sk8_plank_3q.png");
+            snap_w2("Teensie Highway Plank", Vec3::new(0.2, -5.2, 6.2), Vec3::new(0.0, 0.0, 0.0), true, true, "01b_sk8_plank_top.png");
+            snap_w2("Teensie Highway Plank", Vec3::new(-4.8, -8.5, 4.2), Vec3::new(0.0, 0.0, 0.0), true, false, "01c_sk8_plank_orig.png");
+            // Rayman's Shoe Kart (close 3/4 front, rear spoiler/vent/taillights, top, original 2003 comparison)
+            snap_w2("Rayman's Shoe Kart", Vec3::new(-0.95, -1.55, 0.72), Vec3::new(0.0, 0.0, -0.05), true, true, "02_shoe_kart_3q.png");
+            snap_w2("Rayman's Shoe Kart", Vec3::new(1.05, 1.45, 0.72), Vec3::new(0.0, 0.0, -0.05), true, true, "02b_shoe_kart_rear.png");
+            snap_w2("Rayman's Shoe Kart", Vec3::new(-0.08, -0.55, 1.45), Vec3::new(0.0, 0.0, -0.05), true, true, "02d_shoe_kart_top.png");
+            snap_w2("Rayman's Shoe Kart", Vec3::new(-0.95, -1.55, 0.72), Vec3::new(0.0, 0.0, -0.05), true, false, "02c_shoe_kart_orig.png");
+            // Slapdash holding 3-bone Slap-Paddle (front, macro on cuff+handle, macro on mitten+thumb, original comparison)
+            snap_w2("Slapdash (Hoodblaster)", Vec3::new(-1.05, -2.95, 0.45), Vec3::new(0.0, 0.0, 0.15), true, true, "03_slapdash_front.png");
+            snap_w2("Slapdash (Hoodblaster)", Vec3::new(1.15, -1.65, 0.42), Vec3::new(0.25, -0.15, 0.22), true, true, "03b_slapdash_paddle.png");
+            snap_w2("Slapdash (Hoodblaster)", Vec3::new(2.25, -1.85, 0.55), Vec3::new(1.25, -0.45, 0.22), true, true, "03d_slapdash_mitten.png");
+            snap_w2("Slapdash (Hoodblaster)", Vec3::new(1.15, -1.65, 0.42), Vec3::new(0.25, -0.15, 0.22), true, false, "03c_slapdash_orig.png");
+            // Razoff's Giant Padlock (front, 3/4, original comparison)
+            snap_w2("Razoff's Giant Padlock", Vec3::new(0.0, -3.2, 0.25), Vec3::new(0.0, 0.0, 0.0), true, true, "04_padlock_front.png");
+            snap_w2("Razoff's Giant Padlock", Vec3::new(-2.2, -2.5, 0.95), Vec3::new(0.0, 0.0, 0.0), true, true, "04b_padlock_3q.png");
+            snap_w2("Razoff's Giant Padlock", Vec3::new(-2.2, -2.5, 0.95), Vec3::new(0.0, 0.0, 0.0), true, false, "04c_padlock_orig.png");
+            // Hoodsorcerer (checking crystal/shield shader)
+            snap_w2("Hoodsorcerer", Vec3::new(-1.25, -3.65, 0.65), Vec3::new(0.0, 0.0, 0.25), true, true, "05_hoodsorcerer.png");
+            // Wave 3 Hero Props & Titans in Dev Playground!
+            snap_w2("Hoodlum Warship (Subcag)", Vec3::new(-32.0, -52.0, 14.0), Vec3::new(0.0, 4.0, 0.0), true, true, "w3_01_warship_front34.png");
+            snap_w2("Hoodlum Warship (Subcag)", Vec3::new(36.0, 46.0, 16.0), Vec3::new(0.0, 4.0, 0.0), true, true, "w3_01b_warship_rear34.png");
+            snap_w2("Hoodlum Warship (Subcag)", Vec3::new(-32.0, -52.0, 14.0), Vec3::new(0.0, 4.0, 0.0), true, false, "w3_01c_warship_orig.png");
+            snap_w2("Plum-Juice Dispenser", Vec3::new(-2.4, -4.6, 2.2), Vec3::new(0.0, 0.2, 0.5), true, true, "w3_02_plum_machine_3q.png");
+            snap_w2("Plum-Juice Dispenser", Vec3::new(-2.4, -4.6, 2.2), Vec3::new(0.0, 0.2, 0.5), true, false, "w3_02b_plum_machine_orig.png");
+            snap_w2("Razorfly Gunner Turret", Vec3::new(-1.2, -3.2, 0.8), Vec3::new(0.0, 0.0, 0.0), true, true, "w3_03_razorfly_turret_fpv.png");
+            snap_w2("Razorfly Gunner Turret", Vec3::new(2.2, 2.4, 1.0), Vec3::new(0.0, 0.0, 0.0), true, true, "w3_03b_razorfly_turret_front.png");
+            snap_w2("Teensie Ghost", Vec3::new(-0.9, -2.4, 0.35), Vec3::new(0.0, 0.0, 0.10), true, true, "w3_04_teensie_ghost_modern.png");
+            snap_w2("Teensie Ghost", Vec3::new(-0.9, -2.4, 0.35), Vec3::new(0.0, 0.0, 0.10), true, false, "w3_04b_teensie_ghost_orig.png");
+            // Wave 4 Heroes & Bosses in Dev Playground!
+            if std::env::var_os("WAVE4_SHOTS").is_some() {
+                snap_w2("Céloche", Vec3::new(-95.0, -145.0, 52.0), Vec3::new(0.0, 8.0, 12.0), true, true, "w4_01_celoche_front34.png");
+                snap_w2("Céloche", Vec3::new(115.0, -95.0, 52.0), Vec3::new(0.0, 8.0, 12.0), true, true, "w4_01b_celoche_rear34.png");
+                snap_w2("Céloche", Vec3::new(-42.0, -78.0, 32.0), Vec3::new(0.0, 4.0, 18.0), true, true, "w4_01d_celoche_head.png");
+                snap_w2("Céloche", Vec3::new(-95.0, -145.0, 52.0), Vec3::new(0.0, 8.0, 12.0), true, false, "w4_01c_celoche_orig.png");
+                snap_w2("Lavomatrix (Hoodflyer)", Vec3::new(-1.8, -3.2, 1.4), Vec3::new(0.0, 0.0, 0.25), true, true, "w4_02_lavomatrix_modern.png");
+                snap_w2("Lavomatrix (Hoodflyer)", Vec3::new(1.8, 2.8, 1.5), Vec3::new(0.0, 0.0, 0.25), true, true, "w4_02b_lavomatrix_back.png");
+                snap_w2("Lavomatrix (Hoodflyer)", Vec3::new(-1.8, -3.2, 1.4), Vec3::new(0.0, 0.0, 0.25), true, false, "w4_02c_lavomatrix_orig.png");
+                snap_w2("Teensie Highway Guard", Vec3::new(-1.85, -2.05, 0.55), Vec3::new(0.0, 0.0, -0.05), true, true, "w4_03_sk8_guard_front_left34.png");
+                snap_w2("Teensie Highway Guard", Vec3::new( 1.85, -2.05, 0.55), Vec3::new(0.0, 0.0, -0.05), true, true, "w4_03_sk8_guard_front_right34.png");
+                snap_w2("Teensie Highway Guard", Vec3::new(-2.45,  0.05, 0.20), Vec3::new(0.0, 0.0, -0.05), true, true, "w4_03_sk8_guard_left_profile.png");
+                snap_w2("Teensie Highway Guard", Vec3::new( 2.45,  0.05, 0.20), Vec3::new(0.0, 0.0, -0.05), true, true, "w4_03_sk8_guard_right_profile.png");
+                snap_w2("Teensie Highway Guard", Vec3::new(-1.85,  2.10, 0.55), Vec3::new(0.0, 0.0, -0.05), true, true, "w4_03_sk8_guard_rear_left34.png");
+                snap_w2("Teensie Highway Guard", Vec3::new(-1.25, -1.35, 1.75), Vec3::new(0.0, 0.0,  0.30), true, true, "w4_03_sk8_guard_top_rotor_cu.png");
+                snap_w2("Teensie Highway Guard", Vec3::new(-1.15, -1.45, -0.10), Vec3::new(0.0, -0.50, -0.35), true, true, "w4_03_sk8_guard_pincers_cu.png");
+                snap_w2("Teensie Highway Guard", Vec3::new(-1.15,  1.45, -0.15), Vec3::new(0.0,  0.55, -0.35), true, true, "w4_03_sk8_guard_crane_clamp_cu.png");
+                snap_w2("Teensie Highway Guard", Vec3::new(-1.85, -2.05, 0.55), Vec3::new(0.0, 0.0, -0.05), true, false, "w4_03_sk8_guard_orig_front_left34.png");
+                snap_w2("Count Razoff", Vec3::new(-1.1, -2.5, 0.9), Vec3::new(0.0, 0.0, 0.65), true, true, "w4_04_razoff_hat_modern.png");
+            }
+            // Wave 5 Rigid Character Gear Pack #4 in Dev Playground!
+            if std::env::var_os("WAVE5_SHOTS").is_some() {
+                snap_w2("Forest Teensie (Freed)", Vec3::new( 0.00, -2.05, 0.72), Vec3::new(0.0, 0.0, 0.55), true, true, "w5_hat_01_front.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new(-1.35, -1.65, 0.85), Vec3::new(0.0, 0.0, 0.55), true, true, "w5_hat_02_front_left34.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new( 1.35, -1.65, 0.85), Vec3::new(0.0, 0.0, 0.55), true, true, "w5_hat_03_front_right34.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new(-2.10,  0.05, 0.78), Vec3::new(0.0, 0.0, 0.55), true, true, "w5_hat_04_left_profile.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new( 2.10,  0.05, 0.78), Vec3::new(0.0, 0.0, 0.55), true, true, "w5_hat_05_right_profile.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new(-1.45,  1.65, 0.90), Vec3::new(0.0, 0.0, 0.55), true, true, "w5_hat_06_rear_left34.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new(-1.10, -1.45, 1.55), Vec3::new(0.0, 0.0, 0.58), true, true, "w5_hat_07_top_front34.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new(-0.95, -1.75, 0.55), Vec3::new(0.0, 0.0, 0.35), true, true, "w5_hat_08_low_front34.png");
+                snap_w2("Forest Teensie (Freed)", Vec3::new(-1.35, -1.65, 0.85), Vec3::new(0.0, 0.0, 0.55), true, false, "w5_hat_09_orig_front34.png");
+                snap_w2("Count Razoff", Vec3::new(-1.25, -2.45, 0.45), Vec3::new(0.0, 0.0, 0.25), true, true, "w5_pg_razoff_modern.png");
+            }
+        }
+    }
+
+    #[test]
+    fn wave2_level_vulkan_preview() {
+        let Some(out_dir) = std::env::var_os("WAVE2_LEVEL_PREVIEW_DIR").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&out_dir);
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let instance = crate::gpu::create_instance();
+        let Ok(adapter) = crate::gpu::request_adapter(&instance, None) else { return };
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
+            label: Some("wave2_level_preview"),
+            required_features: optional_hdr,
+            required_limits: egui_wgpu::wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: egui_wgpu::wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        })) else {
+            return;
+        };
+        let size = (1280u32, 720u32);
+        let fmt = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&egui_wgpu::wgpu::TextureDescriptor {
+            label: Some("wave2_level_target"),
+            size: egui_wgpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: egui_wgpu::wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: egui_wgpu::wgpu::TextureUsages::RENDER_ATTACHMENT | egui_wgpu::wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = super::super::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let modern = ModernMaterials::load(Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: Some(vec![Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]) }
+        };
+
+        let look_at = |eye: Vec3, tgt: Vec3| -> FlyCamera {
+            let d = (tgt - eye).normalize_or(Vec3::Y);
+            FlyCamera::new(eye, d.y.atan2(d.x), d.z.clamp(-0.99, 0.99).asin())
+        };
+
+        let targets: &[(&str, &str, &str, f32)] = &[
+            ("menu_20", "ptzblue_grid", "lvl_01_menu20_ptzblue_grid", 1.15),
+            ("Flash_30", "ptz_grid.gf", "lvl_02_flash30_ptz_grid", 1.25),
+            ("Flash_20", "ptz_grid01", "lvl_03_flash20_ptz_grid01", 1.05),
+            ("Knaar_70", "dead_chaine_2", "lvl_04_knaar70_garland", 0.55),
+            ("moor_60", "lan_dallemagic", "lvl_05_moor60_runes", 1.10),
+            ("moor_60", "lan_magicdoor02", "lvl_06_moor60_portal", 1.35),
+            ("Fact_40", "fac_rope", "lvl_07_fact40_rope", 0.70),
+            ("mount_50", "mo_rope01", "lvl_08_mount50_rope", 0.75),
+        ];
+
+        let mut loaded_level: Option<(String, super::super::LevelScene, Vec<(String, Vec3, Vec3, Vec3, [f32; 3], usize, usize)>)> = None;
+        if std::env::var_os("WAVE5_ONLY").is_none() {
+        for &(lvl_name, tex_sub, out_stem, dist_mult) in targets {
+            let need_load = loaded_level.as_ref().map(|(n, _, _)| n.as_str()) != Some(lvl_name);
+            if need_load {
+                let lvl = r3_data::level::Level::load(&dir, lvl_name).expect(lvl_name);
+                let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");
+                let ldata = LevelSceneData::build(&lvl, &geo, &modern, &mut lookup);
+                let mut draw_info = Vec::new();
+                for d in &ldata.draws {
+                    if d.initially_hidden {
+                        continue;
+                    }
+                    let path = ldata
+                        .materials
+                        .get(d.material)
+                        .and_then(|m| m.layers.first())
+                        .and_then(|l| ldata.textures.get(l.texture))
+                        .map(|t| t.path.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let lo = Vec3::from(d.lo);
+                    let hi = Vec3::from(d.hi);
+                    // Compute average face normal and average vertex color of the original draw
+                    let mut nsum = Vec3::ZERO;
+                    let mut csum = [0.0f32; 3];
+                    let verts = &ldata.vertices[d.vertices.start as usize..d.vertices.end as usize];
+                    for v in verts {
+                        nsum += Vec3::from(v.normal);
+                        csum[0] += v.color[0];
+                        csum[1] += v.color[1];
+                        csum[2] += v.color[2];
+                    }
+                    let cnt = verts.len().max(1) as f32;
+                    let avg_c = [csum[0] / cnt, csum[1] / cnt, csum[2] / cnt];
+                    let avg_n = nsum.normalize_or(Vec3::Y);
+                    let orig_t = (d.vertices.end - d.vertices.start) as usize / 3;
+                    let mod_t = d.modern_vertices.as_ref().map(|r| (r.end - r.start) as usize / 3).unwrap_or(orig_t);
+                    draw_info.push((path, lo, hi, avg_n, avg_c, orig_t, mod_t));
+                }
+                let mut scene = super::super::LevelScene::upload(&device, &queue, &mut renderer, ldata);
+                scene.set_character_ai(false);
+                loaded_level = Some((lvl_name.to_string(), scene, draw_info));
+            }
+
+            let (_, scene, draw_info) = loaded_level.as_mut().unwrap();
+            let sub_lc = tex_sub.to_ascii_lowercase();
+            let matches: Vec<_> = draw_info
+                .iter()
+                .filter(|(p, _, _, _, _, _, _)| p.contains(&sub_lc))
+                .collect();
+            eprintln!("=== {lvl_name} '{tex_sub}': {} matching draws ===", matches.len());
+            for (idx, (p, lo, hi, avg_n, avg_c, ot, mt)) in matches.iter().take(4).enumerate() {
+                let ext = *hi - *lo;
+                eprintln!(
+                    "  [{idx}] {p} orig={ot} mod={mt} ext=({:.1},{:.1},{:.1}) avg_n=({:.2},{:.2},{:.2}) avg_vcol=({:.3},{:.3},{:.3})",
+                    ext.x, ext.y, ext.z, avg_n.x, avg_n.y, avg_n.z, avg_c[0], avg_c[1], avg_c[2]
+                );
+            }
+            // Pick the best non-giant upgraded draw (or largest if shader-only)
+            let chosen = matches
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    let a_up = (a.6 > a.5) as usize;
+                    let b_up = (b.6 > b.5) as usize;
+                    a_up.cmp(&b_up).then_with(|| a.6.cmp(&b.6))
+                });
+            let Some((_, lo, hi, avg_n, _, _, _)) = chosen else { continue };
+            let center = (*lo + *hi) * 0.5;
+            let ext = (*hi - *lo).max(Vec3::splat(0.5));
+            let radius = (ext.length() * 0.5).clamp(1.5, 16.0);
+            let mut side = avg_n.cross(Vec3::Z);
+            if side.length_squared() < 1e-4 {
+                side = Vec3::X;
+            }
+            side = side.normalize();
+            let mut dir = *avg_n;
+            if dir.z.abs() > 0.85 {
+                dir = Vec3::new(0.45, -0.75, 0.55).normalize();
+            } else {
+                dir = (dir * 0.88 + side * 0.36 + Vec3::Z * 0.16).normalize();
+            }
+            // Render from both +dir and -dir so even if a wall is one-sided we see the lit front!
+            for (tag, sign) in [("a", 1.0f32), ("b", -1.0f32)] {
+                let d_vec = Vec3::new(dir.x * sign, dir.y * sign, dir.z.abs().max(0.15)).normalize();
+                let eye = center + d_vec * (radius * dist_mult);
+                let cam = look_at(eye, center);
+                scene.set_modern(&device, &queue, &mut renderer, true);
+                scene.set_updated_models(&device, &queue, &mut renderer, true);
+                renderer.cancel_era_transition();
+                scene.update_characters(&device, &queue, 0.0, &cam, false);
+                let mut u = super::super::CameraUniform {
+                    view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [2.4, 1.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.22, 0.28, 0.38, 1.0],
+                    clip: [0.0; 4],
+                    wind: super::super::wind::WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                u.set_fog(scene.fog_at(cam.position));
+                let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(&device, &queue, &mut enc, &view, size, scene, &u, &wi, super::super::post::PostOverrides::default());
+                queue.submit(pre.into_iter().chain([enc.finish()]));
+                let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+                crate::capture::save_png(&device, &queue, &tex, &out_dir.join(format!("{out_stem}_{tag}.png")))
+                    .expect("save wave2 level preview");
+            }
+        }
+        }
+
+        // Targeted live Vulkan action views for ALL Wave 5 static props, SPO setpieces & VFX shaders!
+        if std::env::var_os("WAVE5_SHOTS").is_some() {
+            // (level, tex_substr, out_stem, dist_mult, require_modern_verts)
+            let w5_targets: &[(&str, &str, &str, f32, bool)] = &[
+                // W5-A: Hoodlum HQ Armory, Industrial Props & Naval Rigging
+                ("Fact_40", "fac_lantern1", "w5a_fact40_lantern", 1.35, true),
+                ("Fact_50", "fac_target", "w5a_fact50_target", 1.25, true),
+                ("Fact_50", "fac_boxguns", "w5a_fact50_boxguns", 1.25, true),
+                ("Fact_50", "fac_dipstick", "w5a_fact50_gauge", 1.35, true),
+                ("Fact_50", "w5a_armory_gun", "w5a_fact50_armory_guns", 1.35, true),
+                ("Fact_50", "w5a_armory_shield", "w5a_fact50_armory_shields", 1.35, true),
+                ("Fact_55", "fac_truck", "w5a_fact55_bombcart", 1.30, true),
+                ("Fact_55", "fac_controlboard", "w5a_fact55_console", 1.25, true),
+                ("Fact_55", "fac_steemwall", "w5a_fact55_vent", 1.35, true),
+                ("Fact_22", "fac_brasero", "w5a_fact22_brazier", 1.35, true),
+                ("Sea_10", "lum_rope", "w5a_sea10_navalrope", 1.15, true),
+                ("Sea_10", "wood_chrome01", "w5d_sea10_chrome", 1.35, false),
+                // W5-B: Fairy Council & Longest Shortcut Magic Architecture
+                ("Intro_17", "con_padvis", "w5b_intro17_padvis_mush", 1.35, true),
+                ("intro_20", "con_padvis", "w5b_intro20_padvis_stem", 1.35, true),
+                ("intro_20", "con_bouncer", "w5b_intro20_bouncer", 1.25, true),
+                ("intro_20", "con_jump.gf", "w5b_intro20_conjump", 1.35, true),
+                ("intro_20", "con_porte.gf", "w5b_intro20_conporte", 1.25, true),
+                ("flash_10", "ptz_pillar", "w5b_flash10_pillar", 1.25, true),
+                ("flash_10", "ptz_woobler", "w5b_flash10_woobler", 1.25, true),
+                // W5-C1: Mansion, Bayou & Alpine World Setpieces
+                ("Swamp_50", "raz_oven", "w5c1_swamp50_hearth", 1.25, true),
+                ("Swamp_50", "raz_weapons", "w5c1_swamp50_weapons", 1.25, true),
+                ("Swamp_60", "mar_miror.gf", "w5c1_swamp60_mirror", 1.25, true),
+                ("Swamp_60", "mar_book2", "w5c1_swamp60_books", 1.45, true),
+                ("Swamp_81", "mar_dirigible", "w5c1_swamp81_dirig", 1.25, true),
+                ("Swamp_81", "mar_boxgag", "w5c1_swamp81_boxgag", 1.25, true),
+                ("mount_4x", "mo_telef1", "w5c1_mount4x_gondola", 1.25, true),
+                ("mount_50", "snowman", "w5c1_mount50_snowman", 1.35, true),
+                // W5-C2: Colossal Action Setpieces
+                ("Tower_30", "tow_doorsfly.gf", "w5c2_tower30_blastdoor", 1.30, true),
+                ("Tower_30", "tow_col1", "w5c2_tower30_col1", 1.30, true),
+                ("Sk8_20", "sk8_machine", "w5c2_sk820_machine", 1.25, true),
+                ("Knaar_20", "kaar_flyer", "w5c2_knaar20_flyer", 1.35, true),
+                ("moor_19", "lan_lancerayon", "w5c2_moor19_rayturret", 1.35, true),
+                ("Knaar_60", "iron01", "w5c2_knaar60_iron", 1.35, true),
+                // W5-D: Boss Arena VFX, Carved Reliefs & Shaders
+                ("Knaar_60", "beam_symb", "w5d_knaar60_goldvfx", 1.35, false),
+                ("lept_15", "lep_waterfall", "w5d_lept15_cascade", 1.35, false),
+                ("lept_15", "lep_veines", "w5d_lept15_veines", 1.35, false),
+            ];
+            let mut cached_w5: Option<(String, super::super::LevelScene, Vec<(Vec<String>, Vec3, Vec3, Vec3, usize, usize, bool)>)> = None;
+            for &(lvl_name, tex_sub, out_stem, dist_mult, req_mod_v) in w5_targets {
+                if cached_w5.as_ref().map(|(n, _, _)| n.as_str()) != Some(lvl_name) {
+                    let lvl = r3_data::level::Level::load(&dir, lvl_name).expect(lvl_name);
+                    let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");
+                    let ldata = LevelSceneData::build(&lvl, &geo, &modern, &mut lookup);
+                    let mut info = Vec::with_capacity(ldata.draws.len());
+                    for d in &ldata.draws {
+                        let mut paths = Vec::new();
+                        for m_idx in [Some(d.material), d.modern_material].into_iter().flatten() {
+                            if let Some(m) = ldata.materials.get(m_idx) {
+                                for l in &m.layers {
+                                    if let Some(t) = ldata.textures.get(l.texture) {
+                                        paths.push(t.path.to_ascii_lowercase());
+                                    }
+                                }
+                            }
+                        }
+                        let lo = Vec3::from(d.lo);
+                        let hi = Vec3::from(d.hi);
+                        let vrange = d.modern_vertices.as_ref().filter(|r| r.end > r.start).unwrap_or(&d.vertices);
+                        let mut nsum = Vec3::ZERO;
+                        for v in &ldata.vertices[vrange.start as usize..vrange.end as usize] {
+                            nsum += Vec3::from(v.normal);
+                        }
+                        let orig_t = (d.vertices.end - d.vertices.start) as usize / 3;
+                        let mod_t = d.modern_vertices.as_ref().map(|r| (r.end - r.start) as usize / 3).unwrap_or(0);
+                        info.push((paths, lo, hi, nsum.normalize_or(Vec3::Y), orig_t, mod_t, d.initially_hidden));
+                    }
+                    let mut sc = super::super::LevelScene::upload(&device, &queue, &mut renderer, ldata);
+                    sc.set_character_ai(false);
+                    cached_w5 = Some((lvl_name.to_string(), sc, info));
+                }
+                let (_, sc, info) = cached_w5.as_mut().unwrap();
+                let sub_lc = tex_sub.to_ascii_lowercase();
+                let mut best: Option<(Vec3, Vec3, Vec3, usize)> = None;
+                for (paths, lo, hi, avg_n, orig_t, mod_t, hidden) in info.iter() {
+                    if *hidden {
+                        continue;
+                    }
+                    let hits = paths.iter().any(|p| p.contains(&sub_lc));
+                    if !hits {
+                        continue;
+                    }
+                    if req_mod_v && *mod_t == 0 {
+                        continue;
+                    }
+                    let ext = *hi - *lo;
+                    let t_cnt = if *mod_t > 0 { *mod_t } else { *orig_t };
+                    let compact_bonus = if ext.length() < 35.0 { 100_000 } else { 0 };
+                    let score = compact_bonus + t_cnt;
+                    if best.as_ref().is_none_or(|b| score > b.3) {
+                        best = Some((*lo, *hi, *avg_n, score));
+                    }
+                }
+                let Some((lo, hi, avg_n, score)) = best else {
+                    eprintln!("WAVE5_SHOTS MISS: {lvl_name} '{tex_sub}'");
+                    continue;
+                };
+                eprintln!("WAVE5_SHOTS HIT: {lvl_name} '{tex_sub}' score={score} ext=({:.1},{:.1},{:.1})", hi.x - lo.x, hi.y - lo.y, hi.z - lo.z);
+                let center = (lo + hi) * 0.5;
+                let radius = ((hi - lo).length() * 0.5).clamp(1.5, 16.0);
+                let mut side = avg_n.cross(Vec3::Z);
+                if side.length_squared() < 1e-4 {
+                    side = Vec3::X;
+                }
+                side = side.normalize();
+                let dir_v = if avg_n.z.abs() > 0.85 {
+                    Vec3::new(0.45, -0.75, avg_n.z.signum() * 0.55).normalize()
+                } else {
+                    (avg_n * 0.85 + side * 0.40 + Vec3::Z * 0.18).normalize()
+                };
+                for (tag, sign) in [("a", 1.0f32), ("b", -1.0f32)] {
+                    let dv = Vec3::new(dir_v.x * sign, dir_v.y * sign, dir_v.z.abs().max(0.14)).normalize();
+                    let cam = look_at(center + dv * (radius * dist_mult), center);
+                    sc.set_modern(&device, &queue, &mut renderer, true);
+                    sc.set_updated_models(&device, &queue, &mut renderer, true);
+                    renderer.cancel_era_transition();
+                    sc.update_characters(&device, &queue, 0.0, &cam, false);
+                    let mut u = super::super::CameraUniform {
+                        view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                        eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                        time: [2.4, 1.0, 0.0, 0.0],
+                        fog_color: [0.0; 4],
+                        fog: [0.0; 4],
+                        background: [0.22, 0.28, 0.38, 1.0],
+                        clip: [0.0; 4],
+                        wind: super::super::wind::WindUniform::CALM,
+                        water_boxes: [[0.0; 4]; 4],
+                        water_zs: [-1.0e9; 4],
+                        water_mask_rect: [0.0; 4],
+                    };
+                    u.set_fog(sc.fog_at(cam.position));
+                    let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    let pre = renderer.draw(&device, &queue, &mut enc, &view, size, &sc, &u, &wi, super::super::post::PostOverrides::default());
+                    queue.submit(pre.into_iter().chain([enc.finish()]));
+                    let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+                    crate::capture::save_png(&device, &queue, &tex, &out_dir.join(format!("{out_stem}_{tag}.png"))).expect("save w5 lvl shot");
+                }
+            }
+        }
+
+        // Targeted live Vulkan verification shots for Wave 5 feedback fixes (padvis socket, con_porte Gothic arch,
+        // mount_50 intact snowman with AI init ticks, and Sea_10 1-layer bare-chrome modern vs classic comparison).
+        if std::env::var_os("WAVE5_FIX_SHOTS").is_some() {
+            let render_lvl_shot = |renderer: &mut super::super::Renderer, sc: &mut super::super::LevelScene, eye: Vec3, tgt: Vec3, modern_mode: bool, updated: bool, fname: &str| {
+                let cam = look_at(eye, tgt);
+                sc.set_modern(&device, &queue, renderer, modern_mode);
+                sc.set_updated_models(&device, &queue, renderer, updated);
+                renderer.cancel_era_transition();
+                sc.update_characters(&device, &queue, 0.0, &cam, false);
+                let mut u = super::super::CameraUniform {
+                    view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [2.4, 1.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.22, 0.28, 0.38, 1.0],
+                    clip: [0.0; 4],
+                    wind: super::super::wind::WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                u.set_fog(sc.fog_at(cam.position));
+                let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(&device, &queue, &mut enc, &view, size, sc, &u, &wi, super::super::post::PostOverrides::default());
+                queue.submit(pre.into_iter().chain([enc.finish()]));
+                let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+                crate::capture::save_png(&device, &queue, &tex, &out_dir.join(fname)).expect("save w5fix shot");
+            };
+
+            // 1. intro_20: con_padvis socket cup close-up + con_porte pointed Gothic portal close-up
+            {
+                let lvl = r3_data::level::Level::load(&dir, "intro_20").expect("intro_20");
+                let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");
+                let ldata = LevelSceneData::build(&lvl, &geo, &modern, &mut lookup);
+                let mut padvis_box: Option<(Vec3, Vec3)> = None;
+                let mut porte_box: Option<(Vec3, Vec3, Vec3)> = None;
+                for d in &ldata.draws {
+                    if d.initially_hidden { continue; }
+                    let m = &ldata.materials[d.material];
+                    let p0 = m.layers.first().and_then(|l| ldata.textures.get(l.texture)).map(|t| t.path.to_ascii_lowercase()).unwrap_or_default();
+                    let lo = Vec3::from(d.lo);
+                    let hi = Vec3::from(d.hi);
+                    if p0.contains("con_padvis") && padvis_box.is_none() {
+                        padvis_box = Some((lo, hi));
+                    }
+                    if p0.ends_with("con_porte.gf") && (hi - lo).length() < 35.0 && porte_box.is_none() {
+                        let vr = d.modern_vertices.as_ref().unwrap_or(&d.vertices);
+                        let mut nsum = Vec3::ZERO;
+                        for v in &ldata.vertices[vr.start as usize..vr.end as usize] {
+                            nsum += Vec3::from(v.normal);
+                        }
+                        porte_box = Some((lo, hi, nsum.normalize_or(Vec3::Y)));
+                    }
+                }
+                let mut sc = super::super::LevelScene::upload(&device, &queue, &mut renderer, ldata);
+                sc.set_character_ai(false);
+                if let Some((lo, hi)) = padvis_box {
+                    let c = (lo + hi) * 0.5;
+                    let cup = Vec3::new(c.x, c.y, lo.z + 0.55);
+                    render_lvl_shot(&mut renderer, &mut sc, cup + Vec3::new(2.2, -2.2, 2.8), cup, true, true, "w5fix_intro20_padvis_socket_a.png");
+                    render_lvl_shot(&mut renderer, &mut sc, cup + Vec3::new(-2.0, 2.4, 2.4), cup, true, true, "w5fix_intro20_padvis_socket_b.png");
+                }
+                if let Some((lo, hi, avg_n)) = porte_box {
+                    let c = (lo + hi) * 0.5;
+                    let r = ((hi - lo).length() * 0.5).clamp(4.0, 14.0);
+                    let side = avg_n.cross(Vec3::Z).normalize_or(Vec3::X);
+                    let dv_a = (avg_n * 0.85 + side * 0.40 + Vec3::Z * 0.18).normalize();
+                    let dv_b = (avg_n * 0.85 - side * 0.45 + Vec3::Z * 0.10).normalize();
+                    render_lvl_shot(&mut renderer, &mut sc, c + dv_a * (r * 1.25), c, true, true, "w5fix_intro20_conporte_a.png");
+                    render_lvl_shot(&mut renderer, &mut sc, c + dv_b * (r * 1.25), c, true, true, "w5fix_intro20_conporte_b.png");
+                }
+            }
+
+            // 2. mount_50: sniper snowman with real `r3_sim::World` attached + AI init ticks
+            //    (so destroyed SPO stages n353/n356 hide exactly as in live gameplay!)
+            {
+                let lvl = r3_data::level::Level::load(&dir, "mount_50").expect("mount_50");
+                let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");
+                let sectors = r3_data::level::sector::Sector::read_all(&lvl.memory, &lvl.scene).unwrap();
+                let chars = r3_data::level::character::Characters::read(&lvl).unwrap();
+                let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&lvl).unwrap());
+                let world = r3_sim::World::new(&lvl, ai, &chars);
+                let mut ldata = LevelSceneData::build(&lvl, &geo, &modern, &mut lookup);
+                ldata.environment = super::super::environment::Environment::new(&sectors);
+                ldata.lights = super::super::lights::LevelLights::new_with_flames_and_lamps(&sectors, &ldata.flames, &ldata.hanging_lamps);
+                ldata.characters = super::super::characters::CharacterSceneData::build(&lvl, chars, &mut ldata, &modern, &mut lookup);
+                ldata.world = Some(world);
+                let mut sc = super::super::LevelScene::upload(&device, &queue, &mut renderer, ldata);
+                sc.set_character_ai(true);
+                let tgt = Vec3::new(-9.7, 49.2, 89.2);
+                let eye = tgt + Vec3::new(-5.8, -5.6, 2.4);
+                let cam = look_at(eye, tgt);
+                for _ in 0..8 {
+                    sc.update_characters(&device, &queue, 1.0 / 60.0, &cam, false);
+                }
+                sc.set_character_ai(false);
+                render_lvl_shot(&mut renderer, &mut sc, eye, tgt, true, true, "w5fix_mount50_snowman_modern.png");
+                render_lvl_shot(&mut renderer, &mut sc, eye, tgt, true, false, "w5fix_mount50_snowman_orig.png");
+                render_lvl_shot(&mut renderer, &mut sc, tgt + Vec3::new(5.6, -5.2, 1.8), tgt, true, true, "w5fix_mount50_snowman_side.png");
+            }
+
+            // 3. Sea_10: actual Wave 5 1-layer bare-chrome fixture on main ship (`node=57 p8`: cc[0] (-9.0,-15.0,89.0))
+            //    + classic vs modern side-by-side!
+            {
+                let lvl = r3_data::level::Level::load(&dir, "Sea_10").expect("Sea_10");
+                let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");
+                let ldata = LevelSceneData::build(&lvl, &geo, &modern, &mut lookup);
+                let mut sc = super::super::LevelScene::upload(&device, &queue, &mut renderer, ldata);
+                sc.set_character_ai(false);
+                let cap = Vec3::new(-9.0, -15.0, 89.2);
+                let eye_cap = cap + Vec3::new(-4.8, -4.5, 2.8);
+                render_lvl_shot(&mut renderer, &mut sc, eye_cap, cap, true, true, "w5fix_sea10_chrome1l_modern.png");
+                render_lvl_shot(&mut renderer, &mut sc, eye_cap, cap, false, false, "w5fix_sea10_chrome1l_classic.png");
+            }
+        }
+
+        // Targeted live Vulkan action views for Wave 3/4 static & SPO setpieces!
+        if std::env::var_os("WAVE4_SHOTS").is_some() {
+            let w4_targets: &[(&str, &str, &str, f32)] = &[
+                ("Knaar_10", "kna_door03", "w4_lvl_knaar10_portcullis", 1.35),
+                ("Knaar_70", "dead_head", "w4_lvl_knaar70_skull_brazier", 1.25),
+                ("Knaar_10", "kna_eggbox", "w4_lvl_knaar10_eggbox", 1.45),
+                ("Swamp_50", "raz_chair", "w4_lvl_swamp50_chair", 1.25),
+                ("Swamp_50", "raz_clock2", "w4_lvl_swamp50_clock", 1.30),
+                ("Swamp_50", "mar_baril", "w4_lvl_swamp50_barrel", 1.25),
+                ("commando", "wood_varap", "w4_lvl_commando_vines", 0.55),
+                ("intro_20", "con_varap", "w4_lvl_intro20_concile", 0.65),
+            ];
+            for &(lvl_name, tex_sub, out_stem, dist_mult) in w4_targets {
+                let lvl = r3_data::level::Level::load(&dir, lvl_name).expect(lvl_name);
+                let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");
+                let ldata = LevelSceneData::build(&lvl, &geo, &modern, &mut lookup);
+                let mut best: Option<(Vec3, Vec3, Vec3, usize)> = None;
+                let sub_lc = tex_sub.to_ascii_lowercase();
+                for d in &ldata.draws {
+                    if d.initially_hidden {
+                        continue;
+                    }
+                    let mat = &ldata.materials[d.material];
+                    let hits = mat.layers.iter().any(|l| {
+                        ldata.textures.get(l.texture).is_some_and(|t| t.path.to_ascii_lowercase().contains(&sub_lc))
+                    });
+                    if !hits {
+                        continue;
+                    }
+                    let mod_t = d.modern_vertices.as_ref().map(|r| (r.end - r.start) as usize / 3).unwrap_or(0);
+                    if mod_t == 0 {
+                        continue;
+                    }
+                    let ext = Vec3::from(d.hi) - Vec3::from(d.lo);
+                    // Prefer compact standalone hero draws over giant room chunks
+                    let score = if ext.length() < 35.0 { mod_t + 100_000 } else { mod_t };
+                    if best.as_ref().is_none_or(|b| score > b.3) {
+                        let lo = Vec3::from(d.lo);
+                        let hi = Vec3::from(d.hi);
+                        let mut nsum = Vec3::ZERO;
+                        for v in &ldata.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                            nsum += Vec3::from(v.normal);
+                        }
+                        best = Some((lo, hi, nsum.normalize_or(Vec3::Y), score));
+                    }
+                }
+                let Some((lo, hi, avg_n, _)) = best else { continue };
+                let mut sc = super::super::LevelScene::upload(&device, &queue, &mut renderer, ldata);
+                sc.set_character_ai(false);
+                let center = (lo + hi) * 0.5;
+                let radius = ((hi - lo).length() * 0.5).clamp(1.5, 14.0);
+                let mut side = avg_n.cross(Vec3::Z);
+                if side.length_squared() < 1e-4 {
+                    side = Vec3::X;
+                }
+                side = side.normalize();
+                let dir_v = if avg_n.z.abs() > 0.85 {
+                    Vec3::new(0.45, -0.75, avg_n.z.signum() * 0.55).normalize()
+                } else {
+                    (avg_n * 0.85 + side * 0.40 + Vec3::Z * 0.18).normalize()
+                };
+                for (tag, sign) in [("a", 1.0f32), ("b", -1.0f32)] {
+                    let dv = Vec3::new(dir_v.x * sign, dir_v.y * sign, dir_v.z.abs().max(0.12)).normalize();
+                    let cam = look_at(center + dv * (radius * dist_mult), center);
+                    sc.set_modern(&device, &queue, &mut renderer, true);
+                    sc.set_updated_models(&device, &queue, &mut renderer, true);
+                    renderer.cancel_era_transition();
+                    sc.update_characters(&device, &queue, 0.0, &cam, false);
+                    let mut u = super::super::CameraUniform {
+                        view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                        eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                        time: [2.4, 1.0, 0.0, 0.0],
+                        fog_color: [0.0; 4],
+                        fog: [0.0; 4],
+                        background: [0.22, 0.28, 0.38, 1.0],
+                        clip: [0.0; 4],
+                        wind: super::super::wind::WindUniform::CALM,
+                        water_boxes: [[0.0; 4]; 4],
+                        water_zs: [-1.0e9; 4],
+                        water_mask_rect: [0.0; 4],
+                    };
+                    u.set_fog(sc.fog_at(cam.position));
+                    let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    let pre = renderer.draw(&device, &queue, &mut enc, &view, size, &sc, &u, &wi, super::super::post::PostOverrides::default());
+                    queue.submit(pre.into_iter().chain([enc.finish()]));
+                    let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+                    crate::capture::save_png(&device, &queue, &tex, &out_dir.join(format!("{out_stem}_{tag}.png"))).expect("save w4 lvl shot");
+                }
+            }
+        }
+
+        // Targeted live Vulkan action views for Wave 3 breakable doors, Knaaren skulls/doors, & Teensie Highway laser planks!
+        if std::env::var_os("SK8_REWORK_SHOTS").is_some() {
+            // 1. Breakable doors (`moor_60` & `wood_11`) + Knaaren skulls (`Knaar_70`) + Bone Doors (`Knaar_10`)
+            let w3_targets: &[(&str, &str, &str, f32)] = &[
+                ("moor_60", "obj_breakable", "w3_lvl_moor60_breakdoor", 1.35),
+                ("wood_11", "obj_breakable", "w3_lvl_wood11_breakdoor", 1.35),
+                ("Knaar_70", "dead_head", "w3_lvl_knaar70_skull", 1.15),
+                ("Knaar_10", "kna_door03", "w3_lvl_knaar10_bonedoor", 1.35),
+                ("Knaar_10", "kna_varap", "w3p_lvl_knaar10_teeth", 0.55),
+                ("Knaar_30", "kna_varap", "w3p_lvl_knaar30_teeth", 0.85),
+            ];
+            for &(lvl_name, tex_sub, out_stem, dist_mult) in w3_targets {
+                let lvl = r3_data::level::Level::load(&dir, lvl_name).expect(lvl_name);
+                let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");
+                let ldata = LevelSceneData::build(&lvl, &geo, &modern, &mut lookup);
+                let mut best: Option<(Vec3, Vec3, Vec3, usize)> = None;
+                let sub_lc = tex_sub.to_ascii_lowercase();
+                for d in &ldata.draws {
+                    if d.initially_hidden {
+                        continue;
+                    }
+                    let mat = &ldata.materials[d.material];
+                    let hits = mat.layers.iter().any(|l| {
+                        ldata.textures.get(l.texture).is_some_and(|t| t.path.to_ascii_lowercase().contains(&sub_lc))
+                    });
+                    if !hits {
+                        continue;
+                    }
+                    let mod_t = d.modern_vertices.as_ref().map(|r| (r.end - r.start) as usize / 3).unwrap_or((d.vertices.end - d.vertices.start) as usize / 3);
+                    if best.as_ref().is_none_or(|b| mod_t > b.3) {
+                        let lo = Vec3::from(d.lo);
+                        let hi = Vec3::from(d.hi);
+                        let mut nsum = Vec3::ZERO;
+                        for v in &ldata.vertices[d.vertices.start as usize..d.vertices.end as usize] {
+                            nsum += Vec3::from(v.normal);
+                        }
+                        best = Some((lo, hi, nsum.normalize_or(Vec3::Y), mod_t));
+                    }
+                }
+                let Some((lo, hi, avg_n, _)) = best else { continue };
+                let mut sc = super::super::LevelScene::upload(&device, &queue, &mut renderer, ldata);
+                sc.set_character_ai(false);
+                let center = (lo + hi) * 0.5;
+                let radius = ((hi - lo).length() * 0.5).clamp(1.2, 12.0);
+                let mut side = avg_n.cross(Vec3::Z);
+                if side.length_squared() < 1e-4 {
+                    side = Vec3::X;
+                }
+                side = side.normalize();
+                let dir_v = (avg_n * 0.85 + side * 0.40 + Vec3::Z * 0.18).normalize();
+                for (tag, sign) in [("a", 1.0f32), ("b", -1.0f32)] {
+                    let dv = Vec3::new(dir_v.x * sign, dir_v.y * sign, dir_v.z.abs().max(0.15)).normalize();
+                    let cam = look_at(center + dv * (radius * dist_mult), center);
+                    sc.set_modern(&device, &queue, &mut renderer, true);
+                    sc.set_updated_models(&device, &queue, &mut renderer, true);
+                    renderer.cancel_era_transition();
+                    sc.update_characters(&device, &queue, 0.0, &cam, false);
+                    let mut u = super::super::CameraUniform {
+                        view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                        eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                        time: [2.4, 1.0, 0.0, 0.0],
+                        fog_color: [0.0; 4],
+                        fog: [0.0; 4],
+                        background: [0.22, 0.28, 0.38, 1.0],
+                        clip: [0.0; 4],
+                        wind: super::super::wind::WindUniform::CALM,
+                        water_boxes: [[0.0; 4]; 4],
+                        water_zs: [-1.0e9; 4],
+                        water_mask_rect: [0.0; 4],
+                    };
+                    u.set_fog(sc.fog_at(cam.position));
+                    let wi = super::super::water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                    let mut enc = device.create_command_encoder(&Default::default());
+                    let pre = renderer.draw(&device, &queue, &mut enc, &view, size, &sc, &u, &wi, super::super::post::PostOverrides::default());
+                    queue.submit(pre.into_iter().chain([enc.finish()]));
+                    let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+                    crate::capture::save_png(&device, &queue, &tex, &out_dir.join(format!("{out_stem}_{tag}.png"))).expect("save w3 lvl shot");
+                }
+            }
         }
     }
 

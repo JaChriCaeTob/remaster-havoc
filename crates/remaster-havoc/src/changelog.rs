@@ -48,6 +48,42 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.16.0",
+        title: "World Prop & Architecture Remaster (Waves 1–5 + Giant Veined Mushrooms), 4-Layer QC & RecompLauncher Achievements",
+        date: "2027-01-01",
+        summary: "Massive 5-wave AAA Cycles PBR prop, architecture, boss & shader remaster across all 61 levels plus sculpted giant veined mushrooms, a 4-layer automated QC & F10 replay pipeline, RecompLauncher achievements, −70% mesh footprint optimization, and mount_50/Photo-Mode fixes.",
+        highlights: &[
+            "Waves 1–5 & Giant Veined Mushrooms: Hundreds of upgraded 3D props, braided ropes/nets/chains, breakable doors, 3D Knaaren teeth walls, Céloche submarine boss, refractive Teensie Highway laser tracks, Razoff mansion & Fairy Council architecture, breakable snowmen, Forest Teensie wizard hats, and sculpted coral-veined mushrooms with radial gills.",
+            "4-Layer QC & F10 Gameplay Replays: Press F10 mid-level (or pass --record) to capture deterministic .r3rec clips and verify all 61 levels across sim, Vulkan GPU perf, visual diff, and headless replays.",
+            "Mesh Optimization & Bug Fixes: Cut new mesh binary footprint by 70.3% and instanced tris by 33.2%, fixed RecompLauncher achievement triggers, hid stray mount_50 snowman rubble stages, and fixed a Photo-Mode crash on snow.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Waves 1–5 World Prop, Architecture & Shader Remaster: Cycles OptiX baked PBR 3D replacements across all 61 levels covering braided ropes/nets/chains, Factory railings, Temple filigree, Raykart, Plum Machine, refractive titanium/gold Teensie Highway laser tracks, grunge breakable doors, 3D Knaaren climbable teeth walls, Céloche boss & turret, Razoff mansion furnishings, Knaaren portcullis/braziers/eggboxes, Fairy Council Gothic portals & obsidian-sealed sockets, Forest Teensie velvet wizard hats, bare-chrome naval shaders, boss arena VFX, and Steep POM architectural reliefs.",
+                    "Giant Veined Mushrooms (render/giant_veined_mushroom.rs): Sculpted 6-lobed coral-magenta veined mushroom caps with wavy radial underside gills, fluted olive-to-plum stalks, top mini-shroom buds, base root nodules, and water-lily triple-sprout cushions across intro_15, intro_10, menumap, crush, Wood_10, ten_map, and commando.",
+                    "4-Layer Automated QC & Deterministic Replay Pipeline (src/qc/, src/replay.rs, tools/qc_sweep.py, docs/QC.md): Headless 61-level simulation & Vulkan GPU regression baselines plus live F10 / --record .r3rec gameplay clip capture and --replay verification.",
+                    "RecompLauncher Achievements Integration (achievements.json, src/achievements.rs): Published full achievement manifest and fixed gem-tier and five-suit unlock tracking.",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Improved,
+                items: &[
+                    "Waves 1–5 Mesh Optimization: Normal/UV-preserving decimation and lossless 4-decimal compaction across all 119 new OBJ assets, cutting unique triangles by 27.2%, instanced triangles by 33.2%, and embedded OBJ footprint by 70.3% (23.61 MB -> 7.01 MB).",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "mount_50 Snowmen Rubble Visibility (r3-sim/src/world.rs): Initialized deactivated stage-2 snowman rubble SPOs I4, I6, and I11 as hidden at level start so spare hats and planks never sit beside intact snowmen before being punched.",
+                    "Photo-Mode Snow Crash (render/level.rs): Replaced player_info.unwrap() in deform_stamps() with a safe fallback to actor facing so entering Free-Cam/Photo Mode while standing on snow never panics.",
+                    "Swamp_50 Spawn & Camera Polish (r3-sim/src/world.rs, r3-sim/src/camera.rs): Fixed Rayman starting partially sunk at Swamp_50 entrance and tightened camera grounding.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.15.1",
         title: "macOS .app Zip Packaging for RecompLauncher & Linux AppImage CI Hardening",
         date: "2026-12-30",

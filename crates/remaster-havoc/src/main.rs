@@ -22,7 +22,9 @@ mod launcher;
 mod logging;
 mod modern;
 mod play;
+mod qc;
 mod render;
+mod replay;
 mod rework;
 mod rework_mesh;
 mod save;
@@ -362,6 +364,20 @@ impl App {
                 "--play" | "--play-here" => match &mut view {
                     Some(v) => v.request_play(arg == "--play-here"),
                     None => log::warn!("{arg} goes after --view"),
+                },
+                // after `--view`: start playing and record inputs/milestones to a `.r3rec` clip
+                "--record" => {
+                    let path = args
+                        .next()
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|| replay::ReplayRecorder::default_clip_path("clip"));
+                    match &mut view {
+                        Some(v) => {
+                            v.request_play(false);
+                            v.request_record(path);
+                        }
+                        None => log::warn!("--record goes after --view"),
+                    }
                 },
                 // after `--view`: open directly in interactive Photo Mode (`F2`)
                 "--photo-mode" => match &mut view {
@@ -1648,6 +1664,9 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 self.menu.stop_gallery_playback();
                 self.menu_video = None;
+                if let Some(v) = self.view.as_mut() {
+                    v.flush_recording();
+                }
                 if let Some((slot, state)) = self.view.as_mut().and_then(|v| v.flush_campaign_save()) {
                     self.saves.save_slot(slot, state);
                 }
@@ -1805,6 +1824,150 @@ fn main() {
             }
             Err(e) => {
                 eprintln!("export-meshes failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    // Headless QC suite: `--qc [all|lvl1,lvl2]`, `--qc-sim [...]`, `--qc-gpu [...]`.
+    if let Some((qc_pos, qc_mode)) = raw_args.iter().enumerate().find_map(|(i, a)| match a.as_str() {
+        "--qc" => Some((i, (true, true))),
+        "--qc-sim" => Some((i, (true, false))),
+        "--qc-gpu" => Some((i, (false, true))),
+        _ => None,
+    }) {
+        let mut opts = qc::QcOptions::default();
+        opts.run_sim = qc_mode.0;
+        opts.run_gpu = qc_mode.1;
+        if let Some(spec) = raw_args.get(qc_pos + 1).filter(|s| !s.starts_with('-')) {
+            opts.levels_spec = spec.clone();
+        }
+        if let Some(dir) = raw_args.iter().position(|a| a == "--qc-out").and_then(|i| raw_args.get(i + 1)) {
+            opts.out_dir = std::path::PathBuf::from(dir);
+        }
+        if let Some(ticks) = raw_args
+            .iter()
+            .position(|a| a == "--qc-ticks")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+        {
+            opts.sim_ticks = ticks;
+        }
+        if let Some(frames) = raw_args
+            .iter()
+            .position(|a| a == "--qc-frames")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| s.parse().ok())
+        {
+            opts.gpu_frames = frames;
+        }
+        if let Some(size) = raw_args
+            .iter()
+            .position(|a| a == "--size")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        {
+            opts.size = size;
+        }
+        opts.capture_classic = raw_args.iter().any(|a| a == "--qc-classic");
+        if let Some(dlss) = raw_args
+            .iter()
+            .position(|a| a == "--dlss")
+            .and_then(|i| raw_args.get(i + 1))
+            .and_then(|s| settings::DlssMode::from_cli(s))
+        {
+            opts.dlss_mode = dlss;
+        }
+        if let Some(rdir) = raw_args.iter().position(|a| a == "--qc-replays").and_then(|i| raw_args.get(i + 1)) {
+            opts.replays_dir = Some(std::path::PathBuf::from(rdir));
+        }
+
+        let cli_game_dir = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]);
+        let guessed_game_dir = if cli_game_dir.is_none() { r3_data::install::guess() } else { None };
+        let hint = cli_game_dir.clone().or_else(|| guessed_game_dir.clone());
+        let mut settings = Settings::load_with_game_dir_hint(hint.as_deref());
+        if let Some(p) = cli_game_dir {
+            settings.game_dir = Some(p);
+        }
+        if settings.game_dir.is_none() {
+            settings.game_dir = guessed_game_dir.or_else(r3_data::install::guess);
+        }
+        let data = match open_data(&settings) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("qc failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        match qc::run(&settings, &data, &opts) {
+            Ok(report) => {
+                if report.summary.failed > 0 || report.summary.replays_failed > 0 {
+                    std::process::exit(2);
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("qc failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    // Headless deterministic gameplay replay runner: `--replay <file_or_dir>`.
+    if let Some(pos) = raw_args.iter().position(|a| a == "--replay") {
+        let target = raw_args
+            .get(pos + 1)
+            .filter(|s| !s.starts_with('-'))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("qc/replays"));
+        let cli_game_dir = launcher::extract_path_arg(&raw_args, &["--game-dir", "--game"]);
+        let guessed_game_dir = if cli_game_dir.is_none() { r3_data::install::guess() } else { None };
+        let hint = cli_game_dir.clone().or_else(|| guessed_game_dir.clone());
+        let mut settings = Settings::load_with_game_dir_hint(hint.as_deref());
+        if let Some(p) = cli_game_dir {
+            settings.game_dir = Some(p);
+        }
+        if settings.game_dir.is_none() {
+            settings.game_dir = guessed_game_dir.or_else(r3_data::install::guess);
+        }
+        let data = match open_data(&settings) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("replay failed: {e}");
+                std::process::exit(1);
+            }
+        };
+        match replay::run_replay_path(&data, &target) {
+            Ok(reports) => {
+                let mut any_failed = false;
+                for r in &reports {
+                    let tag = if r.passed { "PASS" } else { "FAIL" };
+                    println!(
+                        "[replay] {:4} | {:12} | {} ({} frames, {:.1} ms, {}/{} assertions)",
+                        tag,
+                        r.level,
+                        r.clip_path,
+                        r.frames_run,
+                        r.elapsed_ms,
+                        r.assertions_passed,
+                        r.assertions_passed + r.assertions_failed,
+                    );
+                    for f in &r.failures {
+                        eprintln!("  FAIL: {f}");
+                    }
+                    for n in &r.notes {
+                        println!("  note: {n}");
+                    }
+                    if !r.passed {
+                        any_failed = true;
+                    }
+                }
+                if any_failed {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("replay failed: {e}");
                 std::process::exit(1);
             }
         }

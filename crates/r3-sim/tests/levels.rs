@@ -1883,13 +1883,21 @@ fn swamp_50_arrival_completes_and_restores_player_control() {
     let ray = world.main_actor.expect("Rayman");
     let start_pos = world.actors[ray].position();
 
+    let mut min_z = start_pos.z;
     for _ in 0..1200 {
         world.step(1.0 / 60.0);
+        min_z = min_z.min(world.actors[ray].position().z);
         if !world.cinemascope && (world.actors[ray].custom_bits & (1u64 << 28)) == 0 && world.clock.time_ms > 500 {
             break;
         }
     }
     let end_pos = world.actors[ray].position();
+    assert!(
+        min_z >= start_pos.z - 0.05,
+        "Swamp_50 Rayman must stay on top of the entrance corridor floor during arrival instead of sinking underground (start_z={:.3}, min_z={min_z:.3}, end_z={:.3})",
+        start_pos.z,
+        end_pos.z,
+    );
     assert!(
         !world.cinemascope,
         "Swamp_50 arrival cutscene must finish and clear cinemascope (ray={} pos={end_pos:.2}, cines={:?}, de={:?}, oda={:?})",
@@ -1922,6 +1930,26 @@ fn swamp_50_arrival_completes_and_restores_player_control() {
     assert!(
         after_door.y < -19.0,
         "Rayman must step cleanly over the Swamp_50 stained-glass doorway lip into the barrel room (ended at {after_door:.2})"
+    );
+
+    // Regression: `mount_4x` also starts in a collisionless entrance tunnel during
+    // `ODA_GenArrival` (`rule[66]`), where Rayman previously sank -0.81u beneath
+    // the snow floor before `rule[61]` pulled him back up.
+    let m4_level = Level::load(&dir, "mount_4x").expect("load mount_4x");
+    let m4_ai = std::sync::Arc::new(Ai::read(&m4_level).expect("mount_4x ai"));
+    let m4_chars = Characters::read(&m4_level).expect("mount_4x chars");
+    let mut m4_world = World::new(&m4_level, m4_ai, &m4_chars);
+    let m4_ray = m4_world.main_actor.expect("mount_4x Rayman");
+    m4_world.step(1.0 / 60.0);
+    let m4_arrival_z = m4_world.actors[m4_ray].position().z;
+    let mut m4_min_z = m4_arrival_z;
+    for _ in 0..80 {
+        m4_world.step(1.0 / 60.0);
+        m4_min_z = m4_min_z.min(m4_world.actors[m4_ray].position().z);
+    }
+    assert!(
+        m4_min_z >= m4_arrival_z - 0.05,
+        "mount_4x Rayman must not sink beneath the entrance tunnel floor during arrival (arrival_z={m4_arrival_z:.3}, min_z={m4_min_z:.3})"
     );
 }
 
@@ -5387,6 +5415,27 @@ fn mount_50_snowmen_break_on_charged_fist_and_oob_bonus_and_can_are_hidden() {
     }
     assert!(w.actors[sn1].active && w.actors[sn1].visible(), "snowman I1 starts active & visible");
     assert!(!w.actors[sn2].active, "snowman stage 2 (I2) starts inactive");
+    // Every breakable snowman's damaged/rubble `SuperObject_1` (`I1`, `I2`, `I4`, `I6`, `I11`, `I13`, `I15`)
+    // must be hidden at start so no spare hats/planks sit beside or inside intact snowmen.
+    for name in [
+        "PSY_NIK_mSpoBreakable_I1",
+        "PSY_NIK_mSpoBreakable_I2",
+        "PSY_NIK_mSpoBreakable_I4",
+        "PSY_NIK_mSpoBreakable_I6",
+        "PSY_NIK_mSpoBreakable_I11",
+        "PSY_NIK_mSpoBreakable_I13",
+        "PSY_NIK_mSpoBreakable_I15",
+    ] {
+        let a = w.find(name).unwrap_or_else(|| panic!("missing {name}"));
+        let s1 = w.actors[a]
+            .mind
+            .as_ref()
+            .and_then(|m| m.vars.get(1))
+            .and_then(|v| v.ptr())
+            .unwrap_or_else(|| panic!("{name} SuperObject_1"));
+        let spo = w.spos.iter().find(|s| s.at == s1).unwrap_or_else(|| panic!("{name} spo"));
+        assert!(!spo.visible(), "{name} damaged/rubble SPO (node {}) must start hidden", spo.node);
+    }
 
     let shoot_key = w.controls.key_for("Key_Tirer").or_else(|| w.controls.key_for("Action_Tirer")).unwrap();
     let strafe_key = w.controls.key_for("Key_Strafe").expect("Key_Strafe");
@@ -7626,6 +7675,68 @@ fn knaar_30_wall_mouth_flamethrowers_shoot_horizontally_out_of_mouths_along_sigh
             );
         }
     }
+}
+
+#[test]
+fn ship_map_parks_rayman_keeps_scripted_intro_camera_and_hands_off_to_shuttle() {
+    let Some(dir) = data() else { return };
+    let level = Level::load(&dir, "ship_map").unwrap();
+    let ai = Arc::new(Ai::read(&level).unwrap());
+    let chars = Characters::read(&level).unwrap();
+    let mut w = World::new(&level, ai, &chars);
+
+    let ray = w.find("Rayman").expect("Rayman in ship_map");
+    let shuttle = w.find("FHF_Mic_mFabShuttle").expect("FHF_Mic_mFabShuttle in ship_map");
+    let shuttle_pos = w.actors[shuttle].position();
+
+    // Rayman is never playable in `ship_map` ("Special Invaders"): he must start parked
+    // & frozen so he never plummets into the void during `DS1_ZHT_BonusInterface_I1`'s
+    // 4.9s intro camera flyby before `FHF_Mic_mFabShuttle.rule[0]` calls `SetMainActor(Me)`.
+    assert!(w.actors[ray].is_parked_hidden(), "Rayman must start parked hidden in ship_map");
+    assert!(!w.actors[ray].visible(), "Rayman must start invisible in ship_map");
+    assert!(!w.dynamics_enabled(ray), "Rayman dynamics must start disabled in ship_map");
+
+    for tick in 0..330 {
+        w.step(1.0 / 60.0);
+        let rpos = w.actors[ray].position();
+        assert!(
+            rpos.z > -30.0,
+            "Rayman must never drop into the void in ship_map (tick={tick}, pos={rpos:?})"
+        );
+        if (3..=285).contains(&tick) {
+            assert!(
+                w.is_camera_scripted(),
+                "ZHT_BonusInterface intro flyby must drive scripted camera (tick={tick})"
+            );
+            assert!(
+                !w.is_cutscene_skippable(),
+                "ZHT_BonusInterface intro flyby must not trigger cutscene skip (tick={tick})"
+            );
+            let (_, cam_tgt, _) = w.camera_view().expect("intro camera view");
+            assert!(
+                cam_tgt.distance(shuttle_pos) < 12.0,
+                "intro camera target must stay on shuttle instead of yanking toward Rayman (tick={tick}, tgt={cam_tgt:?}, shuttle={shuttle_pos:?})"
+            );
+        }
+    }
+
+    assert_eq!(
+        w.main_actor,
+        Some(shuttle),
+        "FHF_Mic_mFabShuttle must take over as main_actor after intro flyby"
+    );
+    assert!(w.actors[ray].is_parked_hidden(), "Rayman must remain parked hidden after handoff");
+    assert!(
+        w.actors[ray].position().distance(shuttle_pos) < 0.5,
+        "Mic_mFabShuttle.rule[1] must snap hidden Rayman onto shuttle for checkpoint tracking"
+    );
+    assert!(w.is_camera_scripted(), "shuttle chase camera must remain scripted");
+    assert!(!w.is_cutscene_skippable(), "playable shuttle must not offer cutscene skip");
+    let (cam_pos, _, _) = w.camera_view().expect("shuttle chase camera view");
+    assert!(
+        cam_pos.distance(shuttle_pos) < 12.0,
+        "shuttle chase camera must sit behind the shuttle in the launch bay (cam={cam_pos:?}, shuttle={shuttle_pos:?})"
+    );
 }
 
 

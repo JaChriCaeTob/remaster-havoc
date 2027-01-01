@@ -1120,6 +1120,32 @@ impl World {
                 a.active = false;
                 a.spo_flags |= Spo::INVISIBLE;
             }
+            // `LevelMount_50.rule[0]` hides the shattered rubble `SuperObject_1` of
+            // deactivated stage-2 snowmen `I2`, `I13`, and `I15`, but omitted the
+            // matching `SPO_ChangeFlag` calls for `I4` (`n233`), `I6` (`n357`), and
+            // `I11` (`n242`). Because those three actors are deactivated on tick 1
+            // before their own `NIK_mSpoBreakable.rule[0]` runs, their broken-rubble
+            // hats/planks sit visible beside intact snowmen (then vanish on punch 1
+            // and reappear on punch 2). Hide their `SuperObject_1` at init too.
+            let rubble_ptrs: Vec<Ptr> = world
+                .actors
+                .iter()
+                .filter(|a| {
+                    matches!(
+                        a.name.as_str(),
+                        "PSY_NIK_mSpoBreakable_I4"
+                            | "PSY_NIK_mSpoBreakable_I6"
+                            | "PSY_NIK_mSpoBreakable_I11"
+                    )
+                })
+                .filter_map(|a| a.mind.as_ref()?.vars.get(1)?.ptr())
+                .collect();
+            for ptr in rubble_ptrs {
+                if let Some(&si) = world.spo_by_at.get(&ptr) {
+                    world.spos[si].flags |= Spo::NO_COLLISION | Spo::INVISIBLE;
+                    world.spos[si].version = world.spos[si].version.wrapping_add(1);
+                }
+            }
         }
         // `Tower_40` Xowar secret room: `YAM_mBestXowar_I1` ships with a translation-only
         // identity matrix (`sighting = -Y`), running sideways straight into the stone wall
@@ -1136,6 +1162,26 @@ impl World {
                 m.w_axis = Vec3::new(p.x, -94.64, p.z).extend(1.0);
                 a.transform = m;
                 a.prev_transform = m;
+            }
+        }
+        // `ship_map` ("Special Invaders"): Rayman is never playable — Ubisoft's
+        // `FHF_Mic_mFabShuttle.rule[0]` hides/freezes `MainActor` (`NO_ANIM |
+        // NO_MECHANICS | NO_AI`, `spo = 0x3`) and calls `SetMainActor(Me)`, but
+        // gates that handoff on `!DS1_ZHT_BonusInterface_I1.Boolean_32` (after
+        // the 4.9s intro camera flyby). Because `Rayman` is placed 16.7u outside
+        // the launch bay tunnel at `[-1267.3, 508.8, -22.3]` over empty void,
+        // leaving him unfrozen during the intro causes him to plummet to `z = -233`
+        // and triggers `StdCam.rule[2]`'s falling-Rayman lookdown (`macro@fix:0x13553c`),
+        // yanking the intro camera off the shuttle. Park & hide Rayman from tick 0
+        // (matching `crush`, `raz_map`, `commando`, `sentinel`, and `ten_map`).
+        if level.name.eq_ignore_ascii_case("ship_map") {
+            if let Some(ray) = world.main_actor {
+                let a = &mut world.actors[ray];
+                a.spo_flags |= Spo::NO_COLLISION | Spo::INVISIBLE;
+                a.custom_bits |=
+                    custom_bits::NO_ANIM | custom_bits::NO_MECHANICS | custom_bits::NO_AI;
+                a.start.spo_flags = a.spo_flags;
+                a.start.custom_bits = a.custom_bits;
             }
         }
         world.current_sector = world.main_actor.and_then(|m| world.actors[m].current_sector);
@@ -1931,7 +1977,7 @@ impl World {
     }
 
     /// Whether a character's dynamics/mechanics run this tick (`0x45d8d7`, `0x45d78d`).
-    fn dynamics_enabled(&self, a: ActorId) -> bool {
+    pub fn dynamics_enabled(&self, a: ActorId) -> bool {
         if !self.actors[a].has_dynamics {
             return false;
         }
@@ -4712,6 +4758,43 @@ impl World {
         }
         let mut in_speed = actor.speed;
         let mut horiz_speed_scale = 1.0;
+        // During scripted `ODA_GenArrival` level-entry walk-start (`YLT_RaymanModel.rule[66]`,
+        // plus the 1-tick handoff while arrival trigger bit 29 (`1 << 28`) is set), some
+        // entrance tunnels (`Swamp_50` mansion corridor `y = -58..-50.07`, `mount_4x` snow
+        // tunnel) have visual floor geometry with no collision triangles beneath Rayman's
+        // authored spawn until he walks forward onto the main room's collision mesh. Suppress
+        // downward gravity strictly when no solid floor exists under Rayman's feet during
+        // that arrival walk-start so he stays cleanly on the visual floor instead of sinking
+        // ~0.8m underground before `rule[61]` pulls him back up.
+        if Some(a) == self.main_actor {
+            let in_arrival_start = (actor.custom_bits & (1u64 << 28)) != 0
+                || actor
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .is_some_and(|b| !b.reflex && b.index == 66);
+            if in_arrival_start {
+                let p = start_transform.w_axis.truncate();
+                let has_floor = self
+                    .collision
+                    .ray_where(
+                        Vec3::new(p.x, p.y, p.z + 0.9),
+                        Vec3::new(p.x, p.y, p.z - 0.8),
+                        true,
+                        |f| {
+                            f & (r3_data::level::collision::flags::WATER
+                                | r3_data::level::collision::flags::NO_COLLISION)
+                                == 0
+                        },
+                    )
+                    .is_some_and(|h| h.normal.z > 0.55);
+                if !has_floor {
+                    motion.overrides.gravity = Some(0.0);
+                    in_speed.z = in_speed.z.max(0.0);
+                }
+            }
+        }
         if self.can_use_movement_cheats(a) {
             if self.cheats.super_speed {
                 horiz_speed_scale = 1.55;

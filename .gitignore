@@ -1,2 +1,7 @@
 /target
 /dist
+/qc-report/
+/qc-report-*/
+/qc/baseline/shots/
+tools/__pycache__/
+*.r3rec.tmp

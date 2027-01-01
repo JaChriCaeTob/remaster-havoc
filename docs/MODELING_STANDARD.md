@@ -82,3 +82,9 @@ Do **not** model tiny ornamental bolts, rivets, engravings, louvers, stitches, b
 - **Prewarming:** Register every new prop's `prewarm()` hook in `crates/remaster-havoc/src/render/mod.rs` so OBJ parsing and PNG mipmap decoding happen off the frame thread at startup with zero level-transition stutter.
 - **Clean up obsolete sources:** Delete superseded `.sculta` or legacy combined atlas PNGs whenever a prop is promoted to a Blender Cycles-baked asset.
 - **Vulkan GPU tests:** Always pass `--test-threads=1` when running `remaster-havoc` tests so headless Vulkan adapters do not contend across parallel tests.
+
+---
+
+## 4. Future Backlog
+
+- **Full-Game Mesh Rework Discovery Pass:** Sweep all 61 levels (both static IPOs / 2D alpha props like grates/ropes/chains/fences/signs and dynamic character/world props across every world) to identify high-impact meshes that are strong candidates for reworking via our AAA modeling, Cycles-baked PBR material, or procedural shader pipeline (following the gong / torpedo / storm lantern / 3D grate / 3D rope net standard while keeping poly budgets lean and Classic 2003 / Original Models 100% toggleable).

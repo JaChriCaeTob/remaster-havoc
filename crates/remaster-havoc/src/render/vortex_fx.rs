@@ -227,12 +227,12 @@ pub fn vortex_tornado_draws(
         // =====================================================================
         // 1. Closed 3D Tapered Volumetric Funnel Shell (`submode = 0`, `cull = true`)
         // =====================================================================
-        const RAD_SEGS: usize = 18;
-        const H_SEGS: usize = 12;
+        const RAD_SEGS: usize = 14;
+        const H_SEGS: usize = 10;
         const COLS: usize = RAD_SEGS + 1;
         // Non-uniform height rings pack extra smoothness around the bottom tip & flaring bell cap.
         const H_RINGS: [f32; H_SEGS + 1] = [
-            0.00, 0.03, 0.08, 0.16, 0.27, 0.39, 0.52, 0.65, 0.77, 0.87, 0.93, 0.97, 1.00,
+            0.00, 0.03, 0.09, 0.19, 0.33, 0.49, 0.65, 0.79, 0.90, 0.96, 1.00,
         ];
 
         let mut grid_pos = Vec::with_capacity((H_SEGS + 1) * COLS);
@@ -343,7 +343,7 @@ pub fn vortex_tornado_draws(
         let mut rhi = Vec3::splat(f32::NEG_INFINITY);
 
         const RIBBON_COUNT: usize = 3;
-        const RIBBON_SEGS: usize = 80;
+        const RIBBON_SEGS: usize = 44;
         let ribbon_col = [0.36, 1.0, 0.56, 1.0];
 
         for rk in 0..RIBBON_COUNT {

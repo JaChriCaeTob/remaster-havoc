@@ -2,6 +2,29 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.16.0] — 2027-01-01 — World Prop & Architecture Remaster (Waves 1–5 + Giant Veined Mushrooms), 4-Layer QC & Replay Pipeline, RecompLauncher Achievements & Mesh Optimization
+
+### Added
+- **Waves 1–5 AAA Hard-Surface, Prop, Architecture & Shader Remaster**: Upgraded hundreds of iconic world props, architectural setpieces, braided ropes/nets/chains, mechanical gear, and boss/arena VFX shaders across all 61 levels using Cycles OptiX baked PBR atlases while preserving instant Classic 2003 (`F1`) and Original Models (`M`) toggles:
+  - **Wave 1 (Ropes, Chains, Grates & Filigree)**: 3D climbable rope nets, braided hanging ropes/cables, Knaaren iron garlands & chains, forged Factory catwalk railings, Temple filigree archways, and wicker trellises (`rope_net.rs`, `rope_cable.rs`, `hanging_chain.rs`, `factory_railing.rs`, `knaaren_garland.rs`, `temple_filigree.rs`, `wicker_trellis.rs`, `lockjaw_chain.rs`).
+  - **Wave 2 (Hero Props & Refractive Teensie Highway)**: Reworked Raykart shoe-kart, Plum Machine, Slapdash paddle, Murfy's Manual, Globox's sunglasses, Begoniax's highchair, Lavomatrix gear, and lightweight brushed-titanium/gold Teensie Highway hover-rails with real-time refractive laser decks (`hero_props_wave2.rs`, `plum_machine.rs`, `sk8_plank.rs`, `sk8_track.rs`).
+  - **Wave 3 (Breakable Doors, Knaaren Teeth Walls & Gear)**: Grunge-forged metal/wood breakable doors, 3D sculpted Knaaren climbable teeth/fang walls, Hoodlum Warship, Razorfly turret, Razoff padlock/pickelhaube, and hero combat gear (`breakable_door.rs`, `knaaren_teeth_wall.rs`, `hoodlum_warship.rs`, `hero_props_wave3.rs`).
+  - **Wave 4 (Céloche Boss, Razoff Mansion & Knaaren Setpieces)**: Full 3D Céloche tripod submarine boss & turret, Knaaren skull braziers, portcullis gates, eggboxes, Razoff mansion chairs/benches/clockwork/cellar grates/barrels, Commando vines, and enemy gear (`celoche_boss.rs`, `knaaren_setpieces.rs`, `knaaren_eggbox.rs`, `mansion_props_wave4.rs`, `climbable_walls_wave4.rs`, `enemy_gear_pack3.rs`).
+  - **Wave 5 (Factory, Fairy Council, Alpine, Forest & Boss VFX)**: Hoodlum HQ industrial machinery & naval rigging, Fairy Council pointed Gothic portals & obsidian-sealed `con_padvis` sockets, Razoff fireplace/weapons/books, alpine teleferic gondolas & breakable sniper snowmen, organically draped crimson-velvet Forest Teensie wizard hats, 1-layer bare-chrome naval reflections, Knaaren/Leptys boss arena shaders, and Steep POM architectural reliefs (`factory_props_wave5.rs`, `fairy_temple_wave5.rs`, `world_props_wave5.rs`, `action_setpieces_wave5.rs`, `enemy_gear_pack4.rs`, `materials.toml`, `level.wgsl`).
+  - **Giant Veined Mushrooms (`render/giant_veined_mushroom.rs`)**: Sculpted 6-lobed coral-magenta veined mushroom caps with wavy radial underside gills, fluted olive-to-plum stalks, top mini-shroom buds, base root nodules, and Glade of Dreams water-lily triple-sprout cushions across *Outer Council* (`intro_15`), *Glade of Dreams* (`intro_10`), `menumap`, `crush`, `Wood_10`, `ten_map`, and `commando`.
+- **4-Layer Automated QC & Deterministic Replay Pipeline (`src/qc/`, `src/replay.rs`, `tools/qc_sweep.py`, `docs/QC.md`)**: Added headless 61-level simulation audits (`--qc-sim`), Vulkan GPU perf/visual regression baselines (`--qc-gpu`, `qc/baseline/baseline.json`), and live `F10` / `--record` `.r3rec` gameplay replay capture & headless verification (`--replay`).
+- **Global RecompLauncher Achievements Integration (`achievements.json`, `src/achievements.rs`)**: Synced Remaster Havoc's full achievement registry with RecompLauncher and hardened trigger tracking for gem tiers (`Shiny Beginnings`, `Glade Jeweler`) and all five Laser-Washing Powder combat fatigues (`Laser-Washing Connoisseur`).
+
+### Improved
+- **Full Waves 1–5 Mesh & Binary Footprint Optimization**: Optimized all 119 newly sculpted `.obj` meshes with normal/UV-preserving decimation and lossless 4-decimal vertex/normal deduplication — reducing unique triangles by **−27.2%** (`113,602 → 82,658`), instanced scene triangles by **−33.2%** (`−213,660`), and embedded `.obj` binary footprint by **−70.3%** (`23.61 MB → 7.01 MB`) with zero visible loss.
+
+### Fixed
+- **`mount_50` Breakable Snowmen Rubble Visibility (`r3-sim/src/world.rs`, `r3-sim/tests/levels.rs`)**: Hid the shattered rubble `SuperObject_1` of deactivated stage-2 snowmen `I4`, `I6`, and `I11` at level init (matching Ubisoft's `LevelMount_50.rule[0]` handling for `I2`, `I13`, and `I15`), eliminating spare hats and planks sitting beside intact snowmen before they are punched.
+- **Photo-Mode / Free-Cam Snow Footprint Crash (`render/level.rs`)**: Guarded `deform_stamps()` when AI is paused (`self.player()` is `None`) by falling back to the player actor's facing direction instead of panicking on `.unwrap()` while standing on snow.
+- **`Swamp_50` Spawn Grounding & Camera Fixes (`r3-sim/src/camera.rs`, `r3-sim/src/world.rs`)**: Fixed Rayman spawning slightly sunken at *Swamp_50* entrance and hardened camera framing edge cases.
+
+---
+
 ## [1.15.1] — 2026-12-30 — macOS `.app` Zip Packaging for RecompLauncher & Linux AppImage CI Hardening
 
 ### Added

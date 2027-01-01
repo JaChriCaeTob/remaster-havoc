@@ -1054,7 +1054,7 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     // and reflectivity in `sm.a in [0.05..0.46]` so curved bronze is silky smooth and flat
     // bronze faces are razor-flat mirrors with zero triangle faceting!
     let is_metal_smooth_n = sm.a > 0.02 && sm.a < 0.50;
-    let mat_refl = select(sm.r, clamp((0.45 - sm.a) / 0.38, 0.45, 0.98), is_metal_smooth_n);
+    let mat_refl = select(sm.r, clamp((0.45 - sm.a) / 0.38, 0.12, 0.98), is_metal_smooth_n);
     let mat_metal = select(sm.g, 0.98, is_metal_smooth_n);
     let is_metal = is_metal_smooth_n || mat_metal > 0.35;
     // Fast early-out for dry non-metallic matte pixels (wood, stone, plaster, foliage, skin):
@@ -1214,11 +1214,15 @@ fn fs_ssr(in: VsOut) -> @location(0) vec4<f32> {
     let dielec_fres = mix(pow(1.0 - ndv, 3.2), 0.14 + 0.86 * pow(1.0 - ndv, 2.5), max(puddle, is_floor * smoothstep(0.18, 0.50, eff_strength)));
     let fresnel = select(dielec_fres, metal_fres, is_metal);
 
-    // Metallic reflections take on the conductor's F0 hue (rich antique golden-bronze on Razoff's statues,
-    // silver-steel on weapons/helmets), without amplifying into neon-orange glare.
+    // Metallic reflections take on the conductor's own F0 hue: Razoff's polished antique bronze
+    // statues (`mat_refl >= 0.52`) keep their rich warm golden-bronze tint, while brushed steel,
+    // copper, brass, and iron (`mat_refl < 0.52`) preserve their authored surface hue cleanly.
     let s_peak = max(surf_col.r, max(surf_col.g, surf_col.b));
     let s_hue = clamp(surf_col / max(s_peak, 0.08), vec3<f32>(0.28), vec3<f32>(1.0));
-    let metal_tint = mix(vec3<f32>(0.92, 0.74, 0.44), s_hue * vec3<f32>(1.04, 0.94, 0.78), 0.35);
+    let statue_w = smoothstep(0.44, 0.56, mat_refl);
+    let statue_tint = mix(vec3<f32>(0.92, 0.74, 0.44), s_hue * vec3<f32>(1.04, 0.94, 0.78), 0.35);
+    let brushed_tint = s_hue;
+    let metal_tint = mix(brushed_tint, statue_tint, statue_w);
     let refl_tint = select(vec3<f32>(1.0), metal_tint, is_metal);
 
     if (!found) {

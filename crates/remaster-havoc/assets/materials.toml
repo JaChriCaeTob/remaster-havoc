@@ -134,6 +134,22 @@ waves = 0.0
 color = "#4ac6ee"
 
 [[material]]
+texture = "mountain/mo_icewater1.gf"
+kind = "water"
+glacier = true
+clarity = 5.6
+waves = 0.0
+color = "#68dcff"
+
+[[material]]
+texture = "mountain/mo_icewater2.gf"
+kind = "water"
+glacier = true
+clarity = 5.8
+waves = 0.0
+color = "#7ce4ff"
+
+[[material]]
 texture = "mountain/mo_icewater3.gf"
 kind = "water"
 glacier = true
@@ -291,6 +307,13 @@ texture = "tower/tow_water04.gf"
 kind = "water"
 clarity = 3.0
 waves = 0.4
+
+# Bonus ball-arena ocean water (`ballmap`; `ball_water_path.gf` is a sloped 3D flight ribbon, not flat water)
+[[material]]
+texture = "bonus/ball_water.gf"
+kind = "water"
+clarity = 3.5
+waves = 0.48
 
 # the forest (wood_*, intro_*, menumap): leaf clumps on trees, bushes and ground plants
 [[material]]
@@ -688,6 +711,17 @@ stiffness = 0.7
 hold = 0.3
 wind = 1.0
 
+# Stitched Hoodlum canvas tarps (`intro_15`, `Wood_10`, `Wood_19`, `Wood_50`, `menumap`):
+# contact-pinned to wooden beams & tent frames (`stiffness >= 0.8` preserves camera
+# collision on structural enclosures in `Wood_19` while overhead canopies breathe in the wind).
+
+[[material]]
+texture = 'wood/wood_canvas01.gf'
+kind = 'cloth'
+stiffness = 0.82
+hold = 0.40
+wind = 1.1
+
 # Curtains hang from their rail.
 
 [[material]]
@@ -705,6 +739,33 @@ pin = 'top'
 stiffness = 0.4
 hold = 0.25
 wind = 1.0
+
+# Hoodlum Headquarters hanging war banners, skull burlap banners & torn canvas drop-sheets
+# (`Fact_22`, `Fact_40`, `sentinel`): pinned along their upper rail/beam edge.
+
+[[material]]
+texture = 'factory/fac_banner.gf'
+kind = 'cloth'
+pin = 'top'
+stiffness = 0.35
+hold = 0.20
+wind = 1.15
+
+[[material]]
+texture = 'factory/fac_wall.gf'
+kind = 'cloth'
+pin = 'top'
+stiffness = 0.45
+hold = 0.25
+wind = 1.0
+
+[[material]]
+texture = 'factory/logo1.gf'
+kind = 'cloth'
+pin = 'top'
+stiffness = 0.35
+hold = 0.20
+wind = 1.15
 
 # Collectible gems / jewels (yellow, red, green across all levels):
 # bespoke high-poly lapidary cuts, ultra-clear glass transparency, high-IOR
@@ -886,6 +947,16 @@ bump = 0.56
 specular = 1.10
 scale = 2.1
 
+# Spaceship bonus arena Art-Nouveau leaded glass conservatory windows (`ship_map`)
+[[material]]
+texture = 'gc_bonus/astro_window1.gf'
+kind = 'glass'
+ior = 1.52
+transparency = 0.74
+bump = 0.50
+specular = 1.15
+scale = 2.0
+
 # Globox 3D bouncy plum-juice bubbles (`globox.state41` / `state57`): iridescent
 # oil-film soap-bubble glass with curved chromatic dispersion
 [[material]]
@@ -896,16 +967,58 @@ iridescence = 1.45
 dispersion = 0.78
 specular = 1.75
 
-# Hoodsorcerer protective magic dome (`ALW_mSphereSorcier_I1` / `sfx/shockwave.gf`):
-# refractive iridescent rainbow arcane barrier with chromatic dispersion
+# Hoodsorcerer protective magic dome (`MAT_mCagouSorcier` / `LAU_mSphereSorcier` slot 4,
+# verified exclusive across 8 levels — zero static or ground shockwave users):
+# routes into `crystal.wgsl` Mode 7 Submode 3 (`shade_rune_shield`) translucent dichroic
+# colored-glass refractive energy barrier with seam-free hexagonal arcane veins & Fresnel rim
 [[material]]
 texture = 'sfx/shockwave.gf'
 kind = 'bubble'
-ior = 1.36
+ior = 1.38
 iridescence = 1.65
 dispersion = 0.88
 specular = 1.85
 arcane = true
+
+# Land of the Livid Dead carved Teensie rune flagstones (`moor_60`, `moor_19`):
+# crisp POM carved slate relief directly behind additive `lande/lan_dallemagic.gf` runes
+[[material]]
+texture = 'lande/lan_stone60motif.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.0
+
+# Land of the Livid Dead glowing spectral Teensie rune overlays (`moor_60(13)`, `moor_19(7)`)
+# & swirling arcane rune doorway portals (`moor_60(2)`): bespoke Modern additive shaders
+[[material]]
+texture = 'lande/lan_dallemagic.gf'
+kind = 'additive_vfx'
+effect = 'spectral_runes'
+color = '#24eaff'
+
+[[material]]
+texture = 'lande/lan_magicdoor02.gf'
+kind = 'additive_vfx'
+effect = 'magic_portal'
+color = '#2cf2ff'
+
+# Rayman fist-charge & tornado power rings (all 60 levels, slots 8–16 & 31–33 + `NIN_m_Harpoon`
+# slot 0): flowing harmonic arc-plasma & lightning energy ribbons synced to `in.color.rgb`
+[[material]]
+texture = 'sfx/ringofpower_fix.gf'
+kind = 'additive_vfx'
+effect = 'power_ring'
+color = '#ffe07a'
+
+[[material]]
+texture = 'sfx/ringofpower_slide.gf'
+kind = 'additive_vfx'
+effect = 'power_ring'
+slide = true
+color = '#ff8a28'
 
 # Reflux concentric arcane rune shields (`Tower_40` `charact/shield.gf`,
 # `lept_15` `charact/shield_l15.gf`, `Knaar_*` `sfx/shlid.gf`) and Reflux 1's
@@ -959,6 +1072,12 @@ kind = 'cobweb'
 density = 1.0
 sway = 1.0
 
+[[material]]
+texture = 'maraisbego/raz_web1.gf'
+kind = 'cobweb'
+density = 1.0
+sway = 1.0
+
 # Clearleaf Forest bouncy spider-web trampolines (`Wood_10`): hi-res braided silk orb-web
 # with dewdrops and outward radial elastic wave ripples when Rayman jumps on them.
 [[material]]
@@ -985,16 +1104,10 @@ imperfections = 1.0
 # right/bottom-left quadrants and alpha-blended frosted glass only in the top-left
 # quadrant. Applying `kind = 'glass'` turned the opaque 2003 copper lamp into translucent
 # wavy glass and punched `a < 0.04` holes out of the frosted globe.
-
-[[material]]
-texture = 'factory/fac_lantern1.gf'
-kind = 'glass'
-ior = 1.52
-transparency = 0.66
-bump = 0.45
-specular = 1.40
-scale = 2.6
-imperfections = 0.70
+#
+# NOTE: `factory/fac_lantern1.gf` is also intentionally NOT `kind = 'glass'`: 2/3 of its
+# atlas is opaque dark timber planks and riveted cast-iron lantern housing, and `Fact_40`
+# `nodes 290/291` sample only its crimson glow band as flat floor/wall indicator strips.
 
 [[material]]
 texture = 'maraisbego/raz_glass1.gf'
@@ -1311,6 +1424,78 @@ wetness = 0.72
 deform = 0.0
 sparkle = 0.68
 
+# Bonus ball-arena glacial ice walls & tracks (`ballmap(6)` — 2,242 tris)
+[[material]]
+texture = 'bonus/ball_iced.gf'
+kind = 'surface'
+pom = 0.022
+sss = 0.58
+color = '#82dcff'
+wetness = 0.72
+deform = 0.0
+sparkle = 0.72
+
+# Summit Beyond the Clouds cracked breakable glacier ice (`mount_4x(4)`)
+[[material]]
+texture = 'mountain/mo_ice_break.gf'
+kind = 'surface'
+pom = 0.028
+sss = 0.28
+color = '#78dcff'
+wetness = 0.52
+deform = 0.0
+sparkle = 0.24
+
+# Bog of Murk woven spider-silk cocoons (`Swamp_81(12)`, `swamp_83(12)`, `Swamp_60(1)`,
+# `Swamp_82(1)`, `commando(1)` — 27 draws across 5 levels)
+[[material]]
+texture = 'maraisbego/mar_cocon.gf'
+kind = 'surface'
+pom = 0.018
+sss = 0.72
+color = '#ffd88a'
+wetness = 0.14
+deform = 0.0
+sparkle = 0.10
+
+# Fairy Forest opaque leaded cottage wall windows (`intro_15(11)`): 100% opaque
+# (no wall geometry behind several facades) with warm/moonlit emissive panes and
+# burnished copper + leaded-iron mullion specular contrast (`pom = 0.0` keeps flat
+# leaded glass panes & filigree scroll mullions razor-sharp without outward UV bulge)
+[[material]]
+texture = 'wood/wood_window02.gf'
+kind = 'lit_window'
+pom = 0.0
+wetness = 0.16
+color = '#ffc05c'
+
+# Fairy Forest night cottage windows (`intro_10(2)`, `menumap(2)`): preserves alpha=0
+# leaded panes over real lit cottage interiors (`wood_tent.gf` + light rays) with warm
+# backlit mullion edge glow, copper frame specular, and subtle crown-glass grazing sheen
+[[material]]
+texture = 'wood/wood_window_night.gf'
+kind = 'lit_window'
+pom = 0.0
+wetness = 0.16
+color = '#ffd078'
+alpha_panes = true
+
+# Clearleaf Forest cottage leaded window (`Wood_10(1)`, twin of `wood_window02.gf` with mint-aqua panes)
+[[material]]
+texture = 'wood/wood_window.gf'
+kind = 'lit_window'
+pom = 0.0
+wetness = 0.16
+color = '#a8f0e8'
+
+# Count Razoff's Mansion arched iron-and-copper leaded window (`Swamp_50(1)`)
+[[material]]
+texture = 'maraisbego/raz_window1.gf'
+kind = 'lit_window'
+pom = 0.0
+wetness = 0.18
+color = '#9cc8ff'
+
 # Phase 5: Sand & Swamp Mud (relief & wetness only — terrain deformation kept snow-only)
 [[material]]
 texture = 'maraisbego/raz_statue.gf'
@@ -1343,6 +1528,47 @@ color = '#eab250'
 polish = 0.97
 patina = 0.12
 specular = 2.15
+
+# Industrial forged ironwork & riveted steel/copper plates (`Swamp_50/51/82`, `raz_map`,
+# `commando`, `crush`, `toudi_00`, `Fact_34/55`, `snipe_00`, `ship_map`, `Wood_19/50`):
+# Steep POM rivet relief + subtle brushed-steel sheen while preserving full diffuse
+# albedo, geometric subdivision, warm indoor lighting, and RT-GI (unlike `kind = 'metal'`,
+# which is reserved for high-polish mirror bronze statues like Razoff's statues).
+[[material]]
+texture = 'maraisbego/raz_iron1.gf'
+kind = 'surface'
+pom = 0.014
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.06
+
+[[material]]
+texture = 'factory/fac_machine12.gf'
+kind = 'surface'
+pom = 0.016
+sss = 0.0
+wetness = 0.18
+deform = 0.0
+sparkle = 0.06
+
+[[material]]
+texture = 'factory/fac_machine8ter.gf'
+kind = 'surface'
+pom = 0.016
+sss = 0.0
+wetness = 0.18
+deform = 0.0
+sparkle = 0.06
+
+[[material]]
+texture = 'wood/wood_machine.gf'
+kind = 'surface'
+pom = 0.016
+sss = 0.0
+wetness = 0.16
+deform = 0.0
+sparkle = 0.06
 
 [[material]]
 texture = 'maraisbego/raz_sand.gf'
@@ -1470,6 +1696,50 @@ wetness = 0.06
 deform = 0.0
 sparkle = 0.08
 
+# Desert of the Knaaren carved mossy skull-torch braziers (`Knaar_70(20)`, `Knaar_10(2)` — 22 draws):
+# Deep carved skull & bone-brazier Steep POM, matte moss vs bone-patina contrast, and subtle warm
+# bone subsurface scattering catching nearby brazier torchlight across the skull & jaw.
+[[material]]
+texture = 'knagrott/dead_head.gf'
+kind = 'surface'
+pom = 0.036
+sss = 0.22
+color = '#c8b67a'
+wetness = 0.14
+deform = 0.0
+sparkle = 0.0
+
+# Desert of the Knaaren heavy carved sandstone arches & spiked bone-portcullis doors
+# (`kna_door01..03.gf` — 111 draws across `Knaar_10/20/30/45/60`):
+# Deep chiseled sandstone & protruding ivory bone-spike Steep POM + subtle weathered patina.
+[[material]]
+texture = 'knagrott/kna_door01.gf'
+kind = 'surface'
+pom = 0.036
+sss = 0.0
+wetness = 0.10
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'knagrott/kna_door02.gf'
+kind = 'surface'
+pom = 0.036
+sss = 0.0
+wetness = 0.10
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'knagrott/kna_door03.gf'
+kind = 'surface'
+pom = 0.038
+sss = 0.14
+color = '#dfd0a8'
+wetness = 0.14
+deform = 0.0
+sparkle = 0.06
+
 # Translucent ladybug / dragonfly chitin wings for flying fairies & Lums
 [[material]]
 texture = 'charact/ludi_wing.gf'
@@ -1484,3 +1754,349 @@ kind = 'insect_wing'
 opacity = 0.32
 vein_opacity = 0.44
 iridescence = 0.50
+
+# ==============================================================================
+# Wave 5 Track W5-D: Boss Arena Arcane VFX, World Runes/Ribbons & Carved Reliefs
+# ==============================================================================
+
+# Desert of the Knaaren Reflux 1 Golden Energy Arena (`Knaar_60`, 86 additive draws):
+# golden-amber Knaaren hieroglyphs, rising pedestal curtains, shockwaves & energy bursts.
+[[material]]
+texture = 'knagrott/beam_symb.gf'
+kind = 'additive_vfx'
+effect = 'spectral_runes'
+color = '#ffc43c'
+
+[[material]]
+texture = 'knagrott/beam_symb2.gf'
+kind = 'additive_vfx'
+effect = 'spectral_runes'
+color = '#ffba34'
+
+[[material]]
+texture = 'knagrott/beam_socle02.gf'
+kind = 'additive_vfx'
+effect = 'energy_curtain'
+color = '#ffbe3c'
+
+[[material]]
+texture = 'knagrott/beam_socle03.gf'
+kind = 'additive_vfx'
+effect = 'energy_curtain'
+color = '#ffba38'
+
+[[material]]
+texture = 'knagrott/beam_reflet.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#ffc23e'
+
+[[material]]
+texture = 'knagrott/beam_reflet2.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#488cff'
+
+[[material]]
+texture = 'knagrott/beam_twist.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#ffaa30'
+
+[[material]]
+texture = 'knagrott/shockwave00.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#ffc038'
+
+[[material]]
+texture = 'knagrott/onde_sol.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#ffb030'
+
+[[material]]
+texture = 'knagrott/centreatk.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#ff6820'
+
+# Tower of the Leptys Final Battle Energy Arena (`lept_15`, 6 massive draws):
+# crackling electric lightning arcs, shimmering caustic energy cascade, sky-rift curtain,
+# and opaque scrolling pulsing cyan energy veins (`op=2`, NOT additive).
+[[material]]
+texture = 'leptys/lep_etinc.gf'
+kind = 'additive_vfx'
+effect = 'electric_arc'
+color = '#52c8ff'
+
+[[material]]
+texture = 'leptys/lep_waterfall.gf'
+kind = 'additive_vfx'
+effect = 'energy_cascade'
+color = '#40e4ff'
+
+[[material]]
+texture = 'leptys/lep_breche.gf'
+kind = 'additive_vfx'
+effect = 'energy_curtain'
+color = '#38f0ff'
+
+[[material]]
+texture = 'leptys/lep_veines.gf'
+kind = 'surface'
+pom = 0.0
+wetness = 0.22
+color = '#4cf2ff'
+emissive_veins = true
+
+# World Arcane Runes, Volumetric Energy Curtains, Comets & Teensie Highway Neon Ribbons:
+[[material]]
+texture = 'concile/con_jumpad.gf'
+kind = 'additive_vfx'
+effect = 'spectral_runes'
+color = '#20f2cc'
+
+[[material]]
+texture = 'lande/lan_balconad.gf'
+kind = 'additive_vfx'
+effect = 'spectral_runes'
+color = '#24eaff'
+
+[[material]]
+texture = 'concile/con_fairylumad.gf'
+kind = 'additive_vfx'
+effect = 'spectral_runes'
+color = '#ff8e30'
+
+[[material]]
+texture = 'concile/con_lightning.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#2ef2d4'
+
+[[material]]
+texture = 'lande/lan_glow.gf'
+kind = 'additive_vfx'
+effect = 'energy_curtain'
+color = '#48d4ff'
+
+[[material]]
+texture = 'tower/tow_shootingstars.gf'
+kind = 'additive_vfx'
+effect = 'arcane_plasma'
+color = '#c858ff'
+
+[[material]]
+texture = 'tower/tow_power3.gf'
+kind = 'additive_vfx'
+effect = 'energy_curtain'
+color = '#9c64ff'
+
+[[material]]
+texture = 'mountain/mo_lightswitch.gf'
+kind = 'additive_vfx'
+effect = 'energy_curtain'
+color = '#ffe69c'
+
+[[material]]
+texture = 'sk8/sk8_fx1.gf'
+kind = 'additive_vfx'
+effect = 'neon_ribbon'
+color = '#d838ff'
+
+[[material]]
+texture = 'sk8/sk8_fx8.gf'
+kind = 'additive_vfx'
+effect = 'neon_ribbon'
+color = '#ffa828'
+
+[[material]]
+texture = 'sk8/sk8_fx9.gf'
+kind = 'additive_vfx'
+effect = 'neon_ribbon'
+color = '#38f0c8'
+
+# Carved Architectural Relief Steep POM Expansion (392+ draws across 16 campaign + 2 menu levels):
+# Knaaren & Tower carved stone lintels, doors & masonry blocks
+[[material]]
+texture = 'knagrott/kna_surdoor1.gf'
+kind = 'surface'
+pom = 0.036
+sss = 0.0
+wetness = 0.08
+deform = 0.0
+sparkle = 0.04
+
+[[material]]
+texture = 'tower/tow_surdoor1.gf'
+kind = 'surface'
+pom = 0.038
+sss = 0.0
+wetness = 0.10
+deform = 0.0
+sparkle = 0.04
+
+[[material]]
+texture = 'tower/tow_surdoor1_40.gf'
+kind = 'surface'
+pom = 0.036
+sss = 0.0
+wetness = 0.10
+deform = 0.0
+sparkle = 0.04
+
+[[material]]
+texture = 'tower/tow_doorsfly2.gf'
+kind = 'surface'
+pom = 0.036
+sss = 0.0
+wetness = 0.10
+deform = 0.0
+sparkle = 0.04
+
+[[material]]
+texture = 'knagrott/kna_bouger01.gf'
+kind = 'surface'
+pom = 0.032
+sss = 0.0
+wetness = 0.06
+deform = 0.0
+sparkle = 0.04
+
+# Livid Dead & Clearleaf Celtic stone & inlaid-gold bas-reliefs
+[[material]]
+texture = 'lande/lan_balcon01.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.0
+
+[[material]]
+texture = 'wood/wood_basrelief.gf'
+kind = 'surface'
+pom = 0.030
+sss = 0.0
+wetness = 0.12
+deform = 0.0
+sparkle = 0.08
+
+[[material]]
+texture = 'lande/lan_tdoor01.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.0
+
+[[material]]
+texture = 'lande/lan_tdoor30.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.0
+
+[[material]]
+texture = 'lande/lan_doorfrise00.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.0
+
+# Longest Shortcut, Fairy Council & Razoff Mansion Art-Nouveau relief friezes & door fallbacks
+[[material]]
+texture = 'templeptz/ptz_motif01.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.12
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'templeptz/ptz_motif02.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.12
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'templeptz/ptzbio_motif01.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'templeptz/ptzbio_motif02.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'templeptz/ptzblue_motif01b.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'templeptz/ptzblue_motif02b.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'templeptz/ptz_door2.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'concile/con_porte02.gf'
+kind = 'surface'
+pom = 0.034
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.05
+
+[[material]]
+texture = 'concile/con_jump.gf'
+kind = 'surface'
+pom = 0.032
+sss = 0.0
+wetness = 0.14
+deform = 0.0
+sparkle = 0.0
+
+[[material]]
+texture = 'maraisbego/raz_door1.gf'
+kind = 'surface'
+pom = 0.024
+sss = 0.0
+wetness = 0.12
+deform = 0.0
+sparkle = 0.04

@@ -789,8 +789,8 @@ fn push_forged_ring(
     }
 }
 
-/// Pushes a capped hexagonal/octagonal forged-iron or antique-brass cylinder/frustum
-/// onto Region D2 (iron) or Region D3 (brass) for the hanging beam attachment bracket.
+/// Pushes a forged-iron or antique-brass cylinder/frustum onto Region D2 (iron) or
+/// Region D3 (brass) for the hanging beam attachment bracket, omitting buried end caps.
 #[allow(clippy::too_many_arguments)]
 fn push_mount_frustum(
     scene: &mut LevelSceneData,
@@ -804,6 +804,8 @@ fn push_mount_frustum(
     r1: f32,
     sides: usize,
     brass: bool,
+    cap_bot: bool,
+    cap_top: bool,
     lit_color: [f32; 4],
 ) {
     let (u_min, u_span) = if brass { (0.662, 0.332) } else { (0.258, 0.374) };
@@ -812,6 +814,7 @@ fn push_mount_frustum(
     let c0 = Vec3::new(center_xy.0, center_xy.1, z0);
     let c1 = Vec3::new(center_xy.0, center_xy.1, z1);
     let slope_z = (r0 - r1) / (z1 - z0).abs().max(1e-4);
+    let uc = [u_min + u_span * 0.5, v_min + v_span * 0.5];
 
     let push_tri = |scene: &mut LevelSceneData, p: [Vec3; 3], n: [Vec3; 3], uv: [[f32; 2]; 3]| {
         for k in order {
@@ -845,11 +848,12 @@ fn push_mount_frustum(
         let u1 = u_min + ping_pong_u((s + 1) as f32 / sides as f32, 2.0) * u_span;
         push_tri(scene, [p00, p10, p11], [n0, n1, n1], [[u0, v_min], [u1, v_min], [u1, v_min + v_span]]);
         push_tri(scene, [p00, p11, p01], [n0, n1, n0], [[u0, v_min], [u1, v_min + v_span], [u0, v_min + v_span]]);
-        // Bottom cap
-        let uc = [u_min + u_span * 0.5, v_min + v_span * 0.5];
-        push_tri(scene, [c0, p10, p00], [Vec3::NEG_Z; 3], [uc, [u1, v_min], [u0, v_min]]);
-        // Top cap
-        push_tri(scene, [c1, p01, p11], [Vec3::Z; 3], [uc, [u0, v_min + v_span], [u1, v_min + v_span]]);
+        if cap_bot {
+            push_tri(scene, [c0, p10, p00], [Vec3::NEG_Z; 3], [uc, [u1, v_min], [u0, v_min]]);
+        }
+        if cap_top {
+            push_tri(scene, [c1, p01, p11], [Vec3::Z; 3], [uc, [u0, v_min + v_span], [u1, v_min + v_span]]);
+        }
     }
 }
 
@@ -928,8 +932,8 @@ fn append_hanging_chain_lantern_for_bounds(
             straight_half,
             bend_r,
             wire_r,
-            10,
-            5,
+            8,
+            4,
             iron_lit,
         );
     }
@@ -949,8 +953,8 @@ fn append_hanging_chain_lantern_for_bounds(
         0.0,
         0.072 * scale,
         0.023 * scale,
-        10,
-        5,
+        8,
+        4,
         iron_lit,
     );
     // Tapered forged shank connecting the eye-ring up into the ceiling/beam collar.
@@ -966,9 +970,11 @@ fn append_hanging_chain_lantern_for_bounds(
         0.056 * scale,
         6,
         false,
+        false,
+        false,
         iron_lit,
     );
-    // Heavy octagonal iron mounting flange/collar hugging the overhead lintel/beam/roof.
+    // Heavy forged iron mounting flange/collar hugging the overhead lintel/beam/roof.
     push_mount_frustum(
         scene,
         inst_mat,
@@ -979,7 +985,9 @@ fn append_hanging_chain_lantern_for_bounds(
         hi.z + 0.055 * scale,
         0.135 * scale,
         0.115 * scale,
-        8,
+        6,
+        false,
+        true,
         false,
         iron_lit,
     );
@@ -994,7 +1002,9 @@ fn append_hanging_chain_lantern_for_bounds(
         hi.z + 0.105 * scale,
         0.105 * scale,
         0.088 * scale,
-        8,
+        6,
+        false,
+        false,
         false,
         iron_lit,
     );
@@ -1013,6 +1023,8 @@ fn append_hanging_chain_lantern_for_bounds(
             0.026 * scale,
             6,
             true,
+            true,
+            false,
             lit_color,
         );
     }

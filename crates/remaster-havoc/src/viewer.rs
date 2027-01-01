@@ -19,6 +19,7 @@ use r3_data::level::geometry::{Material, StaticGeometry};
 use r3_data::level::ai::Ai;
 use r3_data::level::character::Characters;
 use r3_data::sound::{AudioArchives, SoundBank};
+use r3_sim::collide::CollisionWorld;
 use r3_sim::{MenuRequest, SaveState, VideoRequest, World};
 use r3_data::level::sector::Sector;
 use r3_data::level::Level;
@@ -342,6 +343,10 @@ pub struct LevelView {
     load_started: Instant,
     /// Reusable full-bleed branded animated loading screen.
     loading_screen: crate::ui::loading::BrandedLoadingScreen,
+    /// Active live `.r3rec` gameplay recorder (toggled via `F10` or `--record`).
+    recorder: Option<crate::replay::ReplayRecorder>,
+    /// Deferred `--record <path>` target started once Play mode begins.
+    pending_record_path: Option<PathBuf>,
     /// Deterministic tip index picked when opening the stage.
     tip_seed: usize,
     /// In-Game Time spent actively playing the current stage (paused in menus/photo/FMVs).
@@ -509,6 +514,8 @@ impl LevelView {
             calibration_contrast: 1.0,
             background_muted: false,
             shader_cache_note: None,
+            recorder: None,
+            pending_record_path: None,
         }
     }
 
@@ -969,6 +976,75 @@ impl LevelView {
     pub fn request_play(&mut self, here: bool) {
         self.play_requested = true;
         self.play_here_requested = here;
+    }
+
+    /// Starts recording gameplay inputs to `path` as soon as Play mode is active (`--record`).
+    pub fn request_record(&mut self, path: PathBuf) {
+        self.pending_record_path = Some(path);
+    }
+
+    /// Flushes and saves any active recording (call on window close / exit to menu).
+    pub fn flush_recording(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            if let State::Ready(scene) = &self.state {
+                if let Some(world) = scene.world() {
+                    match rec.finish_and_save(world) {
+                        Ok((p, clip)) => log::info!(
+                            "{}: saved replay {} ({} frames)",
+                            self.name,
+                            p.display(),
+                            clip.frames.len()
+                        ),
+                        Err(e) => log::warn!("{}: failed to save replay: {e}", self.name),
+                    }
+                }
+            }
+        }
+    }
+
+    fn toggle_recording(&mut self) {
+        let State::Ready(scene) = &mut self.state else { return };
+        if let Some(rec) = self.recorder.take() {
+            let Some(world) = scene.world() else { return };
+            match rec.finish_and_save(world) {
+                Ok((p, clip)) => {
+                    log::info!(
+                        "{}: saved replay {} ({} frames, {:.1}s)",
+                        self.name,
+                        p.display(),
+                        clip.frames.len(),
+                        clip.frames.len() as f32 * clip.fixed_dt
+                    );
+                    self.set_quicksave_toast(
+                        format!("Replay saved · {}", p.display()),
+                        EMERALD,
+                    );
+                }
+                Err(e) => {
+                    log::warn!("{}: failed to save replay: {e}", self.name);
+                    self.set_quicksave_toast(format!("Replay save failed: {e}"), BERRY);
+                }
+            }
+            return;
+        }
+        let orbit = self
+            .play
+            .as_ref()
+            .map_or((self.camera.yaw, self.camera.pitch, 5.5), |p| p.camera_orbit());
+        let Some(world) = scene.world_mut() else { return };
+        let path = self
+            .pending_record_path
+            .take()
+            .unwrap_or_else(|| crate::replay::ReplayRecorder::default_clip_path(&self.name));
+        let rec = crate::replay::ReplayRecorder::start(&self.name, path, world, orbit, true);
+        let msg = if rec.has_snapshot() {
+            format!("REC started (snapshot) · {}", rec.path().display())
+        } else {
+            format!("REC started · {}", rec.path().display())
+        };
+        log::info!("{}: {msg}", self.name);
+        self.set_quicksave_toast(msg, egui::Color32::from_rgb(255, 92, 92));
+        self.recorder = Some(rec);
     }
 
     /// Opens the Pause Menu (and optionally Settings) right after Play starts (`--pause`, `--pause-settings`).
@@ -1535,6 +1611,18 @@ impl LevelView {
                 // Check for script-driven map transitions (`ChangeMap`), Bink FMVs, or 2D menu calls.
                 if self.pending_action.is_none() && self.active_video.is_none() {
                     if let Some(target) = world.game_flow.take_pending_map() {
+                        if let Some(mut rec) = self.recorder.take() {
+                            rec.note_changemap(&target);
+                            match rec.finish_and_save(world) {
+                                Ok((p, clip)) => log::info!(
+                                    "{}: auto-saved replay on ChangeMap -> `{target}`: {} ({} frames)",
+                                    self.name,
+                                    p.display(),
+                                    clip.frames.len()
+                                ),
+                                Err(e) => log::warn!("{}: failed to auto-save replay: {e}", self.name),
+                            }
+                        }
                         let videos = world.game_flow.take_videos_for_transition();
                         let lang_idx = world.language_index();
                         world.sync_live_progress_to_save();
@@ -2987,6 +3075,24 @@ impl LevelView {
         if let Some(at) = self.teleport.take() {
             self.bring_player_to(at);
         }
+        if self.rebinding_action.is_none() && ui.input(|i| i.key_pressed(Key::F10)) {
+            self.toggle_recording();
+        }
+        if self.recorder.is_none() {
+            if let Some(path) = self.pending_record_path.take() {
+                let orbit = self
+                    .play
+                    .as_ref()
+                    .map_or((self.camera.yaw, self.camera.pitch, 5.5), |p| p.camera_orbit());
+                if let State::Ready(scene) = &mut self.state {
+                    if let Some(world) = scene.world_mut() {
+                        self.recorder = Some(crate::replay::ReplayRecorder::start(
+                            &self.name, path, world, orbit, false,
+                        ));
+                    }
+                }
+            }
+        }
         let Some(play) = self.play.as_mut() else { return (None, false) };
         play.set_camera_prefs(settings.display.camera_distance, settings.display.camera_auto_center);
         let [mouse_dx, mouse_dy] = play.take_mouse_delta();
@@ -3074,8 +3180,14 @@ impl LevelView {
             self.play = None;
             return (None, false);
         };
+        let mut rec_cancel_rocket_aim = false;
+        let mut rec_rocket_steer: Option<[f32; 2]> = None;
+        let mut rec_razorfly_steer: Option<[f32; 2]> = None;
+        let mut rec_orient_fwd: Option<Vec3> = None;
+        let mut rec_skip_stage = false;
         if can_cancel_rocket_aim && (rmb_pressed || cancel_aim_key || pad.east_pressed) && world.cancel_shock_rocket_aim() {
             is_shock_rocket = false;
+            rec_cancel_rocket_aim = true;
             play.recenter_behind(facing);
             // Consume the cancel press cleanly so Rayman doesn't also strafe/crouch/grimace on this frame.
             input.mouse_buttons.remove(&1);
@@ -3091,6 +3203,7 @@ impl LevelView {
             let sens = settings.controller.camera_sensitivity.clamp(0.4, 2.2);
             let rocket_dx = mouse_dx + sx * 790.0 * sens * dt;
             let rocket_dy = mouse_dy - sy * 625.0 * sens * dt;
+            rec_rocket_steer = Some([rocket_dx, rocket_dy]);
             world.steer_shock_rocket(rocket_dx, rocket_dy);
         } else if razorfly_mode.is_some() {
             // Direct steering for `Tower_30`'s Armaguiddon (`Mic_mRazorFly`).
@@ -3100,11 +3213,13 @@ impl LevelView {
             let sens = settings.controller.camera_sensitivity.clamp(0.4, 2.2);
             let rf_dx = mouse_dx + sx * 790.0 * sens * dt;
             let rf_dy = mouse_dy - sy * 625.0 * sens * dt;
+            rec_razorfly_steer = Some([rf_dx, rf_dy]);
             world.steer_razorfly(rf_dx, rf_dy, dt);
         } else if (rmb_down || pad.strafe) && !now_fp && !is_scripted && world.lock_target_position().is_none() {
             // Holding RMB or R1/R2 (Strafe/Lock-on) without a target orients Rayman
             // along the camera's horizontal aim so navigating narrow ledges is effortless.
             let cam_fwd = Vec3::new(self.camera.yaw.cos(), self.camera.yaw.sin(), 0.0);
+            rec_orient_fwd = Some(cam_fwd);
             world.orient_player_to(cam_fwd, dt);
         }
         if now_fp != was_fp {
@@ -3188,6 +3303,7 @@ impl LevelView {
             if skip_key || pad_skip {
                 if let Some(world) = scene.world_mut() {
                     if let Some((kind, target)) = world.skip_stage_with_full_score() {
+                        rec_skip_stage = true;
                         self.ach_events.stage_skipped = true;
                         log::info!("{}: player skipped stage {:?} -> `{target}`", self.name, kind);
                     }
@@ -3235,6 +3351,21 @@ impl LevelView {
                     world.sync_camera(self.camera.position, self.camera.forward());
                 }
             }
+        }
+        if let (Some(rec), Some(world)) = (&mut self.recorder, scene.world()) {
+            let frame = crate::replay::ReplayFrame::from_play_input(
+                dt,
+                &world.input,
+                self.camera.position,
+                self.camera.forward(),
+                now_fp.then_some(fp_zoom),
+                rec_rocket_steer,
+                rec_razorfly_steer,
+                rec_orient_fwd,
+                rec_cancel_rocket_aim,
+                rec_skip_stage,
+            );
+            rec.record_frame(frame, world);
         }
         if let Some((prev_player, prev_cam)) = self.last_play_pos {
             let p_jump = prev_player.distance(position);
@@ -3478,6 +3609,25 @@ impl LevelView {
                 crate::hud::draw_stat_popups(&painter, safe_frame, &self.stat_popups, &hud, true, cinemascope, classic_hud_on, lang);
                 ui.ctx().request_repaint();
             }
+        }
+        if let Some(rec) = &self.recorder {
+            let secs = rec.elapsed_secs();
+            let mins = (secs / 60.0) as u32;
+            let rem = secs % 60.0;
+            let pulse = 0.55 + 0.45 * (secs * 5.0).sin().abs();
+            let label = format!("REC  {:02}:{:04.1} · {}f (F10 stop)", mins, rem, rec.frame_count());
+            let galley = painter.layout_no_wrap(label, semibold(13.0), MIST);
+            let pill_size = egui::vec2(galley.size().x + 34.0, galley.size().y + 12.0);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(screen.max.x - pill_size.x - 18.0, screen.min.y + 18.0),
+                pill_size,
+            );
+            let red = egui::Color32::from_rgb(235, 58, 66);
+            painter.rect_filled(rect, 9.0, NIGHT.gamma_multiply(0.84));
+            painter.rect_stroke(rect, 9.0, egui::Stroke::new(1.1, red.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+            painter.circle_filled(egui::pos2(rect.min.x + 13.0, rect.center().y), 4.5, red.gamma_multiply(pulse));
+            painter.galley(egui::pos2(rect.min.x + 24.0, rect.center().y - galley.size().y * 0.5), galley, MIST);
+            ui.ctx().request_repaint();
         }
         if self.show_debug_hud {
             let pad = 18.0;
@@ -7884,20 +8034,419 @@ fn texture_index(archives: &[(String, Arc<CntArchive>)]) -> HashMap<String, (usi
     index
 }
 
-/// Behind and above where Rayman starts, or overlooking the level.
+/// Chest/head height above Rayman's feet used as the raycast anchor for `start_camera`.
+const START_CAM_ANCHOR_Z: f32 = 1.6;
+/// Preferred horizontal pullback distance behind Rayman (matches classic default when clear).
+const START_CAM_DIST: f32 = 3.0;
+/// Preferred initial eye height above Rayman's feet (matches classic default when clear).
+const START_CAM_EYE_Z: f32 = 2.0;
+/// Margin kept between the camera eye and any blocking wall along the ray.
+const START_CAM_WALL_MARGIN: f32 = 0.45;
+/// Minimum unobstructed clearance behind Rayman before rotating around to find open space.
+const START_CAM_MIN_PREFERRED_CLEAR: f32 = 0.95;
+/// Lateral clearance checked on `±right` so the near plane never clips adjacent cave/corridor walls.
+const START_CAM_SIDE_MARGIN: f32 = 0.62;
+/// Minimum vertical clearance above solid floors / below solid ceilings.
+const START_CAM_FLOOR_CLEAR: f32 = 0.55;
+const START_CAM_CEIL_CLEAR: f32 = 0.50;
+/// Frustum-corner sightline offsets checked from `anchor` to `eye`.
+const START_CAM_FRUSTUM_SIDE: f32 = 0.48;
+const START_CAM_FRUSTUM_UP: f32 = 0.30;
+const START_CAM_FRUSTUM_DOWN: f32 = 0.32;
+/// Candidate horizontal yaw offsets (degrees around `-facing`) probed when behind-Rayman is cramped.
+const START_CAM_YAW_OFFSETS_DEG: [f32; 6] = [0.0, 35.0, -35.0, 70.0, -70.0, 180.0];
+
+struct StartCamCandidate {
+    eye: Vec3,
+    yaw_offset_deg: f32,
+    dist: f32,
+    side_clear: f32,
+    frustum_clear: bool,
+    los_clear: bool,
+}
+
+/// Returns Rayman's chest/head raycast anchor (`pos + Z*1.6`), clamped below any
+/// low ceiling and lifted clear if a floor slab cuts right through chest height.
+fn safe_rayman_anchor(pos: Vec3, collision: &CollisionWorld) -> Vec3 {
+    let mut anchor = pos + Vec3::Z * START_CAM_ANCHOR_Z;
+    let chest_lo = pos + Vec3::Z * 0.5;
+    let ceil = collision.ray(chest_lo, anchor + Vec3::Z * 0.35, true);
+    if let Some(c) = ceil {
+        let max_z = (c.point.z - 0.25).max(chest_lo.z);
+        if anchor.z > max_z {
+            anchor.z = max_z;
+        }
+    }
+    let probe_top_z = match ceil {
+        Some(c) => (c.point.z - 0.02).min(anchor.z + 0.35),
+        None => anchor.z + 0.35,
+    };
+    let probe_bot_z = anchor.z - 0.35;
+    if probe_top_z > probe_bot_z + 0.01 {
+        if let Some(floor) = collision
+            .ray(
+                Vec3::new(anchor.x, anchor.y, probe_top_z),
+                Vec3::new(anchor.x, anchor.y, probe_bot_z),
+                true,
+            )
+            .filter(|h| h.normal.z > 0.35)
+        {
+            let lifted_z = floor.point.z + 0.45;
+            anchor.z = match ceil {
+                Some(c) => lifted_z.min((c.point.z - 0.20).max(anchor.z)),
+                None => lifted_z,
+            };
+        }
+    }
+    anchor
+}
+
+/// Keeps `eye` clear of floor slabs (`+0.55u` above) and low ceilings (`-0.50u` below)
+/// without breaking line-of-sight to `anchor` or teleporting across thin ceilings/overhangs.
+fn adjust_eye_vertical(anchor: Vec3, mut eye: Vec3, collision: &CollisionWorld) -> Vec3 {
+    let ceil_close = collision.ray(eye, eye + Vec3::Z * START_CAM_CEIL_CLEAR, true);
+    let probe_top_z = match ceil_close {
+        Some(c) => (c.point.z - 0.02).min(eye.z + 0.35),
+        None => eye.z + 0.35,
+    };
+    let probe_bot_z = eye.z - START_CAM_FLOOR_CLEAR;
+    let floor_hit = if probe_top_z > probe_bot_z + 0.01 {
+        collision
+            .ray(
+                Vec3::new(eye.x, eye.y, probe_top_z),
+                Vec3::new(eye.x, eye.y, probe_bot_z),
+                true,
+            )
+            .filter(|h| h.normal.z > 0.35)
+    } else {
+        None
+    };
+
+    if let Some(floor) = floor_hit {
+        let want_z = floor.point.z + START_CAM_FLOOR_CLEAR;
+        if want_z > eye.z {
+            let ceil_above = collision.ray(
+                Vec3::new(eye.x, eye.y, floor.point.z + 0.05),
+                Vec3::new(eye.x, eye.y, want_z + START_CAM_CEIL_CLEAR),
+                true,
+            );
+            let target_z = match ceil_above {
+                Some(c) => {
+                    let max_z = c.point.z - START_CAM_CEIL_CLEAR;
+                    if want_z <= max_z {
+                        want_z
+                    } else {
+                        ((floor.point.z + c.point.z) * 0.5).max(floor.point.z + 0.15)
+                    }
+                }
+                None => want_z,
+            };
+            let candidate = Vec3::new(eye.x, eye.y, target_z);
+            if collision.ray(anchor, candidate, false).is_none() {
+                eye = candidate;
+            } else if floor.point.z > eye.z {
+                // Lifting over this upward-facing slab breaks LOS to `anchor`, so it is an
+                // overhead balcony/floor above `eye`; drop cleanly beneath it instead.
+                let under_z = floor.point.z - START_CAM_CEIL_CLEAR;
+                let floor_below = collision
+                    .ray(eye, Vec3::new(eye.x, eye.y, under_z - START_CAM_FLOOR_CLEAR), true)
+                    .filter(|h| h.normal.z > 0.35);
+                let safe_under = match floor_below {
+                    Some(fb) => under_z.max((fb.point.z + floor.point.z) * 0.5),
+                    None => under_z,
+                };
+                let under = Vec3::new(eye.x, eye.y, safe_under);
+                if collision.ray(anchor, under, false).is_none() {
+                    eye = under;
+                }
+            }
+        }
+    } else if let Some(ceil) = ceil_close {
+        let want_z = ceil.point.z - START_CAM_CEIL_CLEAR;
+        if want_z < eye.z {
+            let floor_below = collision
+                .ray(eye, Vec3::new(eye.x, eye.y, want_z - START_CAM_FLOOR_CLEAR), true)
+                .filter(|h| h.normal.z > 0.35);
+            let target_z = match floor_below {
+                Some(fb) => {
+                    let min_z = fb.point.z + START_CAM_FLOOR_CLEAR;
+                    if want_z >= min_z {
+                        want_z
+                    } else {
+                        ((fb.point.z + ceil.point.z) * 0.5).min(ceil.point.z - 0.15)
+                    }
+                }
+                None => want_z,
+            };
+            let candidate = Vec3::new(eye.x, eye.y, target_z);
+            if collision.ray(anchor, candidate, false).is_none() {
+                eye = candidate;
+            }
+        }
+    }
+    eye
+}
+
+/// Checks `±right * START_CAM_SIDE_MARGIN` around `eye` and nudges away from close side walls
+/// (e.g. narrow cave tunnels like `Knaar_30`) without pushing into an opposite wall or breaking LOS.
+fn adjust_eye_lateral(anchor: Vec3, eye: Vec3, right: Vec3, collision: &CollisionWorld) -> (Vec3, f32) {
+    let d_r = collision
+        .ray(eye, eye + right * START_CAM_SIDE_MARGIN, false)
+        .map_or(START_CAM_SIDE_MARGIN, |h| h.distance);
+    let d_l = collision
+        .ray(eye, eye - right * START_CAM_SIDE_MARGIN, false)
+        .map_or(START_CAM_SIDE_MARGIN, |h| h.distance);
+
+    if d_r >= START_CAM_SIDE_MARGIN && d_l >= START_CAM_SIDE_MARGIN {
+        return (eye, START_CAM_SIDE_MARGIN);
+    }
+
+    let shift = if d_l < START_CAM_SIDE_MARGIN && d_r >= START_CAM_SIDE_MARGIN {
+        let need = START_CAM_SIDE_MARGIN - d_l;
+        let room_r = collision
+            .ray(eye, eye + right * (START_CAM_SIDE_MARGIN + need), false)
+            .map_or(START_CAM_SIDE_MARGIN + need, |h| h.distance);
+        let avail_r = (room_r - START_CAM_SIDE_MARGIN).max(0.0);
+        if avail_r >= need {
+            need
+        } else {
+            ((room_r - d_l) * 0.5).max(0.0)
+        }
+    } else if d_r < START_CAM_SIDE_MARGIN && d_l >= START_CAM_SIDE_MARGIN {
+        let need = START_CAM_SIDE_MARGIN - d_r;
+        let room_l = collision
+            .ray(eye, eye - right * (START_CAM_SIDE_MARGIN + need), false)
+            .map_or(START_CAM_SIDE_MARGIN + need, |h| h.distance);
+        let avail_l = (room_l - START_CAM_SIDE_MARGIN).max(0.0);
+        if avail_l >= need {
+            -need
+        } else {
+            -((room_l - d_r) * 0.5).max(0.0)
+        }
+    } else {
+        (d_r - d_l) * 0.5
+    };
+
+    if shift.abs() > 1e-3 {
+        let nudged = eye + right * shift;
+        if collision.ray(eye, nudged, false).is_none() && collision.ray(anchor, nudged, false).is_none() {
+            let settled = adjust_eye_vertical(anchor, nudged, collision);
+            let new_r = collision
+                .ray(settled, settled + right * START_CAM_SIDE_MARGIN, false)
+                .map_or(START_CAM_SIDE_MARGIN, |h| h.distance);
+            let new_l = collision
+                .ray(settled, settled - right * START_CAM_SIDE_MARGIN, false)
+                .map_or(START_CAM_SIDE_MARGIN, |h| h.distance);
+            return (settled, new_r.min(new_l));
+        }
+    }
+
+    (eye, d_r.min(d_l))
+}
+
+/// Tests four frustum-edge sightline rays (`±right`, `+Z`, `-Z` around `eye`) from `anchor`,
+/// returning the earliest hit fraction if a doorway jamb, curving cave wall, or floor lip clips the lens.
+fn check_frustum_clear(anchor: Vec3, eye: Vec3, right: Vec3, collision: &CollisionWorld) -> Option<f32> {
+    let offsets = [
+        right * START_CAM_FRUSTUM_SIDE,
+        -right * START_CAM_FRUSTUM_SIDE,
+        Vec3::Z * START_CAM_FRUSTUM_UP,
+        -Vec3::Z * START_CAM_FRUSTUM_DOWN,
+    ];
+    let mut min_frac: Option<f32> = None;
+    for off in offsets {
+        let end = eye + off;
+        let len = (end - anchor).length();
+        if len < 1e-4 {
+            continue;
+        }
+        if let Some(hit) = collision.ray(anchor, end, false) {
+            let frac = (hit.distance / len).clamp(0.0, 1.0);
+            if frac < 0.995 {
+                min_frac = Some(min_frac.map_or(frac, |m| m.min(frac)));
+            }
+        }
+    }
+    min_frac
+}
+
+fn evaluate_start_cam_candidate(
+    anchor: Vec3,
+    dir_xy: Vec3,
+    yaw_offset_deg: f32,
+    collision: &CollisionWorld,
+) -> StartCamCandidate {
+    let dz = START_CAM_EYE_Z - START_CAM_ANCHOR_Z;
+    let desired_eye = anchor + dir_xy * START_CAM_DIST + Vec3::Z * dz;
+    let ray_vec = desired_eye - anchor;
+    let full_len = ray_vec.length();
+    let ray_dir = ray_vec / full_len.max(1e-5);
+
+    let initial_eye = match collision.ray(anchor, desired_eye, false) {
+        None => desired_eye,
+        Some(hit) => {
+            let safe = if hit.distance > START_CAM_WALL_MARGIN {
+                (hit.distance - START_CAM_WALL_MARGIN).min(full_len)
+            } else {
+                (hit.distance * 0.5).max(0.05)
+            };
+            anchor + ray_dir * safe
+        }
+    };
+
+    let vert_eye = adjust_eye_vertical(anchor, initial_eye, collision);
+    let fwd_xy = Vec3::new(anchor.x - vert_eye.x, anchor.y - vert_eye.y, 0.0).normalize_or(-dir_xy);
+    let right = fwd_xy.cross(Vec3::Z).normalize_or(Vec3::Y);
+    let (mut eye, mut side_clear) = adjust_eye_lateral(anchor, vert_eye, right, collision);
+
+    let mut frustum_clear = true;
+    if let Some(min_frac) = check_frustum_clear(anchor, eye, right, collision) {
+        let cur_vec = eye - anchor;
+        let cur_len = cur_vec.length();
+        if cur_len > 0.1 {
+            let pull_len = (cur_len * min_frac - 0.25).max(0.35).min(cur_len);
+            let pulled = anchor + (cur_vec / cur_len) * pull_len;
+            let pulled = adjust_eye_vertical(anchor, pulled, collision);
+            let (pulled, pulled_side) = adjust_eye_lateral(anchor, pulled, right, collision);
+            if collision.ray(anchor, pulled, false).is_none() {
+                eye = pulled;
+                side_clear = pulled_side;
+            }
+        }
+        frustum_clear = check_frustum_clear(anchor, eye, right, collision).is_none();
+    }
+
+    let los_clear = collision.ray(anchor, eye, false).is_none();
+    let dist = eye.distance(anchor);
+    StartCamCandidate { eye, yaw_offset_deg, dist, side_clear, frustum_clear, los_clear }
+}
+
+fn score_start_cam_candidate(c: &StartCamCandidate) -> f32 {
+    let los_bonus = if c.los_clear { 10.0 } else { 0.0 };
+    let frustum_bonus = if c.frustum_clear { 2.0 } else { 0.0 };
+    let side_bonus = (c.side_clear / START_CAM_SIDE_MARGIN).clamp(0.0, 1.0);
+    let yaw_penalty = (c.yaw_offset_deg.abs() / 180.0) * 1.40;
+    los_bonus + frustum_bonus + side_bonus + c.dist.min(START_CAM_DIST) - yaw_penalty
+}
+
+/// Places the initial viewer camera around Rayman (`pos`, horizontal `facing`), guarding against
+/// walls, floor slabs, low ceilings, and near-plane side-wall clips via static `CollisionWorld` rays.
+fn place_start_camera(pos: Vec3, facing: Vec3, collision: &CollisionWorld) -> FlyCamera {
+    let facing = Vec3::new(facing.x, facing.y, 0.0).normalize_or(Vec3::X);
+    let back = -facing;
+    let anchor = safe_rayman_anchor(pos, collision);
+
+    let preferred = evaluate_start_cam_candidate(anchor, back, 0.0, collision);
+    let best = if preferred.los_clear && preferred.dist >= START_CAM_MIN_PREFERRED_CLEAR {
+        preferred
+    } else {
+        let mut best = preferred;
+        let mut best_score = score_start_cam_candidate(&best);
+        for &yaw_deg in &START_CAM_YAW_OFFSETS_DEG[1..] {
+            let (s, c) = yaw_deg.to_radians().sin_cos();
+            let dir_xy = Vec3::new(back.x * c - back.y * s, back.x * s + back.y * c, 0.0);
+            let cand = evaluate_start_cam_candidate(anchor, dir_xy, yaw_deg, collision);
+            let score = score_start_cam_candidate(&cand);
+            if score > best_score {
+                best = cand;
+                best_score = score;
+            }
+        }
+        best
+    };
+
+    let upper_body = pos + Vec3::Z * 1.4;
+    let raw_target = if best.yaw_offset_deg.abs() <= 45.0 {
+        let nominal = pos + facing * 12.0 + Vec3::Z * 1.0;
+        if best.yaw_offset_deg == 0.0
+            && (best.eye - (pos + back * START_CAM_DIST + Vec3::Z * START_CAM_EYE_Z)).length() < 0.05
+        {
+            nominal
+        } else {
+            let forward_target = match collision.ray(anchor, nominal, false) {
+                Some(hit) if hit.distance < 2.5 => upper_body,
+                Some(hit) => {
+                    let dir = (nominal - anchor).normalize_or(facing);
+                    anchor + dir * (hit.distance - 0.35).max(0.5)
+                }
+                None => nominal,
+            };
+            if collision
+                .ray(best.eye, forward_target, false)
+                .is_some_and(|h| h.distance < best.eye.distance(anchor) + 1.0)
+            {
+                upper_body
+            } else {
+                forward_target
+            }
+        }
+    } else {
+        upper_body
+    };
+    let target = if (raw_target - best.eye).length_squared() < 0.04 {
+        best.eye + facing
+    } else {
+        raw_target
+    };
+    FlyCamera::looking_at(best.eye, target)
+}
+
+/// Behind and above where Rayman starts, guarded against wall/floor/ceiling
+/// clipping, or overlooking the level when no Rayman placement exists.
 fn start_camera(level: &Level, data: &LevelSceneData) -> FlyCamera {
+    // On `ship_map` ("Special Invaders"), Ubisoft parked `Rayman` off-stage outside
+    // the station over empty space; anchor the opening view on the playable shuttle inside the bay.
+    if data.level_name.eq_ignore_ascii_case("ship_map") {
+        if let Some(world) = data.world.as_ref() {
+            if let Some(shuttle) = world.find("FHF_Mic_mFabShuttle") {
+                let a = &world.actors[shuttle];
+                let pos = a.position();
+                let facing = a.sighting();
+                return place_start_camera(pos, facing, &data.camera_collision);
+            }
+        }
+    }
     let is_rayman = |at| level.scene.nodes.iter().any(|n| n.at == at && n.title().eq_ignore_ascii_case("rayman"));
     if let Some((_, t)) = level.header.fix_character_placements.iter().find(|(at, _)| is_rayman(*at)) {
         let pos = Vec3::from(t.position());
         // characters face along their -Y axis
         let facing = -Vec3::new(t.columns[1][0], t.columns[1][1], 0.0).normalize_or(Vec3::X);
-        let eye = pos - facing * 3.0 + Vec3::Z * 2.0;
-        return FlyCamera::looking_at(eye, pos + facing * 12.0 + Vec3::Z * 1.0);
+        // Check if Rayman's static staging placement is trapped inside a closed boiler/archway
+        // (e.g. `Tower_40` / `fact_34` where the level's tick-0 script warps Rayman into the arena)
+        // and fall back to `StdCamer` when its initial view is cleanly in open space.
+        let cam = place_start_camera(pos, facing, &data.camera_collision);
+        let anchor = pos + Vec3::Z * START_CAM_ANCHOR_Z;
+        let world_blocked_eye = data.world.as_ref().is_some_and(|w| {
+            w.collision.ray(anchor, cam.position, false).is_some()
+                || w.collision.ray(cam.position, cam.position + cam.forward() * 1.5, false).is_some()
+        });
+        let static_blocked_fwd = data
+            .camera_collision
+            .ray(cam.position, cam.position + cam.forward() * 1.8, false)
+            .is_some();
+        if world_blocked_eye || static_blocked_fwd {
+            if let Some(world) = data.world.as_ref() {
+                if let Some((sc_pos, sc_tgt, _)) = world.camera_view() {
+                    if sc_pos.is_finite()
+                        && sc_tgt.is_finite()
+                        && sc_pos.distance(sc_tgt) > 0.5
+                        && data.camera_collision.ray(sc_pos, sc_pos + (sc_tgt - sc_pos).normalize_or(Vec3::X) * 1.2, false).is_none()
+                    {
+                        return FlyCamera::looking_at(sc_pos, sc_tgt);
+                    }
+                }
+            }
+            // Otherwise retry against the physics `CollisionWorld` (which includes SPO walls like boilers).
+            if let Some(world) = data.world.as_ref() {
+                return place_start_camera(pos, facing, &world.collision);
+            }
+        }
+        return cam;
     }
     match data.bounds {
         Some((lo, hi)) => {
             let center = (lo + hi) * 0.5;
-            let size = (hi - lo).max_element();
+            let size = (hi - lo).max_element().max(1.0);
             FlyCamera::looking_at(center + Vec3::new(-0.4, -0.4, 0.3) * size, center)
         }
         None => FlyCamera::new(Vec3::ZERO, 0.0, 0.0),
@@ -8246,5 +8795,130 @@ fn localize_quicksave_block_reason(reason: &'static str, lang: Language) -> &'st
             "Schnellspeichern auf gefährlichem Untergrund nicht möglich",
         ),
         _ => reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use r3_sim::collide::Surface;
+
+    fn add_quad(world: &mut CollisionWorld, a: Vec3, b: Vec3, c: Vec3, d: Vec3, normal: Vec3) {
+        for (p, q, r) in [(a, b, c), (a, c, d)] {
+            world.add(Surface { a: p, b: q, c: r, normal, flags: 0, ai_type: 0, spo: None });
+        }
+    }
+
+    #[test]
+    fn start_camera_clamps_wall_rotates_from_tight_back_wall_lifts_above_floor_and_clears_side_wall() {
+        let anchor = Vec3::new(0.0, 0.0, START_CAM_ANCHOR_Z);
+
+        // 1. Open space: sits at preferred behind-Rayman position looking along +X.
+        let empty = CollisionWorld::default();
+        let open = place_start_camera(Vec3::ZERO, Vec3::X, &empty);
+        assert!((open.position - Vec3::new(-START_CAM_DIST, 0.0, START_CAM_EYE_Z)).length() < 1e-3);
+        assert!(open.forward().x > 0.98, "expected forward look along +X, got {:?}", open.forward());
+
+        // 2. Wall between anchor and desired_eye at x = -2.0: pulls forward by WALL_MARGIN.
+        let mut mid_wall = CollisionWorld::default();
+        add_quad(
+            &mut mid_wall,
+            Vec3::new(-2.0, -8.0, -4.0),
+            Vec3::new(-2.0, 8.0, -4.0),
+            Vec3::new(-2.0, 8.0, 8.0),
+            Vec3::new(-2.0, -8.0, 8.0),
+            Vec3::X,
+        );
+        let pulled = place_start_camera(Vec3::ZERO, Vec3::X, &mid_wall);
+        assert!(
+            pulled.position.x > -2.0 + START_CAM_WALL_MARGIN - 0.02 && pulled.position.x < -1.0,
+            "camera must stop WALL_MARGIN in front of wall at x=-2.0, got {:?}",
+            pulled.position
+        );
+        assert!(pulled.position.y.abs() < 0.05, "camera should stay behind Rayman, got {:?}", pulled.position);
+        assert!(pulled.forward().x > 0.95, "camera should still look forward, got {:?}", pulled.forward());
+        assert!(mid_wall.ray(anchor, pulled.position, false).is_none());
+
+        // 3. Wall immediately behind Rayman (0.5u behind): rotates to an unobstructed open angle
+        //    and aims cleanly at Rayman's upper body instead of staring into the wall.
+        let mut tight_wall = CollisionWorld::default();
+        add_quad(
+            &mut tight_wall,
+            Vec3::new(-0.5, -10.0, -4.0),
+            Vec3::new(-0.5, 10.0, -4.0),
+            Vec3::new(-0.5, 10.0, 8.0),
+            Vec3::new(-0.5, -10.0, 8.0),
+            Vec3::X,
+        );
+        let rotated = place_start_camera(Vec3::ZERO, Vec3::X, &tight_wall);
+        assert!(
+            rotated.position.x > 0.0 && rotated.position.distance(anchor) > 2.5,
+            "camera must rotate out into open space when wall is 0.5u behind, got {:?}",
+            rotated.position
+        );
+        assert!(tight_wall.ray(anchor, rotated.position, false).is_none());
+        let to_rayman = (Vec3::new(0.0, 0.0, 1.4) - rotated.position).normalize();
+        assert!(
+            to_rayman.dot(rotated.forward()) > 0.95,
+            "rotated camera must aim at Rayman's upper body, got fwd={:?} vs to_rayman={:?}",
+            rotated.forward(),
+            to_rayman
+        );
+
+        // 4a. Floor slab at z = 1.55 behind Rayman (within floor clearance of eye.z = 1.80): lifts clear.
+        let mut low_slab = CollisionWorld::default();
+        add_quad(
+            &mut low_slab,
+            Vec3::new(-6.0, -6.0, 1.55),
+            Vec3::new(-1.0, -6.0, 1.55),
+            Vec3::new(-1.0, 6.0, 1.55),
+            Vec3::new(-6.0, 6.0, 1.55),
+            Vec3::Z,
+        );
+        let lifted_low = place_start_camera(Vec3::ZERO, Vec3::X, &low_slab);
+        assert!(
+            lifted_low.position.z >= 1.55 + START_CAM_FLOOR_CLEAR - 0.02,
+            "camera must lift clear of z=1.55 floor slab, got {:?}",
+            lifted_low.position
+        );
+        assert!(low_slab.ray(anchor, lifted_low.position, false).is_none());
+
+        // 4b. Floor slab at z = START_CAM_EYE_Z + 0.10 behind Rayman (raw desired_eye spawns embedded inside):
+        //     lifts clear above slab_z + START_CAM_FLOOR_CLEAR while preserving unobstructed LOS.
+        let high_slab_z = START_CAM_EYE_Z + 0.10;
+        let mut high_slab = CollisionWorld::default();
+        add_quad(
+            &mut high_slab,
+            Vec3::new(-6.0, -6.0, high_slab_z),
+            Vec3::new(-2.4, -6.0, high_slab_z),
+            Vec3::new(-2.4, 6.0, high_slab_z),
+            Vec3::new(-6.0, 6.0, high_slab_z),
+            Vec3::Z,
+        );
+        let lifted_high = place_start_camera(Vec3::ZERO, Vec3::X, &high_slab);
+        assert!(
+            lifted_high.position.z >= high_slab_z + START_CAM_FLOOR_CLEAR - 0.02,
+            "camera must lift out of embedded z={high_slab_z} floor slab, got {:?}",
+            lifted_high.position
+        );
+        assert!(high_slab.ray(anchor, lifted_high.position, false).is_none());
+
+        // 5. Close left cave wall (y = +0.20): nudges right to maintain START_CAM_SIDE_MARGIN clearance.
+        let mut side_wall = CollisionWorld::default();
+        add_quad(
+            &mut side_wall,
+            Vec3::new(-6.0, 0.20, -4.0),
+            Vec3::new(2.0, 0.20, -4.0),
+            Vec3::new(2.0, 0.20, 8.0),
+            Vec3::new(-6.0, 0.20, 8.0),
+            Vec3::NEG_Y,
+        );
+        let nudged = place_start_camera(Vec3::ZERO, Vec3::X, &side_wall);
+        assert!(
+            nudged.position.y <= 0.20 - START_CAM_SIDE_MARGIN + 0.02,
+            "camera must nudge away from close left wall at y=0.20, got {:?}",
+            nudged.position
+        );
+        assert!(side_wall.ray(anchor, nudged.position, false).is_none());
     }
 }

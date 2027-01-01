@@ -1990,6 +1990,626 @@ fn shade_light_shaft(in: VertexOut, tex_luma: f32, n_geo: vec3<f32>, view: vec3<
     return vec4<f32>(rgb, 1.0);
 }
 
+// Mode 8 (`lande/lan_dallemagic.gf`, `lande/lan_balconad.gf`, `concile/con_jumpad.gf`,
+// `concile/con_fairylumad.gf`, `knagrott/beam_symb.gf`, `knagrott/beam_symb2.gf`, additive):
+// animated pulsing HDR bioluminescent runes & hieroglyphs. Pure-black AND alpha=0 texels
+// output exact `0.0` so carved stone POM relief underneath stays razor-crisp with zero
+// dark patches, while rune grooves pulse with scrolling plasma & rising sparks tinted
+// cleanly by `material.water2.yzw` (cyan-violet / emerald-teal / golden-amber).
+fn shade_spectral_runes(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    duvx: vec2<f32>,
+    duvy: vec2<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let c0 = t0_raw.rgb * t0_raw.a;
+    let peak0 = max(c0.r, max(c0.g, c0.b));
+
+    // Crisp 4-tap carved-groove relief & soft outer rune aura using precomputed derivatives
+    // (safe in any control flow; zero implicit derivatives; premultiplied by `.a` for
+    // alpha-masked textures like `knagrott/beam_symb.gf`).
+    let eps = clamp(max(length(duvx), length(duvy)) * 1.65, 0.003, 0.014);
+    let sr_s = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>( eps, 0.0), duvx, duvy);
+    let sl_s = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(-eps, 0.0), duvx, duvy);
+    let su_s = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(0.0,  eps), duvx, duvy);
+    let sd_s = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(0.0, -eps), duvx, duvy);
+    let sr = sr_s.rgb * sr_s.a;
+    let sl = sl_s.rgb * sl_s.a;
+    let su = su_s.rgb * su_s.a;
+    let sd = sd_s.rgb * sd_s.a;
+    let pr = max(sr.r, max(sr.g, sr.b));
+    let pl = max(sl.r, max(sl.g, sl.b));
+    let pu = max(su.r, max(su.g, su.b));
+    let pd = max(sd.r, max(sd.g, sd.b));
+    let p_avg = (pr + pl + pu + pd) * 0.25;
+    let p_max = max(peak0, p_avg);
+
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    if (p_max <= 0.004 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let grad_mag = length(vec2<f32>(pr - pl, pu - pd));
+    let rune_core = smoothstep(0.06, 0.56, peak0);
+    let rune_halo = smoothstep(0.012, 0.34, max(peak0, p_avg * 0.90));
+    let groove_bevel = clamp(grad_mag * 0.65, 0.0, 0.55) * rune_core;
+    let hot_ridge = smoothstep(0.46, 0.95, peak0);
+
+    // Organic dual-wave bioluminescent breathing pulse across world slabs & pictograms
+    let wp = in.world;
+    let pulse_a = 0.5 + 0.5 * sin(t * 1.85 + wp.x * 0.22 + wp.y * 0.19 - wp.z * 0.14);
+    let pulse_b = 0.5 + 0.5 * sin(t * 3.05 - in.uv0.x * 8.4 + in.uv0.y * 5.2 + sin(wp.x * 0.32 + wp.y * 0.26) * 1.6);
+    let breath = 0.76 + 0.26 * pulse_a + 0.18 * (pulse_b * pulse_b);
+
+    // Subtle flowing ectoplasmic plasma shimmer strictly inside the carved pictogram grooves
+    let pf1 = in.uv0 * 10.5 + vec2<f32>(t * 0.44, -t * 0.68) + wp.xy * 0.07;
+    let n1 = noise2(pf1);
+    let pf2 = in.uv0 * 21.0 + vec2<f32>(-t * 0.82, -t * 1.12) + vec2<f32>(n1 * 1.55, -n1 * 0.95);
+    let plasma = smoothstep(0.22, 0.88, n1 * 0.54 + noise2(pf2) * 0.46);
+    let vein = plasma * plasma * rune_core;
+
+    // Tint-aware rune palette: exact original cyan-violet for `lan_dallemagic`/`lan_balconad`,
+    // emerald-cyan for `con_jumpad`, and solar gold/molten amber for `beam_symb*`/`con_fairylumad`.
+    let tint_in = material.water2.yzw;
+    let has_tint = dot(tint_in, vec3<f32>(1.0)) > 0.01;
+    let warm_w = select(0.0, smoothstep(0.08, 0.38, tint_in.r - tint_in.b), has_tint);
+    let teal_w = select(0.0, smoothstep(0.04, 0.22, tint_in.g - tint_in.b) * (1.0 - warm_w), has_tint);
+
+    let cool_primary = mix(vec3<f32>(0.10, 0.92, 1.24), vec3<f32>(0.12, 1.14, 0.94), teal_w);
+    let cool_secondary = mix(vec3<f32>(0.54, 0.30, 1.28), vec3<f32>(0.14, 0.68, 1.22), teal_w);
+    let cool_hot = mix(vec3<f32>(0.84, 0.99, 1.32), vec3<f32>(0.82, 1.26, 1.14), teal_w);
+
+    let warm_tint_norm = tint_in / max(max(tint_in.r, max(tint_in.g, tint_in.b)), 0.08);
+    let warm_primary = mix(vec3<f32>(1.24, 0.78, 0.16), warm_tint_norm * 1.22, 0.48);
+    let warm_secondary = mix(vec3<f32>(1.14, 0.34, 0.05), warm_tint_norm * vec3<f32>(1.04, 0.46, 0.16), 0.38);
+    let warm_hot = vec3<f32>(1.36, 1.18, 0.68);
+
+    let rune_primary = mix(cool_primary, warm_primary, warm_w);
+    let rune_secondary = mix(cool_secondary, warm_secondary, warm_w);
+    let rune_hot = mix(cool_hot, warm_hot, warm_w);
+
+    let hue_wave = 0.5 + 0.5 * sin(t * 1.35 + wp.x * 0.24 - wp.y * 0.20 + plasma * 2.8);
+    let sec_mix = clamp(0.16 + 0.46 * (1.0 - rune_core) + 0.34 * hue_wave, 0.0, 0.82);
+    let chroma_fallback = mix(vec3<f32>(0.35, 0.88, 1.0), vec3<f32>(1.0, 0.74, 0.24), warm_w);
+    let tex_chroma = mix(chroma_fallback, c0 / max(peak0, 0.08), 0.55);
+    let energy_col = mix(rune_primary, rune_secondary, sec_mix) * mix(vec3<f32>(1.0), tex_chroma, 0.36);
+
+    // Subtle grazing Fresnel lift so angled rune flagstones & bands still shimmer cleanly
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let fres_lift = 1.0 + pow(1.0 - ndv, 2.4) * 0.28;
+
+    // Gentle rising bioluminescent spark motes strictly confined to the carved rune aura
+    let mote_dist = 1.0 - smoothstep(26.0, 62.0, dist_eye);
+    let mp = wp * 3.6 + vec3<f32>(0.0, 0.0, -t * 0.62);
+    let mc = floor(mp);
+    let mf = fract(mp);
+    let mr = hash33(mc);
+    let md = length(mf - (vec3<f32>(0.24) + mr * 0.52));
+    let m_twinkle = 0.5 + 0.5 * sin(t * (3.2 + mr.y * 3.8) + mr.z * 6.2831853);
+    let mote = (1.0 - smoothstep(0.03, 0.14, md)) * step(0.70, mr.x) * (m_twinkle * m_twinkle) * rune_halo * mote_dist;
+    let mote_col = mix(rune_hot, rune_secondary * 1.25, mr.z * 0.45) * (mote * 1.35);
+
+    // Respect authored sector/script vertex color brightness while keeping hue vivid
+    let v_raw = max(in.color.rgb, vec3<f32>(0.0));
+    let v_peak = max(v_raw.r, max(v_raw.g, v_raw.b));
+    let v_tint = mix(vec3<f32>(v_peak), v_raw, 0.55);
+    let v_gain = clamp(v_tint, vec3<f32>(0.0), vec3<f32>(1.25));
+
+    let body = energy_col * (rune_halo * 0.26 + rune_core * (0.74 + 0.54 * vein)) * breath * fres_lift;
+    let hot_core = rune_hot * ((hot_ridge * 0.62 + groove_bevel * 0.46) * (0.72 + 0.36 * plasma) * breath);
+    // Stacked golden boss-arena glyph shells (`Knaar_60` `beam_symb*`) layer 2–4 deep additively;
+    // trim warm-palette gain slightly so overlapping glyphs stay rich amber-gold without whiteout.
+    let stack_trim = mix(1.0, 0.58, warm_w);
+    let raw_rgb = (body + hot_core + mote_col) * v_gain * (fade_w * stack_trim);
+    // Smooth HDR soft-knee cap: feeds crisp bloom without ever blowing out to flat white
+    let knee = mix(1.28, 0.88, warm_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(knee), vec3<f32>(0.0)) * 0.65);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 9 (`lande/lan_magicdoor02.gf`, additive): glowing ethereal cyan-violet swirling
+// rune portal streaks in `moor_60` doorways with counter-rotating spiral tendrils,
+// smooth radial & Fresnel edge falloff, breathing energy pulse, and astral spark motes.
+fn shade_magic_portal_door(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    duvx: vec2<f32>,
+    duvy: vec2<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    let p = in.uv0 - vec2<f32>(0.5, 0.5);
+    let r = length(p);
+    let outer_feather = 1.0 - smoothstep(0.36, 0.495, r);
+    if (outer_feather <= 0.002 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let ang = atan2(p.y, p.x);
+
+    // Dual counter-swirling texture samples around portal center (using precomputed gradients)
+    let rot_a = t * 0.68 + (0.48 - r) * 0.72;
+    let ca = cos(rot_a);
+    let sa = sin(rot_a);
+    let uv_a = clamp(vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca) + vec2<f32>(0.5), vec2<f32>(0.01), vec2<f32>(0.99));
+
+    let rot_b = -t * 1.05 - r * 1.10;
+    let cb = cos(rot_b);
+    let sb = sin(rot_b);
+    let uv_b = clamp(vec2<f32>(p.x * cb - p.y * sb, p.x * sb + p.y * cb) + vec2<f32>(0.5), vec2<f32>(0.01), vec2<f32>(0.99));
+
+    let ta = textureSampleGrad(tex0, samp0, uv_a, duvx, duvy).rgb;
+    let tb = textureSampleGrad(tex0, samp0, uv_b, duvx, duvy).rgb;
+    let tex_swirl = max(max(ta.r, max(ta.g, ta.b)), max(t0_raw.g, t0_raw.b) * 0.45) * 0.72
+                  + max(tb.r, max(tb.g, tb.b)) * 0.42;
+
+    // Analytical multi-arm logarithmic vortex streaks (razor-smooth at 4K, zero 128px blockiness)
+    let eye_cut = smoothstep(0.055, 0.21, r);
+    let ring_env = eye_cut * outer_feather;
+    let log_r = log(max(r, 0.035));
+    let arm1 = 0.5 + 0.5 * sin(ang * 5.0 - log_r * 8.2 - t * 2.55);
+    let arm2 = 0.5 + 0.5 * sin(ang * 8.0 - log_r * 13.0 + t * 3.25 + arm1 * 1.15);
+    let streaks = pow(arm1, 3.0) * 0.68 + pow(arm2, 4.4) * 0.48;
+
+    // Glowing inner mystic portal rim + smooth breathing energy pulse
+    let inner_rim = exp(-pow((r - 0.19) * 14.5, 2.0)) * outer_feather;
+    let breath = 0.80 + 0.20 * sin(t * 2.35 - r * 9.5);
+
+    // Orbiting ethereal spark motes caught in the swirling doorway vortex
+    let mote_ang = ang + t * 1.35 + log_r * 2.2;
+    let m_cell = floor(vec2<f32>(mote_ang * 4.5, r * 26.0));
+    let m_frac = fract(vec2<f32>(mote_ang * 4.5, r * 26.0));
+    let mh = hash2(vec2<i32>(i32(m_cell.x), i32(m_cell.y)));
+    let mh2 = hash2(vec2<i32>(i32(m_cell.x) + 31, i32(m_cell.y) + 17));
+    let m_dist = length(m_frac - vec2<f32>(0.25 + 0.5 * mh, 0.25 + 0.5 * mh2));
+    let m_spark = (1.0 - smoothstep(0.05, 0.19, m_dist)) * step(0.68, mh) * ring_env * (0.55 + 0.45 * sin(t * 5.0 + mh2 * 6.283));
+
+    // Soft Fresnel grazing falloff (avoids razor-flat quad edges at steep angles) + astral rim tint
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let fres_fade = smoothstep(0.05, 0.32, ndv) * smoothstep(0.4, 2.0, dist_eye);
+    let fres_violet = pow(1.0 - ndv, 2.1);
+
+    let cyan_col = vec3<f32>(0.18, 0.94, 1.26);
+    let violet_col = vec3<f32>(0.58, 0.28, 1.28);
+    let star_white = vec3<f32>(0.90, 0.99, 1.34);
+
+    let swirl_hue = mix(cyan_col, violet_col, clamp(smoothstep(0.18, 0.46, r) * 0.65 + fres_violet * 0.42, 0.0, 0.88));
+    let vortex_body = swirl_hue * (tex_swirl * 0.78 + streaks * ring_env * 0.86) * breath;
+    let vortex_core = star_white * ((inner_rim * 0.68 + pow(arm1 * arm2, 2.2) * ring_env * 0.75 + m_spark * 1.15) * breath);
+
+    // Honor vertex luminance/fades without letting warm wall light turn the cyan portal muddy
+    let v_raw = max(in.color.rgb, vec3<f32>(0.0));
+    let v_luma = clamp(dot(v_raw, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.15);
+    let v_gain = mix(vec3<f32>(v_luma), v_raw, 0.28);
+    let raw_rgb = (vortex_body + vortex_core) * max(v_gain, vec3<f32>(0.35) * step(0.01, v_luma)) * (fres_fade * fade_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(1.35), vec3<f32>(0.0)) * 0.58);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 10 (`sfx/ringofpower_fix.gf` & `sfx/ringofpower_slide.gf`, additive):
+// Dynamic arc-plasma charge & tornado energy rings for Rayman (all 60 levels, slots 8–16
+// & 31–33) and Razoff's harpoon energy streak (`NIN_m_Harpoon` slot 0). Preserves exact
+// `FixeDecalageTexture` charge-slide progression via `t0_raw`'s authored envelope and exact
+// Rayman powerup/charge hue via `in.color.rgb`, while adding multi-frequency harmonic plasma
+// lightning arcs, soft polygon-strip edge feathering, and subtle Doppler ripple pulses.
+fn shade_power_ring(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+    is_slide: bool,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let peak0 = max(t0_raw.r, max(t0_raw.g, t0_raw.b));
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    // Normalize authored brightness (`ringofpower_fix.gf` peaks at ~0.47, `ringofpower_slide.gf` at ~0.96)
+    let peak_norm = clamp(peak0 / select(0.46, 0.92, is_slide), 0.0, 1.0);
+    if (peak_norm <= 0.012 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    // Soft envelope strictly gated by `t0_raw` (honors `FixeDecalageTexture` charge slide!)
+    // plus soft leading-edge V feather & view-grazing card soften so 2D ribbon strips have
+    // ZERO hard polygon borders from any angle.
+    let v_span = clamp(in.uv0.y, 0.0, 1.0);
+    let edge_v = smoothstep(0.0, 0.075, v_span) * (1.0 - smoothstep(0.92, 1.0, v_span) * 0.45);
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let graze_soft = mix(0.46, 1.0, smoothstep(0.02, 0.24, ndv));
+    let env = smoothstep(0.018, 0.34, peak_norm) * edge_v * graze_soft * smoothstep(0.18, 0.75, dist_eye);
+
+    // Integer-harmonic azimuthal waves (`3, 7, 13` cycles per UV unit -> 100% seam-free wrap!)
+    let u_arc = in.uv0.x * 6.2831853;
+    let speed = select(1.0, 1.28, is_slide);
+    let flow_a = sin(u_arc * 3.0 - t * 14.5 * speed + v_span * 5.4);
+    let flow_b = sin(u_arc * 7.0 + t * 21.5 * speed - v_span * 8.8 + flow_a * 1.35);
+    let flow_c = sin(u_arc * 13.0 - t * 29.0 * speed + v_span * 13.5 + flow_b * 0.90);
+    let plasma_band = smoothstep(-0.22, 0.92, flow_a * 0.46 + flow_b * 0.34 + flow_c * 0.20);
+
+    // Twin crackling harmonic arc-lightning filaments streaming around the energy ring
+    let v_bolt1 = 0.26 + 0.15 * sin(u_arc * 4.0 - t * 18.0 * speed) + 0.085 * sin(u_arc * 11.0 + t * 27.0 * speed) + 0.04 * sin(u_arc * 19.0 - t * 35.0 * speed);
+    let bolt1 = exp(-pow((v_span - v_bolt1) / 0.072, 2.0)) * (0.52 + 0.48 * smoothstep(-0.15, 0.80, flow_b));
+    let v_bolt2 = 0.44 + 0.14 * cos(u_arc * 5.0 + t * 15.5 * speed) + 0.07 * sin(u_arc * 14.0 - t * 24.5 * speed);
+    let bolt2 = exp(-pow((v_span - v_bolt2) / 0.056, 2.0)) * (0.42 + 0.58 * smoothstep(-0.10, 0.85, flow_c));
+
+    // Subtle Doppler ripple energy pulse sweeping around the spinning ring
+    let doppler_phase = sin(u_arc * 2.0 - t * 18.5 * speed + v_span * 5.8);
+    let doppler_pulse = 0.84 + 0.24 * doppler_phase;
+    let doppler_shift = clamp(doppler_phase * 0.5 + 0.5, 0.0, 1.0);
+
+    // Shimmering golden-cyan (`ringofpower_fix.gf`) vs blazing solar-orange-gold (`ringofpower_slide.gf`)
+    // synced directly to `in.color.rgb` so Rayman's exact powerup/charge tint is preserved!
+    let core_col = select(vec3<f32>(1.18, 0.98, 0.56), vec3<f32>(1.34, 1.06, 0.44), is_slide);
+    let arc_col = select(vec3<f32>(0.34, 0.94, 1.32), vec3<f32>(1.32, 0.56, 0.10), is_slide);
+    let wake_col = select(vec3<f32>(1.04, 0.62, 0.18), vec3<f32>(1.02, 0.24, 0.05), is_slide);
+    let hot_col = select(vec3<f32>(1.28, 1.24, 1.06), vec3<f32>(1.42, 1.24, 0.78), is_slide);
+
+    let ribbon_col = mix(wake_col, mix(core_col, arc_col, doppler_shift * 0.65), smoothstep(0.15, 0.85, peak_norm * 0.68 + plasma_band * 0.42));
+    let arc_energy = arc_col * (bolt1 * 0.95) + mix(hot_col, arc_col, 0.42) * (bolt2 * 0.72);
+    let body_energy = ribbon_col * (0.48 + 0.66 * peak_norm + 0.46 * plasma_band) + hot_col * (pow(peak_norm, 2.2) * 0.45);
+
+    let raw_rgb = (body_energy + arc_energy) * max(in.color.rgb, vec3<f32>(0.0)) * (env * doppler_pulse * fade_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(1.42), vec3<f32>(0.0)) * 0.54);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 11 (`water2.x in [10.5..11.5)`, additive): Procedural volcanic magma-fire &
+// ember shock-ring shader for `Knaar_60` Reflux magma waves / fire snakes / meteors
+// (`sfx/biground.gf`) and `Tower_40` fireball impact bursts (`sfx/eclat2_impact.gf`,
+// `sfx/countdown.gf`). Combines dual-scale world-space convective FBM magma with
+// seam-free polar-UV fire filaments, glowing volcanic ember sparks, and soft turbulent
+// radial edge falloff so giant 123m fire rings look richly molten instead of stretched
+// 128x128 blurry blotches.
+fn shade_volcanic_magma_vfx(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let peak0 = max(t0_raw.r, max(t0_raw.g, t0_raw.b));
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    if (peak0 <= 0.008 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    // Polar UV coordinates around texture center `(0.5, 0.5)` for radial edge feathering
+    // and integer-harmonic fire streams (100% seam-free 360-degree wrap!).
+    let p_uv = in.uv0 - vec2<f32>(0.5, 0.5);
+    let r_uv = length(p_uv);
+    let ang = atan2(p_uv.y, p_uv.x);
+
+    // Dual-scale world-space domain-warped volcanic magma FBM (keeps giant 123m rings
+    // razor-crisp with meter-scale boiling magma tendrils instead of pixelated blobs).
+    let wp = in.world.xy * 0.28 + vec2<f32>(in.world.z * 0.20, -in.world.z * 0.16);
+    let w_flow = fbm2(wp + vec2<f32>(t * 0.95, -t * 1.15));
+    let w_warp = vec2<f32>(
+        w_flow - 0.5,
+        fbm2(wp * 1.72 + vec2<f32>(-t * 1.35, t * 0.85)) - 0.5,
+    );
+    let w_magma = fbm2(wp * 2.15 + w_warp * 1.75 + vec2<f32>(0.0, -t * 1.65));
+    let w_fine = fbm2(wp * 4.40 - w_warp * 1.25 + vec2<f32>(t * 1.45, -t * 2.10));
+
+    // Swirling radial plasma filaments & turbulent licking flame tongues
+    let swirl_a = sin(ang * 6.0 - t * 6.2 + r_uv * 16.0 + w_flow * 2.8);
+    let swirl_b = sin(ang * 13.0 + t * 9.4 - r_uv * 28.0 + swirl_a * 1.25);
+    let radial_fil = pow(clamp(0.5 + 0.5 * (swirl_a * 0.55 + swirl_b * 0.45), 0.0, 1.0), 2.1);
+
+    // Sharp glowing incandescent golden magma veins carving through turbulent crimson-orange plasma
+    let magma_ridge = pow(clamp(1.0 - abs(w_magma * 2.0 - 1.0), 0.0, 1.0), 2.35);
+    let fine_vein = pow(clamp(1.0 - abs(w_fine * 2.0 - 1.0), 0.0, 1.0), 2.8) * 0.55;
+    let filaments = clamp(magma_ridge * 0.78 + fine_vein * 0.42 + radial_fil * 0.48, 0.0, 1.25);
+
+    // Soft turbulent radial outer-edge falloff eliminates 128x128 square-corner blotches
+    let edge_turb = (w_flow - 0.5) * 0.048 + swirl_b * 0.012;
+    let radial_soft = 1.0 - smoothstep(0.415, 0.496, r_uv + edge_turb);
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let graze_soft = mix(0.55, 1.0, smoothstep(0.02, 0.22, ndv));
+    let env = smoothstep(0.012, 0.34, peak0) * radial_soft * graze_soft * smoothstep(0.18, 0.75, dist_eye);
+    if (env <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    // Floating volcanic ember sparks drifting upward through the magma wave
+    let ember_dist = 1.0 - smoothstep(42.0, 110.0, dist_eye);
+    let ep = in.world * 1.55 + vec3<f32>(w_warp.x * 0.65, w_warp.y * 0.65, -t * 2.65);
+    let ec = floor(ep);
+    let ef = fract(ep);
+    let er = hash33(ec);
+    let ed = length(ef - (vec3<f32>(0.22) + er * 0.56));
+    let e_flicker = 0.5 + 0.5 * sin(t * (7.5 + er.y * 6.5) + er.z * 6.2831853);
+    let ember_spark = (1.0 - smoothstep(0.03, 0.14, ed)) * step(0.66, er.x) * (e_flicker * e_flicker) * ember_dist;
+
+    // Fiery volcanic magma color ramp: deep crimson-red -> molten orange -> solar amber -> white-gold veins
+    let heat = clamp(peak0 * 0.58 + w_magma * 0.46 + filaments * 0.34, 0.0, 1.25);
+    let pulse = 0.88 + 0.12 * sin(t * 9.0 - r_uv * 12.0 + w_flow * 3.5);
+    let col_crimson = vec3<f32>(0.82, 0.10, 0.015);
+    let col_magma = vec3<f32>(1.38, 0.38, 0.04);
+    let col_amber = vec3<f32>(1.62, 0.90, 0.16);
+    let col_hot = vec3<f32>(1.82, 1.50, 0.82);
+
+    var plasma_col = mix(col_crimson, col_magma, smoothstep(0.14, 0.52, heat));
+    plasma_col = mix(plasma_col, col_amber, smoothstep(0.48, 0.86, heat));
+    let hot_fil = col_hot * (pow(clamp(filaments, 0.0, 1.0), 1.85) * 0.58 + ember_spark * 1.45);
+    let wave_energy = (plasma_col * (0.52 + 0.68 * peak0 + 0.42 * w_magma) + hot_fil) * pulse;
+
+    let raw_rgb = wave_energy * max(in.color.rgb, vec3<f32>(0.0)) * (env * fade_w);
+    // Smooth HDR soft-knee cap keeps giant fire waves vivid and molten without whiteout
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(1.45), vec3<f32>(0.0)) * 0.58);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 12 (`effect = 'energy_curtain'`, additive): volumetric rising/drifting arcane
+// energy curtains, sky-rifts, storm veils & light shafts (`beam_socle02/03`, `lep_breche`,
+// `tow_power3`, `lan_glow`, `mo_lightswitch`). Strictly proportional to authored `t0_raw`
+// intensity (preserving `0.0` at soft UV borders and preventing whiteout on stacked
+// `Knaar_60` pedestal curtains) while adding silky upward wisps, glowing filaments,
+// rising spark motes, and grazing-card softness.
+fn shade_energy_curtain(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let c0 = t0_raw.rgb * t0_raw.a;
+    let peak0 = max(c0.r, max(c0.g, c0.b));
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    if (peak0 <= 0.004 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let card_soft = mix(0.42, 1.0, smoothstep(0.03, 0.28, ndv)) * smoothstep(0.35, 1.8, dist_eye);
+
+    let wp = in.world;
+    let p_curt = vec2<f32>(wp.x * 0.16 + wp.y * 0.16, wp.z * 0.18 - t * 1.15);
+    let w1 = fbm2(p_curt + vec2<f32>(sin(t * 0.45 + wp.z * 0.08) * 0.45, 0.0));
+    let w2 = fbm2(p_curt * 2.15 + vec2<f32>(w1 * 1.15, -t * 0.95));
+    let streaks = smoothstep(0.16, 0.88, w1 * 0.56 + w2 * 0.44);
+    let filament = pow(clamp(1.0 - abs(w2 * 2.0 - 1.0), 0.0, 1.0), 2.8);
+    let shimmer = 0.74 + 0.34 * streaks + 0.28 * filament;
+
+    let tint_in = material.water2.yzw;
+    let has_tint = dot(tint_in, vec3<f32>(1.0)) > 0.01;
+    let tex_hue = c0 / max(peak0, 0.05);
+    let base_hue = select(tex_hue, mix(tex_hue, tint_in, 0.42), has_tint);
+    let hot_col = mix(base_hue, vec3<f32>(1.0, 0.96, 0.88), 0.34);
+
+    let mote_dist = 1.0 - smoothstep(32.0, 88.0, dist_eye);
+    let mp = wp * 1.65 + vec3<f32>(0.0, 0.0, -t * 1.65);
+    let mc = floor(mp);
+    let mf = fract(mp);
+    let mr = hash33(mc);
+    let md = length(mf - (vec3<f32>(0.24) + mr * 0.52));
+    let m_twinkle = 0.5 + 0.5 * sin(t * (3.8 + mr.y * 4.2) + mr.z * 6.2831853);
+    let mote = (1.0 - smoothstep(0.03, 0.14, md)) * step(0.72, mr.x) * (m_twinkle * m_twinkle) * mote_dist;
+
+    let base_energy = (base_hue * (peak0 * (0.54 * shimmer))
+        + hot_col * (peak0 * (filament * 0.22 + smoothstep(0.50, 0.96, peak0) * 0.14 + mote * 0.58)));
+
+    let raw_rgb = base_energy * max(in.color.rgb, vec3<f32>(0.0)) * (card_soft * fade_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(0.76), vec3<f32>(0.0)) * 0.72);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 13 (`effect = 'arcane_plasma'`, additive): shape-faithful HDR arcane plasma,
+// shockwaves, starbursts & comet streaks (`beam_reflet*`, `beam_twist`, `shockwave00`,
+// `onde_sol`, `centreatk`, `con_lightning`, `tow_shootingstars`). Strictly preserves
+// every texture's authored UV silhouette & multi-hue artwork (zero forced UV center crop)
+// while infusing crisp dual-scale plasma veining, incandescent hot cores & ember sparks.
+fn shade_arcane_plasma(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let c0 = t0_raw.rgb * t0_raw.a;
+    let peak0 = max(c0.r, max(c0.g, c0.b));
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    if (peak0 <= 0.004 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let graze_soft = mix(0.54, 1.0, smoothstep(0.02, 0.24, ndv)) * smoothstep(0.22, 0.95, dist_eye);
+
+    let wp = in.world;
+    let p_w = wp.xy * 0.26 + vec2<f32>(wp.z * 0.22, -wp.z * 0.16);
+    let n1 = fbm2(p_w + in.uv0 * 4.5 + vec2<f32>(t * 1.15, -t * 1.35));
+    let n2 = fbm2(p_w * 2.05 - in.uv0 * 7.5 + vec2<f32>(n1 * 1.35 - t * 1.45, n1 * 0.95 + t * 1.20));
+    let ridge = pow(clamp(1.0 - abs(n2 * 2.0 - 1.0), 0.0, 1.0), 2.5);
+    let pulse = 0.84 + 0.16 * sin(t * 4.6 + wp.x * 0.18 - wp.y * 0.15 + n1 * 3.2);
+
+    // Enrich matching hue softly while keeping multi-hue atlases (e.g. `tow_shootingstars.gf`
+    // violet+crimson, cobalt `beam_reflet2.gf`) 100% faithful to their original artwork.
+    let tex_hue = c0 / max(peak0, 0.05);
+    let tint_in = material.water2.yzw;
+    let has_tint = dot(tint_in, vec3<f32>(1.0)) > 0.01;
+    let tex_len = max(length(tex_hue), 1e-4);
+    let tint_len = max(length(tint_in), 1e-4);
+    let tint_align = select(0.0, smoothstep(0.65, 0.92, dot(tex_hue / tex_len, tint_in / tint_len)), has_tint);
+    let base_hue = mix(tex_hue, tint_in, 0.26 * tint_align);
+    let hot_col = mix(base_hue, vec3<f32>(1.0, 0.96, 0.88), 0.42);
+
+    let spark_dist = 1.0 - smoothstep(30.0, 82.0, dist_eye);
+    let sp = wp * 2.2 + vec3<f32>(0.0, 0.0, -t * 1.9);
+    let sc = floor(sp);
+    let sf = fract(sp);
+    let sr = hash33(sc);
+    let sd = length(sf - (vec3<f32>(0.24) + sr * 0.52));
+    let s_twinkle = 0.5 + 0.5 * sin(t * (6.0 + sr.y * 5.5) + sr.z * 6.2831853);
+    let spark = (1.0 - smoothstep(0.03, 0.14, sd)) * step(0.72, sr.x) * (s_twinkle * s_twinkle) * spark_dist;
+
+    let core_boost = smoothstep(0.42, 0.94, peak0);
+    let plasma_energy = (base_hue * (peak0 * (0.54 + 0.22 * n1 + 0.22 * ridge))
+        + hot_col * (peak0 * (core_boost * 0.24 + ridge * 0.20 + spark * 0.62))) * pulse;
+
+    let raw_rgb = plasma_energy * max(in.color.rgb, vec3<f32>(0.0)) * (graze_soft * fade_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(0.84), vec3<f32>(0.0)) * 0.72);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 14 (`effect = 'electric_arc'`, additive): high-voltage crackling electric cyan-violet
+// lightning arc ribbons for `lept_15` Final Battle (`leptys/lep_etinc.gf`). Strictly gated by
+// `t0_raw` so black borders stay exact `0.0` while bolts crackle with blazing cyan-white cores
+// and ionized cobalt-violet plasma halos.
+fn shade_electric_arc(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let c0 = t0_raw.rgb * t0_raw.a;
+    let peak0 = max(c0.r, max(c0.g, c0.b));
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    if (peak0 <= 0.004 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let wp = in.world;
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let graze_soft = mix(0.55, 1.0, smoothstep(0.02, 0.22, ndv)) * smoothstep(0.25, 1.0, dist_eye);
+
+    let arc_core = smoothstep(0.36, 0.90, peak0);
+    let arc_halo = smoothstep(0.02, 0.44, peak0) * (1.0 - arc_core * 0.50);
+
+    // High-voltage crackle flicker + traveling electric surge pulse
+    let jitter = fbm2(vec2<f32>(in.uv0.x * 16.0 - t * 14.0, in.uv0.y * 8.0 + wp.z * 0.12));
+    let crackle = 0.72 + 0.32 * sin(in.uv0.x * 25.1327 - t * 28.0 + jitter * 4.5) * 0.5 + 0.34 * jitter;
+    let surge = pow(0.5 + 0.5 * sin(in.uv0.x * 12.5664 - t * 11.5 + wp.z * 0.08), 3.2);
+
+    let cyan_col = vec3<f32>(0.20, 0.82, 1.32);
+    let violet_corona = vec3<f32>(0.48, 0.34, 1.30);
+    let arc_white = vec3<f32>(0.92, 0.99, 1.40);
+
+    let corona = mix(violet_corona, cyan_col, 0.48 + 0.36 * jitter) * (arc_halo * (0.62 + 0.48 * surge));
+    let spine = mix(cyan_col, arc_white, arc_core) * (peak0 * (0.92 + 0.45 * surge) * crackle);
+
+    let raw_rgb = (corona + spine) * max(in.color.rgb, vec3<f32>(0.0)) * (graze_soft * fade_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(1.36), vec3<f32>(0.0)) * 0.56);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 15 (`effect = 'energy_cascade'`, additive): shimmering cyan-sapphire spectral caustic
+// energy waterfall for `lept_15` Final Battle (`leptys/lep_waterfall.gf`, up to 440m tall).
+// Pairs the scrolling caustic texture with dual-layer flowing procedural spectral caustics
+// and violet Fresnel rim depth so colossal energy cascades look crystalline at 4K without whiteout.
+fn shade_energy_cascade(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let c0 = t0_raw.rgb * t0_raw.a;
+    let peak0 = max(c0.r, max(c0.g, c0.b));
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    if (peak0 <= 0.004 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let wp = in.world;
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let fres = pow(1.0 - ndv, 2.2);
+    let card_soft = mix(0.45, 1.0, smoothstep(0.02, 0.24, ndv)) * smoothstep(0.4, 2.2, dist_eye);
+
+    let p1 = vec2<f32>(in.uv0.x * 5.0 + wp.x * 0.032, in.uv0.y * 5.0 + wp.z * 0.042 + t * 1.45);
+    let f1 = fbm2(p1);
+    let caust_a = pow(clamp(1.0 - abs(f1 * 2.0 - 1.0), 0.0, 1.0), 2.8);
+    let p2 = vec2<f32>(in.uv0.x * 9.5 - wp.y * 0.048, in.uv0.y * 9.5 + wp.z * 0.072 + t * 2.25);
+    let f2 = fbm2(p2 + vec2<f32>(f1 * 0.9, -f1 * 0.6));
+    let caust_b = pow(clamp(1.0 - abs(f2 * 2.0 - 1.0), 0.0, 1.0), 3.0);
+    let caustics = clamp(caust_a * 0.65 + caust_b * 0.55, 0.0, 1.15);
+
+    let sapphire = vec3<f32>(0.09, 0.36, 0.86);
+    let aqua = vec3<f32>(0.20, 0.88, 1.16);
+    let violet = vec3<f32>(0.52, 0.38, 1.20);
+    let crest = vec3<f32>(0.88, 0.98, 1.28);
+
+    let body_col = mix(sapphire, aqua, smoothstep(0.18, 0.78, peak0 * 0.65 + caust_a * 0.45));
+    let rim_col = mix(body_col, violet, clamp(fres * 0.65, 0.0, 0.65));
+    let cascade = rim_col * (peak0 * (0.68 + 0.38 * caust_a))
+        + crest * (peak0 * (caustics * 0.48 + smoothstep(0.72, 0.98, peak0) * 0.32));
+
+    let raw_rgb = cascade * max(in.color.rgb, vec3<f32>(0.0)) * (card_soft * fade_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(1.12), vec3<f32>(0.0)) * 0.62);
+    return vec4<f32>(rgb, 1.0);
+}
+
+// Mode 16 (`effect = 'neon_ribbon'`, additive): Teensie Highway 70s disco bokeh circles
+// & scrolling neon tunnel bands (`sk8/sk8_fx1.gf`, `sk8_fx8.gf`, `sk8_fx9.gf`). Calibrated
+// tightly to their intentionally low-luminance stacked textures (`0.11..0.22`) so 9–10
+// overlapping speed-tunnel layers stay groovy, crisp, and saturated with zero whiteout.
+fn shade_neon_ribbon(
+    in: VertexOut,
+    t0_raw: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    duvx: vec2<f32>,
+    duvy: vec2<f32>,
+    dist_eye: f32,
+) -> vec4<f32> {
+    let t = camera.time.x;
+    let c0 = t0_raw.rgb * t0_raw.a;
+    let peak0 = max(c0.r, max(c0.g, c0.b));
+    let fade_w = clamp(in.color.a * in.weights.x, 0.0, 1.0);
+    if (peak0 <= 0.004 || fade_w <= 0.002) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    // Crisp luminous neon rim around bokeh circles & ribbon crests using precomputed gradients
+    let eps = clamp(max(length(duvx), length(duvy)) * 1.8, 0.004, 0.018);
+    let sr = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>( eps, 0.0), duvx, duvy).rgb;
+    let sl = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(-eps, 0.0), duvx, duvy).rgb;
+    let su = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(0.0,  eps), duvx, duvy).rgb;
+    let sd = textureSampleGrad(tex0, samp0, in.uv0 + vec2<f32>(0.0, -eps), duvx, duvy).rgb;
+    let pr = max(sr.r, max(sr.g, sr.b));
+    let pl = max(sl.r, max(sl.g, sl.b));
+    let pu = max(su.r, max(su.g, su.b));
+    let pd = max(sd.r, max(sd.g, sd.b));
+    let neon_rim = clamp(length(vec2<f32>(pr - pl, pu - pd)) * 2.8, 0.0, 0.55);
+
+    let wp = in.world;
+    let disco_wave = 0.84 + 0.28 * (0.5 + 0.5 * sin(wp.x * 0.045 + wp.y * 0.045 - wp.z * 0.035 - t * 3.8));
+    let ndv = clamp(abs(dot(n_geo, view)), 0.0, 1.0);
+    let graze_soft = mix(0.55, 1.0, smoothstep(0.02, 0.22, ndv)) * smoothstep(0.35, 1.6, dist_eye);
+
+    // Preserve authored multi-band hue (e.g. amber+teal `sk8_fx9.gf`) while boosting vibrancy cleanly
+    let luma0 = dot(c0, vec3<f32>(0.299, 0.587, 0.114));
+    let vivid = clamp(mix(vec3<f32>(luma0), c0, 1.32), vec3<f32>(0.0), vec3<f32>(1.0));
+    let tex_hue = vivid / max(peak0, 0.04);
+
+    // Subtle shimmering disco starlight motes strictly confined inside the colored bokeh/bands
+    let spark_dist = 1.0 - smoothstep(45.0, 130.0, dist_eye);
+    let sp = wp * 0.42 + vec3<f32>(0.0, 0.0, -t * 1.4);
+    let sc = floor(sp);
+    let sf = fract(sp);
+    let srnd = hash33(sc);
+    let sd_m = length(sf - (vec3<f32>(0.24) + srnd * 0.52));
+    let twinkle = 0.5 + 0.5 * sin(t * (4.5 + srnd.y * 4.5) + srnd.z * 6.2831853);
+    let sparkle = (1.0 - smoothstep(0.03, 0.14, sd_m)) * step(0.76, srnd.x) * (twinkle * twinkle) * spark_dist;
+
+    let body = vivid * (1.18 * disco_wave) + tex_hue * (peak0 * neon_rim * 0.75 + peak0 * sparkle * 1.10);
+    let raw_rgb = body * max(in.color.rgb, vec3<f32>(0.0)) * (graze_soft * fade_w);
+    let rgb = raw_rgb / (vec3<f32>(1.0) + max(raw_rgb - vec3<f32>(0.95), vec3<f32>(0.0)) * 0.65);
+    return vec4<f32>(rgb, 1.0);
+}
+
 // Thin-film iridescent soap-bubble shader for planar water reflections (`params.z == 3`,
 // `water2.x == 2`). Renders transparent glassy centers and rainbow iridescent rims with
 // premultiplied alpha instead of falling back to opaque purple chrome.
@@ -2288,6 +2908,376 @@ fn shade_static_metal(
     // crisp, smooth-on-curves, razor-flat-on-planes full-res reflections with zero triangle faceting!
     let packed_a = clamp(0.45 - mat_refl * 0.38, 0.06, 0.45);
     return FragOut(vec4<f32>(rgb, t0.a * in.color.a), vec4<f32>(n * 0.5 + vec3<f32>(0.5), packed_a));
+}
+
+// Static DX8 sphere-map chrome -> RT-reflected PBR conductor/dielectric composite:
+// - `chrome_mode == 0u`: 2-layer `sphere0 && !sphere1 && op1 == 3` alpha-masked metal over chrome
+//   (316 static draws: Factory boilers/pipes, Forest machines, Ship brass trim, Breakable doors).
+// - `chrome_mode == 1u`: 1-layer `sphere0 && !sphere1` bare chrome knobs/pipes (`wood_chrome01.gf`,
+//   6 draws in `Sea_10`, `flash_10`, `ballmap`, zero UVs).
+// - `chrome_mode == 2u`: 2-layer `!sphere0 && sphere1 && op1 == 1` additive bronze sheen over
+//   diffuse/riveted metal (`sfx/bronze.gf`, 6 draws across `lan_temple01`, `ptz_*`, `tow_machine_chrome`).
+fn shade_static_chrome_pbr(
+    in: VertexOut,
+    t0: vec4<f32>,
+    t1: vec4<f32>,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    du0x_raw: vec2<f32>,
+    du0y_raw: vec2<f32>,
+    du1x_raw: vec2<f32>,
+    du1y_raw: vec2<f32>,
+    grad_scale: f32,
+    in_reflection_pass: bool,
+    chrome_mode: u32,
+) -> FragOut {
+    let is_single_chrome = chrome_mode == 1u;
+    let is_l1_bronze = chrome_mode == 2u;
+    let w1 = clamp(in.weights.y, 0.0, 1.0);
+    let diff_tex = select(select(t1, vec4<f32>(0.55, 0.55, 0.55, 0.0), is_single_chrome), t0, is_l1_bronze);
+    let diff_luma = dot(diff_tex.rgb, vec3<f32>(0.299, 0.587, 0.114));
+
+    var chrome_mask: f32;
+    var metallic: f32;
+    if (is_single_chrome) {
+        chrome_mask = 1.0;
+        metallic = 1.0;
+    } else if (is_l1_bronze) {
+        let alpha_metal = 1.0 - t0.a;
+        let has_alpha_mask = 1.0 - smoothstep(0.92, 0.995, t0.a);
+        let luma_glaze = smoothstep(0.14, 0.72, diff_luma) * 0.56 + 0.16;
+        chrome_mask = clamp(max(alpha_metal * 0.92 + 0.24 * has_alpha_mask, luma_glaze) * w1, 0.0, 0.92);
+        metallic = smoothstep(0.06, 0.62, chrome_mask);
+    } else {
+        let dielec_cov = clamp(t1.a * w1, 0.0, 1.0);
+        chrome_mask = clamp(1.0 - dielec_cov, 0.0, 1.0);
+        metallic = smoothstep(0.04, 0.48, chrome_mask);
+    }
+
+    // Smooth conductor hue from the sphere-map layer's 1×1 average mip (zero blurry matcap dot;
+    // peak-normalized so even low-average `sfx/bronze.gf` preserves warm antique bronze).
+    let sphere_avg = select(
+        textureSampleLevel(tex0, samp0, vec2<f32>(0.5, 0.5), 10.0).rgb,
+        textureSampleLevel(tex1, samp1, vec2<f32>(0.5, 0.5), 10.0).rgb,
+        is_l1_bronze,
+    );
+    let t0_peak = max(sphere_avg.r, max(sphere_avg.g, sphere_avg.b));
+    let t0_hue_raw = sphere_avg / max(t0_peak, 0.02);
+    let t0_hue_luma = dot(t0_hue_raw, vec3<f32>(0.299, 0.587, 0.114));
+    let t0_hue = mix(vec3<f32>(t0_hue_luma), t0_hue_raw, 0.78);
+    let t0_val = clamp(t0_peak * 1.35 + 0.38, 0.56, 0.95);
+    let t0_metal = clamp(t0_hue * t0_val, vec3<f32>(0.36), vec3<f32>(0.96));
+
+    let diff_peak = max(diff_tex.r, max(diff_tex.g, diff_tex.b));
+    let diff_hue = diff_tex.rgb / max(diff_peak, 0.08);
+    let diff_val = clamp(diff_peak * 0.95 + 0.22, 0.38, 0.95);
+    let diff_metal = clamp(mix(diff_hue, t0_hue, select(0.28, 0.42, is_l1_bronze)) * diff_val, vec3<f32>(0.24), vec3<f32>(0.95));
+
+    let metal_f0 = select(
+        mix(diff_metal, t0_metal, smoothstep(0.18, 0.88, chrome_mask) * select(1.0, 0.55, is_l1_bronze)),
+        t0_metal,
+        is_single_chrome,
+    );
+    let f0_hue = metal_f0 / max(max(metal_f0.r, max(metal_f0.g, metal_f0.b)), 0.08);
+    let crevice_ao = select(
+        mix(mix(0.64, 1.0, smoothstep(0.05, 0.38, diff_luma)), 1.0, smoothstep(0.55, 0.92, chrome_mask) * select(1.0, 0.45, is_l1_bronze)),
+        1.0,
+        is_single_chrome,
+    );
+
+    // Scale-invariant 4-tap central-difference normal relief from the painted detail layer
+    // (`tex1` in mode 0, `tex0` in mode 2; skipped for zero-UV bare chrome mode 1).
+    let world_fp = max(length(dx), length(dy));
+    let fp_aa = 1.0 - smoothstep(0.055, 0.24, world_fp);
+    let normal_fade = (1.0 - smoothstep(20.0, 48.0, dist_eye)) * fp_aa;
+
+    var n = n_geo;
+    if (!is_single_chrome && normal_fade > 0.005) {
+        let uv_b = select(in.uv1, in.uv0, is_l1_bronze);
+        let dux_b = select(du1x_raw, du0x_raw, is_l1_bronze);
+        let duy_b = select(du1y_raw, du0y_raw, is_l1_bronze);
+        let det_uv = dux_b.x * duy_b.y - dux_b.y * duy_b.x;
+        if (abs(det_uv) > 1e-8) {
+            let inv_det = 1.0 / det_uv;
+            let t_raw = (dx * duy_b.y - dy * dux_b.y) * inv_det;
+            let b_raw = (dy * dux_b.x - dx * duy_b.x) * inv_det;
+            let t_ortho = t_raw - n_geo * dot(t_raw, n_geo);
+            let b_ortho = b_raw - n_geo * dot(b_raw, n_geo);
+            let g00 = dot(t_ortho, t_ortho);
+            let g01 = dot(t_ortho, b_ortho);
+            let g11 = dot(b_ortho, b_ortho);
+            let gdet = g00 * g11 - g01 * g01;
+            if (g00 > 1e-5 && g11 > 1e-5 && gdet > max(g00 * g11 * 0.02, 1e-7)) {
+                let inv_gdet = 1.0 / gdet;
+                var grad_u = (t_ortho * g11 - b_ortho * g01) * inv_gdet;
+                var grad_v = (b_ortho * g00 - t_ortho * g01) * inv_gdet;
+                let gu_len = length(grad_u);
+                let gv_len = length(grad_v);
+                if (gu_len > 3.5) {
+                    grad_u *= 3.5 / gu_len;
+                }
+                if (gv_len > 3.5) {
+                    grad_v *= 3.5 / gv_len;
+                }
+                let tex_b_sz = max(
+                    select(vec2<f32>(textureDimensions(tex1)), vec2<f32>(textureDimensions(tex0)), is_l1_bronze),
+                    vec2<f32>(1.0),
+                );
+                let tx_dx = dux_b * grad_scale * tex_b_sz;
+                let tx_dy = duy_b * grad_scale * tex_b_sz;
+                let lod_b = 0.5 * log2(max(max(dot(tx_dx, tx_dx), dot(tx_dy, tx_dy)), 1.0));
+                let n_lod = lod_b + 0.25;
+                let step_uv = clamp(exp2(n_lod) / tex_b_sz, vec2<f32>(0.0012), vec2<f32>(0.024));
+
+                var su_p: vec4<f32>;
+                var su_m: vec4<f32>;
+                var sv_p: vec4<f32>;
+                var sv_m: vec4<f32>;
+                if (is_l1_bronze) {
+                    su_p = textureSampleLevel(tex0, samp0, uv_b + vec2<f32>(step_uv.x, 0.0), n_lod);
+                    su_m = textureSampleLevel(tex0, samp0, uv_b - vec2<f32>(step_uv.x, 0.0), n_lod);
+                    sv_p = textureSampleLevel(tex0, samp0, uv_b + vec2<f32>(0.0, step_uv.y), n_lod);
+                    sv_m = textureSampleLevel(tex0, samp0, uv_b - vec2<f32>(0.0, step_uv.y), n_lod);
+                } else {
+                    su_p = textureSampleLevel(tex1, samp1, uv_b + vec2<f32>(step_uv.x, 0.0), n_lod);
+                    su_m = textureSampleLevel(tex1, samp1, uv_b - vec2<f32>(step_uv.x, 0.0), n_lod);
+                    sv_p = textureSampleLevel(tex1, samp1, uv_b + vec2<f32>(0.0, step_uv.y), n_lod);
+                    sv_m = textureSampleLevel(tex1, samp1, uv_b - vec2<f32>(0.0, step_uv.y), n_lod);
+                }
+                let a_bump = select(0.34, 0.24, is_l1_bronze);
+                let hu_p = dot(su_p.rgb, vec3<f32>(0.299, 0.587, 0.114)) * 0.78 + (1.0 - su_p.a) * a_bump;
+                let hu_m = dot(su_m.rgb, vec3<f32>(0.299, 0.587, 0.114)) * 0.78 + (1.0 - su_m.a) * a_bump;
+                let hv_p = dot(sv_p.rgb, vec3<f32>(0.299, 0.587, 0.114)) * 0.78 + (1.0 - sv_p.a) * a_bump;
+                let hv_m = dot(sv_m.rgb, vec3<f32>(0.299, 0.587, 0.114)) * 0.78 + (1.0 - sv_m.a) * a_bump;
+                let dh_du = (hu_p - hu_m) / (2.0 * step_uv.x);
+                let dh_dv = (hv_p - hv_m) / (2.0 * step_uv.y);
+
+                let bump_h = mix(0.036, 0.048, metallic);
+                let slope = (grad_u * dh_du + grad_v * dh_dv) * bump_h;
+                let slen = length(slope);
+                let clamped_slope = select(slope, slope * (0.72 / slen), slen > 0.72);
+                n = normalize(n_geo - clamped_slope * normal_fade);
+            }
+        }
+    }
+
+    // Subtle close-up footprint-filtered micro-grain (delicate hammered grain on metal, wood grain on planks).
+    var micro_albedo = 1.0;
+    if (dist_eye < 16.5) {
+        let md = eval_micro_detail(in.world, n, n_geo, world_fp, dist_eye);
+        n = normalize(mix(n, md.normal, mix(0.85, 0.35, metallic)));
+        micro_albedo = mix(md.albedo_mul, mix(1.0, md.albedo_mul, 0.35), metallic);
+    }
+    if (dot(n, view) < 0.04) {
+        n = normalize(mix(n_geo, n, 0.40));
+    }
+
+    // Toksvig normal-variance AA prevents specular twinkling across rivets and panel seams.
+    let dn_x = dpdx(n);
+    let dn_y = dpdy(n);
+    let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
+    let spec_aa = 1.0 / (1.0 + n_var * 8.0);
+
+    // Open-sky rain & shoreline wetness (strictly 0 indoors; dampens wood & subtly polishes wet metal).
+    let baked_luma_in = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let baked_peak_in = max(in.color.r, max(in.color.g, in.color.b));
+    let pitch_black_gate = smoothstep(0.004, 0.055, baked_peak_in);
+    let dark_room_gate = smoothstep(0.002, 0.032, baked_peak_in);
+    var rain_damp = 0.0;
+    let rain_dist_fade = 1.0 - smoothstep(55.0, 95.0, dist_eye);
+    if (n_geo.z > 0.22 && rain_dist_fade > 0.01 && pitch_black_gate > 0.01 && rain_info.params.x > 0.005) {
+        let sky_exp = rain_sky_exposure(in.world) * rain_dist_fade * pitch_black_gate;
+        rain_damp = sky_exp * rain_info.params.x * smoothstep(0.22, 0.84, n_geo.z);
+    }
+    var shore_wet = 0.0;
+    if (camera.time.w > 0.5) {
+        shore_wet = shoreline_wetness(in.world, n_geo);
+    }
+    let dielec_wet = clamp(max(shore_wet, rain_damp * 0.30), 0.0, 1.0);
+    let wetness = dielec_wet * (1.0 - metallic);
+
+    // Physically plausible per-texel roughness: brushed/hammered metal ~0.21..0.39, matte wood/paint ~0.77..0.88.
+    let metal_rough_raw = clamp(
+        mix(0.39, 0.21, smoothstep(0.22, 0.90, chrome_mask)) - (diff_luma - 0.45) * 0.05,
+        0.19,
+        0.42,
+    ) * mix(1.0, 0.84, rain_damp);
+    let dielec_rough_raw = mix(clamp(0.87 - diff_luma * 0.09, 0.77, 0.88), 0.28, wetness * 0.75);
+    let base_rough = mix(dielec_rough_raw, metal_rough_raw, metallic);
+    let eff_rough = clamp(sqrt(base_rough * base_rough + n_var * 0.22), 0.16, 0.96);
+    let gloss = 1.0 - eff_rough;
+
+    // Sector point lights (with real 360° shadow cubemaps) + transient blast/bolt lights
+    let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
+    let dyn_gloss = mix(clamp(0.14 + wetness * 0.55, 0.10, 0.75), max(gloss, 0.64), metallic);
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    if (has_lights) {
+        dl = dynamic_light(in.world, n, view, dyn_gloss, in.clip.xy);
+    }
+    let tdl = transient_dynamic_light(in.world, n, view, max(dyn_gloss, 0.35));
+    dl.specular += tdl.specular;
+
+    let key_dir = normalize(vec3<f32>(0.26, 0.22, 0.94));
+    let sun_len = length(shadow.sun.xyz);
+    let sun_dir = select(key_dir, normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && sun_len > 0.1);
+    let sky_luma = dot(camera.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let outdoor_w = smoothstep(0.08, 0.30, sky_luma);
+
+    // Match standard Modern / RT-GI static illumination so dielectric wood matches adjacent 1-layer wood 1:1.
+    let rt_gi_replace = !in_reflection_pass && point_shadows.slots[0].z > 0.5;
+    let rt_dist_w = 1.0 - smoothstep(75.0, 125.0, dist_eye);
+    let baked = in.color.rgb;
+    let room = 1.0 - 0.65 * clamp(baked_luma_in, 0.0, 1.0);
+    let baked_sh = 1.0 - 0.54 * dl.shadow_occl;
+    let std_base = select(
+        baked,
+        max(baked * (light_grid.look.y * baked_sh) + dl.diffuse * (mix(room, 1.0, 0.35 * (1.0 - dl.shadow_occl)) * pitch_black_gate), vec3<f32>(0.0)),
+        has_lights,
+    ) + tdl.diffuse * pitch_black_gate;
+
+    var base_lit = std_base;
+    if (rt_gi_replace && rt_dist_w > 0.005) {
+        let art_tint = mix(vec3<f32>(1.0), baked / max(baked_peak_in, 0.08), 0.76);
+        let ndl_sun_rt = max(dot(n, sun_dir), 0.0);
+        let baked_sun_mask = smoothstep(0.28, 0.88, baked_peak_in);
+        let dl_scale = mix(0.88, 0.60, outdoor_w);
+        let dl_rt = select(vec3<f32>(0.0), dl.diffuse * dl_scale, has_lights);
+        let unsh_peak_rt = select(0.0, dl.unshadowed_peak * dl_scale, has_lights);
+        let direct_sun = vec3<f32>(0.98, 0.92, 0.80) * (ndl_sun_rt * outdoor_w * baked_sun_mask * 0.54 * (1.0 - clamp(unsh_peak_rt * 0.45, 0.0, 0.40)));
+        let hotspot = baked * (smoothstep(0.68, 1.25, baked_peak_in) * mix(0.42, 0.20, outdoor_w) * (1.0 - clamp(unsh_peak_rt * 0.90, 0.0, 0.82)) * (1.0 - 0.65 * dl.shadow_occl));
+        let ambient_floor = mix(
+            mix(0.18, 0.40, smoothstep(0.08, 0.72, baked_peak_in)),
+            mix(0.18, 0.28, smoothstep(0.08, 0.72, baked_peak_in)),
+            outdoor_w,
+        ) * (1.0 - 0.48 * dl.shadow_occl) * pitch_black_gate;
+        let rt_raw = art_tint * (ambient_floor + direct_sun * pitch_black_gate) + hotspot + dl_rt * pitch_black_gate + tdl.diffuse * (0.95 * pitch_black_gate);
+        let rt_base = rt_raw / (vec3<f32>(1.0) + max(rt_raw - vec3<f32>(0.88), vec3<f32>(0.0)) * 0.75);
+        base_lit = mix(std_base, rt_base, rt_dist_w);
+    }
+
+    let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
+    let char_sh = shadow_light(in.world, n_geo, dl_luma);
+    let world_sh = world_shadow_light(in.world, n_geo, baked_luma_in, dl_luma, false);
+    let shadow_vis = min(char_sh, world_sh);
+
+    let ndv = clamp(dot(n, view), 0.001, 1.0);
+    let om = 1.0 - ndv;
+    let fres5 = om * om * om * om * om;
+    let f0 = mix(vec3<f32>(0.04), metal_f0, metallic);
+    let fresnel_ibl = f0 + (max(vec3<f32>(1.0 - eff_rough), f0) - f0) * fres5;
+
+    let metal_lit_gate = max(dark_room_gate, clamp(dl_luma * 4.0, 0.0, 1.0));
+    let room_lit_metal = max(base_lit, vec3<f32>(0.08, 0.068, 0.060) * dark_room_gate);
+    let room_lit_clamped = room_lit_metal / (vec3<f32>(1.0) + max(room_lit_metal - vec3<f32>(1.04), vec3<f32>(0.0)) * 0.65);
+
+    // Normalized studio/sky environment dome at unit radiance (neutral studio white indoors
+    // and gently sky-tinted outdoors) so `env_light_mod` (`room_lit_clamped`) applies the
+    // room's lighting color ONCE — never squaring chromatic saturation on indoor copper
+    // boilers (`Fact_50`) or dimming indoor steel rings (`snipe_00`).
+    let sky_dome = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.45), vec3<f32>(0.22, 0.26, 0.34));
+    let sky_peak = max(sky_dome.r, max(sky_dome.g, sky_dome.b));
+    let sky_unit = mix(vec3<f32>(1.0), sky_dome / max(sky_peak, 0.25), 0.35);
+    let env_tint_unit = mix(vec3<f32>(1.0), sky_unit, outdoor_w);
+    let refl = reflect(-view, n);
+    let env_sharp = pbr_studio_env(refl, env_tint_unit);
+    let up_t = clamp(refl.z * 0.5 + 0.5, 0.0, 1.0);
+    let env_soft = mix(env_tint_unit * 0.58, env_tint_unit * 1.22 + vec3<f32>(0.06), up_t);
+    let env_refl = mix(env_sharp, env_soft, clamp(eff_rough * 1.20, 0.0, 1.0));
+    let env_light_mod = mix(
+        room_lit_clamped * 0.92 + vec3<f32>(0.10) * metal_lit_gate,
+        max(room_lit_clamped, vec3<f32>(0.48) * metal_lit_gate),
+        outdoor_w,
+    );
+
+    // Matte dielectric diffuse + subtle grazing on wooden planks, painted hulls, and glowing cauldron base.
+    let relief = dot(n - n_geo, key_dir) * 0.34;
+    let relief_scale = clamp(1.0 + relief, 0.72, 1.28);
+    let wet_darken = mix(1.0, 0.78, wetness);
+    let dielec_diffuse = diff_tex.rgb * (1.0 - metallic) * base_lit * (shadow_vis * relief_scale * wet_darken * micro_albedo);
+    let dielec_grazing = env_soft * room_lit_clamped * fresnel_ibl * clamp(baked_luma_in + 0.22, 0.0, 1.0) * ((1.0 - metallic) * (0.14 + 0.38 * wetness) * pitch_black_gate);
+
+    // Energy-conserving PBR conductor core + single-modulated roughness-filtered environment IBL.
+    let ndl = clamp(dot(n, sun_dir), 0.0, 1.0);
+    let ndl_key = clamp((dot(n, sun_dir) + 0.24) / 1.24, 0.0, 1.0);
+    let metal_body = metal_f0 * metallic * room_lit_clamped * (0.28 + 0.26 * ndl_key * shadow_vis) * crevice_ao * micro_albedo;
+    let metal_ibl = env_refl * fresnel_ibl * env_light_mod * (metallic * (0.48 + 0.36 * gloss) * crevice_ao * spec_aa);
+
+    // Cook-Torrance Trowbridge-Reitz GGX direct sun/key specular lobe.
+    var direct_ggx = vec3<f32>(0.0);
+    if (ndl > 0.001) {
+        let h_raw = sun_dir + view;
+        let h_len2 = dot(h_raw, h_raw);
+        let h_vec = select(n, h_raw * inverseSqrt(max(h_len2, 1e-8)), h_len2 > 1e-6);
+        let ndh = clamp(dot(n, h_vec), 0.0, 1.0);
+        let vdh = clamp(dot(view, h_vec), 0.0, 1.0);
+        let ggx_a = max(eff_rough * eff_rough, 0.035);
+        let a2 = ggx_a * ggx_a;
+        let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        let d_ggx = a2 / max(3.1415927 * denom * denom, 1e-5);
+        let k_g = (eff_rough + 1.0) * (eff_rough + 1.0) * 0.125;
+        let g_v = ndv / (ndv * (1.0 - k_g) + k_g);
+        let g_l = ndl / (ndl * (1.0 - k_g) + k_g);
+        let vis = (g_v * g_l) / max(4.0 * ndv * ndl, 0.002);
+        let om_vdh = clamp(1.0 - vdh, 0.0, 1.0);
+        let om_vdh2 = om_vdh * om_vdh;
+        let f_spec = f0 + (vec3<f32>(1.0) - f0) * (om_vdh2 * om_vdh2 * om_vdh);
+        let sun_col = mix(
+            room_lit_clamped * 0.90,
+            vec3<f32>(1.02, 0.96, 0.86) * max(room_lit_clamped, vec3<f32>(0.52)),
+            outdoor_w,
+        );
+        let raw_ggx = f_spec * (d_ggx * vis * ndl * mix(0.26, 0.88, metallic) * spec_aa * crevice_ao) * sun_col * shadow_vis;
+        direct_ggx = raw_ggx / (vec3<f32>(1.0) + raw_ggx * 0.58);
+    }
+
+    // Point-light and transient-blast specular tinted by conductor F0 on bare metal.
+    let point_spec = dl.specular
+        * mix(vec3<f32>(1.0), metal_f0 * 1.12, metallic)
+        * mix(1.0 + 0.75 * wetness, 1.30, metallic)
+        * (shadow_vis * spec_aa * crevice_ao * metal_lit_gate);
+
+    // Underwater caustics strictly when submerged.
+    var caustics = vec3<f32>(0.0);
+    if (camera.time.w > 0.5) {
+        caustics = underwater_caustics(in.world, n_geo, dist_eye) * shadow_vis;
+    }
+    let caustic_rgb = mix(diff_tex.rgb * 0.85 + vec3<f32>(0.12, 0.20, 0.24), metal_f0 * 0.95, metallic) * caustics;
+
+    var rgb = dielec_diffuse + dielec_grazing + metal_body + metal_ibl + direct_ggx + point_spec + caustic_rgb;
+    // Soft highlight knee strictly on metallic regions so bright outdoor brass (`Sea_10`)
+    // and factory specular glints stay saturated and crisp with zero white blowout.
+    let metal_knee = rgb / (vec3<f32>(1.0) + max(rgb - vec3<f32>(1.02), vec3<f32>(0.0)) * 0.58);
+    rgb = mix(rgb, metal_knee, metallic);
+
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    rgb = mix(rgb, fog_rgb, fog);
+
+    // Route bare metal (`metallic > 0.36`) into `ao.wgsl::fs_ssr`'s smooth-normal metallic
+    // reflection path (`sm.a in [0.30..0.40]` -> `mat_refl in [0.16..0.38]`) so curved boilers,
+    // copper pipes, brass ship trim, and steel machines pick up crisp, authentic brushed-metal
+    // RT/SSR reflections with zero triangle faceting while preserving their bright conductor
+    // F0 hue & PBR shading (never overwriting golden knobs or indoor rings with dark mirrors).
+    let dielec_refl = clamp(wetness * 1.05, 0.0, 0.72);
+    var out_mat = vec4<f32>(dielec_refl, metallic * 0.85, clamp(eff_rough, 0.72, 0.94), 1.0);
+    if (metallic > 0.36) {
+        let n_refl = normalize(mix(n_geo, n, 0.44));
+        let warm_metal = smoothstep(0.06, 0.26, f0_hue.r - f0_hue.b);
+        let max_m_refl = mix(0.28, 0.38, warm_metal);
+        let mat_refl = clamp(
+            mix(0.16, max_m_refl, smoothstep(0.36, 0.92, metallic) * (0.40 + 0.60 * gloss)),
+            0.16,
+            max_m_refl,
+        );
+        let packed_a = clamp(0.45 - mat_refl * 0.38, 0.28, 0.41);
+        out_mat = vec4<f32>(n_refl * 0.5 + vec3<f32>(0.5), packed_a);
+    }
+
+    let out_alpha = select(t0.a, 1.0, is_l1_bronze) * in.color.a;
+    return FragOut(vec4<f32>(rgb, out_alpha), out_mat);
 }
 
 // Single-pass baked PBR metallic-roughness + tangent-space normal + HDR emissive shader
@@ -2950,6 +3940,7 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     let sphere1 = (material.params.w & 4u) != 0u;
     let is_additive = material.params.z == 1u;
     let is_crystal_refl = material.params.z == 3u;
+    let is_skybox = material.fog_color.a < -0.5;
     let is_cobweb = !is_additive && !is_crystal_refl && material.water2.x > 3.5 && material.water2.x < 4.5;
     let is_glitch_wall = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 1.5 && material.water2.x < 2.5;
     let is_arcane_dissolve = modern && !is_character && !is_additive && !is_crystal_refl && material.water2.x > 7.5 && material.water2.x < 8.5;
@@ -3041,6 +4032,8 @@ fn shade_fragment(in: VertexOut) -> FragOut {
 
     let duvx_raw = dpdx(uv0_eff);
     let duvy_raw = dpdy(uv0_eff);
+    let du1x_raw = dpdx(uv1_eff);
+    let du1y_raw = dpdy(uv1_eff);
     let duvx = duvx_raw * grad_scale;
     let duvy = duvy_raw * grad_scale;
     let t0_raw = textureSampleBias(tex0, samp0, uv0_eff, mip_bias);
@@ -3071,16 +4064,75 @@ fn shade_fragment(in: VertexOut) -> FragOut {
         }
     }
 
-    // Modern procedural spectral shaders for `moor_60` ghost chamber (blinking lights,
-    // ghost stairs & ghost walls, and volumetric light shafts).
-    if (modern && is_additive && material.water2.x > 4.5) {
-        if (material.water2.x < 5.5) {
-            return FragOut(shade_ghost_lights(in, n_geo, view, dist_eye), matte_mat);
+    // Modern procedural spectral & energy VFX shaders (`moor_60` ghost chamber, glowing
+    // Teensie runes & magic portals, Rayman's arc-plasma power rings, and Wave 5 boss arena
+    // arcane curtains, plasma bursts, electric arcs, energy cascades & neon tunnel ribbons).
+    // Supports both `water2.x` (`5..16`, gated by `feat.modern_vfx`) and `materials.toml`
+    // negative `water.y` sentinels (`-8..-16`) so upgrades work cleanly out-of-the-box.
+    if (modern && is_additive) {
+        if (material.water2.x > 4.5) {
+            if (material.water2.x < 5.5) {
+                return FragOut(shade_ghost_lights(in, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 6.5) {
+                return FragOut(shade_ghost_arch(in, h0, n_geo, n_edge, view, dx, dy, dhx, dhy, duvx, duvy, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 7.5) {
+                return FragOut(shade_light_shaft(in, h0, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 8.5) {
+                return FragOut(shade_spectral_runes(in, t0_raw, n_geo, view, duvx, duvy, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 9.5) {
+                return FragOut(shade_magic_portal_door(in, t0_raw, n_geo, view, duvx, duvy, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 10.5) {
+                return FragOut(shade_power_ring(in, t0_raw, n_geo, view, dist_eye, material.water2.y > 0.5), matte_mat);
+            }
+            if (material.water2.x < 11.5) {
+                return FragOut(shade_volcanic_magma_vfx(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 12.5) {
+                return FragOut(shade_energy_curtain(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 13.5) {
+                return FragOut(shade_arcane_plasma(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 14.5) {
+                return FragOut(shade_electric_arc(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 15.5) {
+                return FragOut(shade_energy_cascade(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water2.x < 16.5) {
+                return FragOut(shade_neon_ribbon(in, t0_raw, n_geo, view, duvx, duvy, dist_eye), matte_mat);
+            }
+            return FragOut(shade_power_ring(in, t0_raw, n_geo, view, dist_eye, material.water2.y > 0.5), matte_mat);
         }
-        if (material.water2.x < 6.5) {
-            return FragOut(shade_ghost_arch(in, h0, n_geo, n_edge, view, dx, dy, dhx, dhy, duvx, duvy, dist_eye), matte_mat);
+        if (material.water.y < -7.5) {
+            if (material.water.y > -8.5) {
+                return FragOut(shade_spectral_runes(in, t0_raw, n_geo, view, duvx, duvy, dist_eye), matte_mat);
+            }
+            if (material.water.y > -9.5) {
+                return FragOut(shade_magic_portal_door(in, t0_raw, n_geo, view, duvx, duvy, dist_eye), matte_mat);
+            }
+            if (material.water.y > -10.5) {
+                return FragOut(shade_power_ring(in, t0_raw, n_geo, view, dist_eye, material.water.z > 0.5), matte_mat);
+            }
+            if (material.water.y > -12.5) {
+                return FragOut(shade_energy_curtain(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water.y > -13.5) {
+                return FragOut(shade_arcane_plasma(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water.y > -14.5) {
+                return FragOut(shade_electric_arc(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            if (material.water.y > -15.5) {
+                return FragOut(shade_energy_cascade(in, t0_raw, n_geo, view, dist_eye), matte_mat);
+            }
+            return FragOut(shade_neon_ribbon(in, t0_raw, n_geo, view, duvx, duvy, dist_eye), matte_mat);
         }
-        return FragOut(shade_light_shaft(in, h0, n_geo, view, dist_eye), matte_mat);
     }
 
     if (is_arcane_dissolve) {
@@ -3097,6 +4149,25 @@ fn shade_fragment(in: VertexOut) -> FragOut {
 
     if (modern && !is_additive && !is_crystal_refl && material.water2.x > 8.5) {
         return shade_pbr_character(in, t0_raw, t1_raw, n_geo, view, dist_eye, dx, dy, duvx_raw, duvy_raw);
+    }
+
+    // Upgrade static DX8 sphere-map chrome materials to RT-reflected PBR conductors while
+    // keeping Classic 2003 (`!modern`) and non-updated-texture modes 100% untouched:
+    // - mode 0u: 2-layer `sphere0 && !sphere1 && op1 == 3` alpha-masked metal over chrome (316 draws)
+    // - mode 1u: 1-layer `sphere0 && !sphere1` bare chrome knobs/pipes (`wood_chrome01.gf`, 6 draws)
+    // - mode 2u: 2-layer `!sphere0 && sphere1 && op1 == 1` additive bronze sheen (`sfx/bronze.gf`, 6 draws)
+    let is_layer1_chrome = (material.params.w & 8u) != 0u;
+    if (modern && tex_detail && !is_character && !is_additive && !is_crystal_refl && !is_skybox
+        && material.params.z == 0u && material.water2.x < 0.5) {
+        let is_chrome_2l_op3 = sphere0 && !sphere1 && material.params.x > 1u && material.params.y == 3u;
+        let is_chrome_1l = sphere0 && !sphere1 && material.params.x == 1u;
+        let is_chrome_l1_bronze = !sphere0 && sphere1 && material.params.x > 1u && material.params.y == 1u && is_layer1_chrome;
+        if (is_chrome_2l_op3 || is_chrome_1l || is_chrome_l1_bronze) {
+            let chrome_mode = select(select(0u, 1u, is_chrome_1l), 2u, is_chrome_l1_bronze);
+            return shade_static_chrome_pbr(
+                in, t0_raw, t1_raw, n_geo, view, dist_eye, dx, dy, duvx_raw, duvy_raw, du1x_raw, du1y_raw, grad_scale, in_reflection_pass, chrome_mode,
+            );
+        }
     }
 
     // Glitchy chromatic aberration effect for no-collision illusory jump-through walls
@@ -3158,8 +4229,12 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     }
 
     // Standard material surface tuning (POM depth, SSS intensity, wetness, snow/sand deform & sparkle).
+    // Negative `material.water.y` (`-1.0` opaque lit cottage window, `-2.0` alpha-pane night window,
+    // `-3.0` opaque pulsing emissive energy veins like `leptys/lep_veines.gf`) keeps blend modes intact.
     let pom_depth = select(0.0, material.water.x, tex_detail && !is_character && !is_additive && !is_cobweb && !sphere0);
-    let mat_sss = select(0.0, material.water.y, tex_detail && !is_character && !is_additive && !is_cobweb);
+    let mat_sss = select(0.0, max(material.water.y, 0.0), tex_detail && !is_character && !is_additive && !is_cobweb);
+    let lit_window_mode = select(0.0, -material.water.y, tex_detail && !is_character && !is_additive && !is_cobweb && material.water.y < -0.5 && material.water.y > -2.5);
+    let is_emissive_veins = tex_detail && !is_character && !is_additive && !is_cobweb && material.water.y < -2.5 && material.water.y > -3.5;
     let mat_wet = select(0.0, material.water.z, tex_detail && !is_character && !is_additive && !is_cobweb);
     let mat_deform = select(0.0, material.water.w, env_deform && !is_character && !is_additive && !is_cobweb);
     let mat_sparkle = select(0.0, material.offset.z, tex_detail && !is_character && !is_additive && !is_cobweb);
@@ -3284,7 +4359,6 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     let baked_luma_in = dot(in.color.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let rt_gi_replace = modern && !in_reflection_pass && point_shadows.slots[0].z > 0.5;
     let rt_shadows_on = modern && !in_reflection_pass && point_shadows.slots[0].w > 0.5;
-    let is_skybox = material.fog_color.a < -0.5;
     let rt_dist_w = select(1.0 - smoothstep(75.0, 125.0, dist_eye), 0.0, is_skybox);
     let baked_peak_in = max(in.color.r, max(in.color.g, in.color.b));
     let pitch_black_gate = smoothstep(0.004, 0.055, baked_peak_in);
@@ -3485,7 +4559,76 @@ fn shade_fragment(in: VertexOut) -> FragOut {
                     let ripple_glint = pow(max(dot(n, half_k), 0.0), 78.0) * puddle * 0.78 * spec_aa * (0.55 + 0.45 * shadow_vis);
                     lit_rgb = mix(lit_rgb, puddle_sky, puddle * puddle_fres * 0.74) + vec3<f32>(ripple_glint);
                 }
-                c = vec4<f32>(lit_rgb, c.a);
+                var out_a = c.a;
+                if (lit_window_mode > 0.5) {
+                    // Leaded Fairy Forest cottage windows (`wood_window02.gf` opaque, `wood_window_night.gf`
+                    // alpha panes over real lit cottage interiors): crisp copper/leaded-iron frame specular
+                    // contrast and warm/moonlit glowing leaded panes with zero void transparency!
+                    let w_rgb = t0_eff.rgb;
+                    let w_luma = dot(w_rgb, vec3<f32>(0.299, 0.587, 0.114));
+                    let warm_tint = select(vec3<f32>(1.0, 0.75, 0.36), sss_tint, dot(sss_tint, vec3<f32>(1.0)) > 0.01);
+                    let copper_frame = smoothstep(0.14, 0.34, w_rgb.r - w_rgb.b) * smoothstep(0.08, 0.22, w_rgb.r - w_rgb.g);
+                    let iron_spec = pow(max(dot(n, half_k), 0.0), 46.0) * spec_aa;
+                    let glass_spec = pow(max(dot(n_geo, half_k), 0.0), 84.0) * spec_aa;
+                    if (lit_window_mode < 1.5) {
+                        // Mode 1 (`wood/wood_window02.gf`, 100% opaque): isolate lit panes while keeping
+                        // dark filigree lead cames & outer tree-bark wall strictly non-emissive.
+                        let pane_mask = smoothstep(0.66, 0.80, w_luma)
+                            * smoothstep(0.62, 0.74, w_rgb.g)
+                            * (1.0 - smoothstep(0.20, 0.30, w_rgb.r - w_rgb.g));
+                        let frame_mask = clamp(copper_frame * (1.0 - pane_mask), 0.0, 1.0);
+                        let dark_mullion = smoothstep(0.56, 0.26, w_luma) * (1.0 - pane_mask) * smoothstep(0.04, 0.18, w_rgb.r - w_rgb.b + 0.06);
+                        let candle = 0.94 + 0.06 * sin(camera.time.x * 2.3 + in.world.x * 0.17 + in.world.y * 0.13)
+                            * cos(camera.time.x * 3.5 + in.world.z * 0.21);
+                        let v_raw = max(in.color.rgb, vec3<f32>(0.0));
+                        let v_peak = max(v_raw.r, max(v_raw.g, v_raw.b));
+                        let v_hue = mix(vec3<f32>(1.0), v_raw / max(v_peak, 0.12), 0.74);
+                        let pane_col = mix(warm_tint, w_rgb * 1.10, 0.45) * v_hue;
+                        let pane_glow = pane_col * (pane_mask * (0.64 + 0.24 * om_ndv) * candle * pitch_black_gate)
+                            + vec3<f32>(0.96, 0.94, 0.88) * (glass_spec * 0.28 * pane_mask * pitch_black_gate);
+                        let metal_glint = mix(vec3<f32>(0.96, 0.70, 0.42), vec3<f32>(0.76, 0.78, 0.84), dark_mullion * 0.55)
+                            * ((iron_spec * 0.52 + fresnel * 0.22) * (frame_mask + dark_mullion * 0.45) * pitch_black_gate);
+                        let win_raw = lit_rgb + pane_glow + metal_glint;
+                        lit_rgb = mix(win_raw, win_raw / (vec3<f32>(1.0) + max(win_raw - vec3<f32>(1.28), vec3<f32>(0.0)) * 0.52), pane_mask);
+                    } else {
+                        // Mode 2 (`wood/wood_window_night.gf`, Blend::Alpha over lit cottage interiors):
+                        // burnished copper/iron mullion contrast, warm backlit inner-mullion rim glow,
+                        // and subtle antique crown-glass grazing sheen without occluding the interior!
+                        let solid_mask = smoothstep(0.30, 0.75, t0_eff.a);
+                        let frame_mask = copper_frame * solid_mask;
+                        let edge_rim = smoothstep(0.06, 0.45, t0_eff.a) * (1.0 - smoothstep(0.68, 0.96, t0_eff.a));
+                        let pane_open = 1.0 - smoothstep(0.05, 0.22, t0_eff.a);
+                        let metal_glint = vec3<f32>(0.96, 0.72, 0.44) * ((iron_spec * 0.55 + fresnel * 0.24) * frame_mask * pitch_black_gate);
+                        let rim_bounce = warm_tint * (edge_rim * 0.45 * pitch_black_gate);
+                        let glass_sheen_a = (0.04 + 0.11 * pow(om_ndv, 2.5)) * pane_open;
+                        let glass_col = mix(sky_tint * 0.72, warm_tint * 0.85, 0.45) + vec3<f32>(glass_spec * 0.65);
+                        lit_rgb = mix(lit_rgb + metal_glint + rim_bounce, glass_col, pane_open * 0.88);
+                        out_a = clamp(max(out_a, glass_sheen_a), 0.0, 1.0);
+                    }
+                }
+                if (is_emissive_veins) {
+                    // Opaque pulsing cyan energy veins (`leptys/lep_veines.gf` in `lept_15`):
+                    // strictly gated on bright cool-cyan texels of `albedo_eff` so dark volcanic rock
+                    // and dark troughs stay natural and grounded while scrolling energy veins pulse crisply.
+                    let v_luma = dot(albedo_eff, vec3<f32>(0.299, 0.587, 0.114));
+                    let cool_chroma = smoothstep(0.02, 0.22, max(albedo_eff.b, albedo_eff.g) - albedo_eff.r * 0.85);
+                    let vein_mask = smoothstep(0.26, 0.72, v_luma) * cool_chroma;
+                    let vein_core = smoothstep(0.56, 0.88, v_luma) * cool_chroma;
+                    if (vein_mask > 0.002) {
+                        let t_v = camera.time.x;
+                        let wp_v = in.world;
+                        let flow_v = fbm2(wp_v.xy * 0.045 + vec2<f32>(wp_v.z * 0.045, -t_v * 0.85));
+                        let ridge_v = pow(clamp(1.0 - abs(flow_v * 2.0 - 1.0), 0.0, 1.0), 2.4);
+                        let pulse_v = 0.76 + 0.24 * sin(t_v * 2.35 + wp_v.z * 0.06 - wp_v.x * 0.04 + flow_v * 2.4);
+                        let vein_tint = select(vec3<f32>(0.24, 0.94, 1.18), sss_tint * 1.15, dot(sss_tint, vec3<f32>(1.0)) > 0.01);
+                        let vein_hot = vec3<f32>(0.84, 0.99, 1.24);
+                        let vein_glow = (vein_tint * (vein_mask * (0.42 + 0.34 * ridge_v))
+                            + vein_hot * (vein_core * (0.48 + 0.32 * ridge_v))) * pulse_v * (0.85 + 0.30 * om_ndv);
+                        let vein_raw = lit_rgb + vein_glow * max(pitch_black_gate, 0.35);
+                        lit_rgb = mix(lit_rgb, vein_raw / (vec3<f32>(1.0) + max(vein_raw - vec3<f32>(1.24), vec3<f32>(0.0)) * 0.58), vein_mask);
+                    }
+                }
+                c = vec4<f32>(lit_rgb, out_a);
             }
         }
     }

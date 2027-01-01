@@ -1124,12 +1124,16 @@ pub struct Achievements {
     inbuf: Vec<u8>,
     frame: u64,
     quiet: bool,
+    quiet_at_frame: Option<u64>,
+    handshake_synced: bool,
     test: Option<TestMode>,
     last_presence: String,
     last_presence_at: Option<Instant>,
     sent_live_events: BTreeSet<String>,
+    sent_earlier_events: BTreeSet<String>,
     sent_casual_reasons: BTreeSet<String>,
     store: LocalStore,
+    persist_disk: bool,
     toasts: Vec<AchievementToast>,
 }
 
@@ -1154,12 +1158,16 @@ impl Achievements {
             inbuf: Vec::new(),
             frame: 0,
             quiet: false,
+            quiet_at_frame: None,
+            handshake_synced: false,
             test,
             last_presence: String::new(),
             last_presence_at: None,
             sent_live_events: BTreeSet::new(),
+            sent_earlier_events: BTreeSet::new(),
             sent_casual_reasons: BTreeSet::new(),
             store,
+            persist_disk: load_disk,
             toasts: Vec::new(),
         };
         if let Some(addr) = ach.addr.clone() {
@@ -1172,6 +1180,12 @@ impl Achievements {
             }
         }
         ach
+    }
+
+    fn save_store(&self) {
+        if self.persist_disk {
+            save_local_store(&self.store);
+        }
     }
 
     fn hello_line(&self) -> String {
@@ -1219,6 +1233,8 @@ impl Achievements {
             self.conn = Some(conn);
             self.qoff = 0;
             self.inbuf.clear();
+            self.quiet_at_frame = None;
+            self.handshake_synced = false;
             self.last_presence.clear();
             self.push_front(self.hello_line());
         }
@@ -1281,14 +1297,68 @@ impl Achievements {
         if line.is_empty() {
             return;
         }
-        if line.contains("\"t\":\"quiet\"") || line.contains("\"t\": \"quiet\"") {
-            self.quiet = true;
-            self.toasts.clear();
-        } else if line.contains("\"t\":\"list\"") || line.contains("\"t\": \"list\"") {
-            self.send_line(
-                "{\"t\":\"list_ok\",\"rules\":0,\"boards\":0,\"presence\":false}\n".to_owned(),
-                false,
-            );
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        match val.get("t").and_then(serde_json::Value::as_str) {
+            Some("quiet") => {
+                self.quiet = true;
+                self.toasts.clear();
+                if self.quiet_at_frame.is_none() {
+                    self.quiet_at_frame = Some(self.frame);
+                }
+            }
+            Some("list") => {
+                if let Some(unlocked) = val.get("unlocked").and_then(serde_json::Value::as_array) {
+                    let mut store_changed = false;
+                    for item in unlocked {
+                        if let Some(id) = item.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                            if let Some(def) = ACHIEVEMENTS.iter().find(|a| a.id == id) {
+                                // Launcher already has this achievement Ranked; skip redundant
+                                // `earlier: true` replay and mirror it locally for the menu UI.
+                                self.sent_earlier_events.insert(def.event.to_owned());
+                                if self.store.unlocked.insert(def.event.to_owned()) {
+                                    store_changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if store_changed {
+                        self.save_store();
+                    }
+                }
+                self.send_line(
+                    "{\"t\":\"list_ok\",\"rules\":0,\"boards\":0,\"presence\":false}\n".to_owned(),
+                    false,
+                );
+                if !self.handshake_synced {
+                    self.handshake_synced = true;
+                    self.replay_local_unlocked_earlier();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Replays every known achievement already persisted in `LocalStore` to
+    /// RecompLauncher with `"earlier": true` (deduplicated per session).
+    fn replay_local_unlocked_earlier(&mut self) {
+        if self.store.gems_mask != 0 {
+            self.unlock_earlier("first_gem");
+        }
+        if (self.store.gems_mask & 0x07) == 0x07 {
+            self.unlock_earlier("gem_rainbow");
+        }
+        if (self.store.powerups_mask & 0x1f) == 0x1f {
+            self.unlock_earlier("all_powerups");
+        }
+        let events: Vec<&'static str> = ACHIEVEMENTS
+            .iter()
+            .filter(|def| self.store.unlocked.contains(def.event))
+            .map(|def| def.event)
+            .collect();
+        for event in events {
+            self.unlock_earlier(event);
         }
     }
 
@@ -1366,12 +1436,23 @@ impl Achievements {
     pub fn tick(&mut self) {
         self.frame = self.frame.saturating_add(1);
         self.pump_incoming();
+        // Events-only lists without leaderboards only receive `quiet` (never `list`);
+        // after a short grace window for `list`, replay local unlocks automatically.
+        if !self.handshake_synced
+            && self
+                .quiet_at_frame
+                .is_some_and(|f| self.frame.saturating_sub(f) >= 15)
+        {
+            self.handshake_synced = true;
+            self.replay_local_unlocked_earlier();
+        }
         self.flush();
         self.toasts.retain(|t| !t.is_expired());
     }
 
     /// Notifies RecompLauncher that a save was loaded, then reports any
-    /// achievements already satisfied by `save` with `earlier: true` (Casual).
+    /// achievements already satisfied by `save` or `saves/achievements.toml`
+    /// with `earlier: true` (Casual).
     pub fn on_save_loaded(&mut self, save: &SaveState) {
         let line = format!("{{\"t\":\"save_loaded\",\"frame\":{}}}\n", self.frame);
         if let Some(tm) = &mut self.test {
@@ -1379,6 +1460,7 @@ impl Achievements {
         }
         self.send_line(line, true);
         self.sync_save_milestones(save, false);
+        self.replay_local_unlocked_earlier();
     }
 
     /// Marks the current session as Casual (cheats, quicksave/save-state, sandbox).
@@ -1422,7 +1504,7 @@ impl Achievements {
         }
 
         if self.store.unlocked.insert(event.to_owned()) {
-            save_local_store(&self.store);
+            self.save_store();
             if !self.quiet {
                 if let Some(def) = find_by_event(event) {
                     if self.toasts.len() >= 3 {
@@ -1434,9 +1516,19 @@ impl Achievements {
         }
     }
 
-    /// Reports an achievement the loaded save already satisfied (`earlier: true`).
+    /// Reports an achievement the loaded save or local tracker already satisfied (`earlier: true`).
+    /// Deduplicated per session separately from `sent_live_events`, so earning it live later
+    /// still emits a live event that RecompLauncher can upgrade from Casual to Ranked.
     pub fn unlock_earlier(&mut self, event: &str) {
-        if self.sent_live_events.contains(event) {
+        if find_by_event(event).is_none() {
+            return;
+        }
+        if self.store.unlocked.insert(event.to_owned()) {
+            self.save_store();
+        }
+        if self.sent_live_events.contains(event)
+            || !self.sent_earlier_events.insert(event.to_owned())
+        {
             return;
         }
         if let Some(tm) = &mut self.test {
@@ -1453,9 +1545,6 @@ impl Achievements {
             self.frame
         );
         self.send_line(line, true);
-        if self.store.unlocked.insert(event.to_owned()) {
-            save_local_store(&self.store);
-        }
     }
 
     /// Submits a leaderboard score (board 1 = Total Campaign Score, board 2 = Best World Score).
@@ -1502,7 +1591,7 @@ impl Achievements {
         let prev = self.store.gems_mask;
         self.store.gems_mask |= relevant;
         if self.store.gems_mask != prev {
-            save_local_store(&self.store);
+            self.save_store();
         }
         self.unlock("first_gem");
         if (self.store.gems_mask & 0x07) == 0x07 {
@@ -1519,99 +1608,163 @@ impl Achievements {
         let prev = self.store.powerups_mask;
         self.store.powerups_mask |= bit;
         if self.store.powerups_mask != prev {
-            save_local_store(&self.store);
+            self.save_store();
         }
         if (self.store.powerups_mask & 0x1f) == 0x1f {
             self.unlock("all_powerups");
         }
     }
 
+    fn unlock_milestone(&mut self, event: &str, live: bool) {
+        if live {
+            self.unlock(event);
+        } else {
+            self.unlock_earlier(event);
+        }
+    }
+
     /// Evaluates collectible, highway, world completion, endgame, and score milestones
     /// from `save`. When `live` is `false` (save-load sync), sends `earlier: true`.
     pub fn sync_save_milestones(&mut self, save: &SaveState, live: bool) {
-        let mut fire = |event: &str| {
-            if live {
-                self.unlock(event);
-            } else {
-                self.unlock_earlier(event);
+        let has_stage = |id: &str| save.completed_levels.contains(id);
+
+        if !live {
+            // Backfill gem and mandatory campaign combat-fatigue masks for saves created
+            // before `achievements.toml` existed or transferred without it.
+            let mut store_changed = false;
+            if save.total_score() > 0
+                && save
+                    .stage_progress
+                    .get("knaar_10")
+                    .is_some_and(|p| p.secrets.contains("knaar_10_green_gem"))
+                && (self.store.gems_mask & 0x07) != 0x07
+            {
+                self.store.gems_mask |= 0x07;
+                store_changed = true;
             }
-        };
+            let mut inferred_pw = 0u8;
+            if has_stage("wood_11")
+                || has_stage("wood_10")
+                || has_stage("wood_50")
+                || has_stage("sk8_10")
+                || save.furthest_env() >= 3
+            {
+                inferred_pw |= 1 << 0; // Vortex
+            }
+            if has_stage("wood_19")
+                || has_stage("wood_50")
+                || has_stage("sk8_10")
+                || save.furthest_env() >= 3
+            {
+                inferred_pw |= 1 << 4; // Heavy Metal Fist
+            }
+            if has_stage("swamp_50") || has_stage("swamp_51") || save.furthest_env() >= 4 {
+                inferred_pw |= 1 << 2; // LockJaw
+            }
+            if has_stage("moor_30")
+                || has_stage("moor_60")
+                || has_stage("mount_50")
+                || has_stage("sk8_20")
+                || save.furthest_env() >= 5
+            {
+                inferred_pw |= (1 << 1) | (1 << 3); // Throttle Copter + Shock Rocket
+            }
+            if save.end_of_game {
+                inferred_pw = 0x1f;
+            }
+            if (self.store.powerups_mask | inferred_pw) != self.store.powerups_mask {
+                self.store.powerups_mask |= inferred_pw;
+                store_changed = true;
+            }
+            if store_changed {
+                self.save_store();
+            }
+        }
+
+        if save.total_score() > 0 || self.store.gems_mask != 0 {
+            self.unlock_milestone("first_gem", live);
+        }
+        if (self.store.gems_mask & 0x07) == 0x07 {
+            self.unlock_milestone("gem_rainbow", live);
+        }
+        if (self.store.powerups_mask & 0x1f) == 0x1f {
+            self.unlock_milestone("all_powerups", live);
+        }
 
         let counts = save.campaign_counts();
         let cages = counts.cages_found.max(save.total_cages().max(0) as usize);
         if cages >= 1 {
-            fire("first_cage");
+            self.unlock_milestone("first_cage", live);
         }
         if cages >= 30 {
-            fire("half_cages");
+            self.unlock_milestone("half_cages", live);
         }
         if cages >= r3_sim::campaign::TOTAL_CAMPAIGN_CAGES as usize {
-            fire("all_cages");
+            self.unlock_milestone("all_cages", live);
         }
         if counts.secrets_found >= 1 {
-            fire("first_secret");
+            self.unlock_milestone("first_secret", live);
         }
         if counts.secrets_found >= r3_sim::campaign::TOTAL_CAMPAIGN_SECRETS {
-            fire("all_secrets");
+            self.unlock_milestone("all_secrets", live);
         }
         if counts.matuvus_found >= 1 {
-            fire("first_matuvu");
+            self.unlock_milestone("first_matuvu", live);
         }
         if counts.matuvus_found >= r3_sim::campaign::TOTAL_CAMPAIGN_MATUVUS {
-            fire("all_matuvus");
+            self.unlock_milestone("all_matuvus", live);
         }
         if counts.tribelles_found >= 1 {
-            fire("first_tribelle");
+            self.unlock_milestone("first_tribelle", live);
         }
         if counts.tribelles_found >= r3_sim::campaign::TOTAL_CAMPAIGN_TRIBELLES {
-            fire("all_tribelles");
+            self.unlock_milestone("all_tribelles", live);
         }
 
-        let has_stage = |id: &str| save.completed_levels.contains(id);
         let sk8_count = ["sk8_00", "sk8_10", "sk8_20"]
             .into_iter()
             .filter(|id| has_stage(id))
             .count();
         if sk8_count >= 1 {
-            fire("highway_clear");
+            self.unlock_milestone("highway_clear", live);
         }
         if sk8_count >= 3 {
-            fire("all_highways");
+            self.unlock_milestone("all_highways", live);
         }
 
         if has_stage("sk8_00") || has_stage("menu_00") || save.furthest_env() >= 2 {
-            fire("world_fairy_council");
+            self.unlock_milestone("world_fairy_council", live);
         }
         if has_stage("wood_50") || has_stage("sk8_10") || save.furthest_env() >= 3 {
-            fire("world_clearleaf");
+            self.unlock_milestone("world_clearleaf", live);
         }
         if has_stage("swamp_51") || save.furthest_env() >= 4 {
-            fire("world_bog");
+            self.unlock_milestone("world_bog", live);
         }
         if has_stage("moor_60") || has_stage("sk8_20") || save.furthest_env() >= 5 {
-            fire("world_livid");
+            self.unlock_milestone("world_livid", live);
         }
         if has_stage("knaar_60") || has_stage("knaar_70") || save.furthest_env() >= 6 {
-            fire("world_knaaren");
+            self.unlock_milestone("world_knaaren", live);
         }
         if has_stage("flash_10") || save.furthest_env() >= 7 {
-            fire("world_shortcut");
+            self.unlock_milestone("world_shortcut", live);
         }
         if has_stage("mount_4x") || save.furthest_env() >= 8 {
-            fire("world_summit");
+            self.unlock_milestone("world_summit", live);
         }
         if has_stage("fact_22") || save.furthest_env() >= 9 {
-            fire("world_hq");
+            self.unlock_milestone("world_hq", live);
         }
         if save.end_of_game || has_stage("lept_15") {
-            fire("beat_game");
+            self.unlock_milestone("beat_game", live);
         }
 
         if live {
             let total_score = save.total_score();
             if total_score > self.store.best_total_score {
                 self.store.best_total_score = total_score;
-                save_local_store(&self.store);
+                self.save_store();
                 self.submit_leaderboard(1, total_score);
             }
             let best_world = (1u8..=9)
@@ -1620,7 +1773,7 @@ impl Achievements {
                 .unwrap_or(0);
             if best_world > self.store.best_world_score {
                 self.store.best_world_score = best_world;
-                save_local_store(&self.store);
+                self.save_store();
                 self.submit_leaderboard(2, best_world);
             }
         }
@@ -1661,28 +1814,89 @@ mod tests {
             .join("achievements.json");
         let text = std::fs::read_to_string(&manifest_path)
             .expect("root achievements.json must exist");
-        let valid_points = [5u32, 10, 25, 50];
+        let root: serde_json::Value =
+            serde_json::from_str(&text).expect("root achievements.json must be valid JSON");
+        assert_eq!(root.get("format").and_then(serde_json::Value::as_u64), Some(1));
+        assert_eq!(root.get("game").and_then(serde_json::Value::as_str), Some(GAME_ID));
+        assert_eq!(root.get("source").and_then(serde_json::Value::as_str), Some("events"));
+        assert_eq!(root.get("console").and_then(serde_json::Value::as_str), Some("pc"));
+        assert_eq!(root.get("versions").and_then(serde_json::Value::as_str), Some(">=1.9.0"));
+
+        const VALID_ICONS: &[&str] = &[
+            "anchor", "award", "bolt", "bomb", "book", "bug", "build", "car", "castle", "coins",
+            "compass", "controller", "crosshair", "crown", "dice", "done", "endless", "fast",
+            "fish", "flag", "flame", "gem", "ghost", "gift", "heart", "hourglass", "key", "leaf",
+            "magic", "map", "medal", "moon", "mountain", "music", "puzzle", "rocket", "secret",
+            "shield", "skull", "slow", "sparkles", "star", "steps", "sun", "sword", "swords",
+            "target", "timer", "together", "trophy", "unlock",
+        ];
+        const VALID_COLORS: &[&str] = &[
+            "gold", "orange", "red", "pink", "purple", "blue", "cyan", "green", "gray",
+        ];
+        const VALID_POINTS: &[u32] = &[5, 10, 25, 50];
+        const VALID_TYPES: &[&str] = &["progression", "win", "missable"];
+        const VALID_LB_FORMATS: &[&str] = &[
+            "score", "time", "frames", "millisecs", "seconds", "minutes", "value",
+        ];
+
+        let json_entries = root
+            .get("achievements")
+            .and_then(serde_json::Value::as_array)
+            .expect("achievements.json must contain an achievements array");
+        assert_eq!(json_entries.len(), ACHIEVEMENTS.len());
+
         let mut ids = BTreeSet::new();
         let mut events = BTreeSet::new();
-        for def in ACHIEVEMENTS {
-            assert!(valid_points.contains(&def.points), "invalid points on {}", def.event);
+        for (def, entry) in ACHIEVEMENTS.iter().zip(json_entries.iter()) {
+            assert!(VALID_POINTS.contains(&def.points), "invalid points on {}", def.event);
             assert!(ids.insert(def.id), "duplicate id {}", def.id);
             assert!(events.insert(def.event), "duplicate event {}", def.event);
+            assert!(def.title.chars().count() <= 80, "title too long on {}", def.event);
+            assert!(def.description.chars().count() <= 240, "description too long on {}", def.event);
+            assert!(def.event.len() <= 80, "event too long: {}", def.event);
             assert!(
-                text.contains(&format!("\"event\": \"{}\"", def.event)),
-                "achievements.json missing event {}",
+                def.event
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')),
+                "invalid event characters in {}",
                 def.event
             );
+            if let Some(kind) = def.kind {
+                assert!(VALID_TYPES.contains(&kind), "invalid type {kind} on {}", def.event);
+            }
+
+            let (icon_name, icon_color) = def.icon.split_once(':').unwrap_or((def.icon, ""));
             assert!(
-                text.contains(&format!("\"title\": \"{}\"", def.title)),
-                "achievements.json missing title {}",
-                def.title
-            );
-            assert!(
-                text.contains(&format!("\"description\": \"{}\"", def.description)),
-                "achievements.json missing description for {}",
+                VALID_ICONS.contains(&icon_name),
+                "invalid RecompLauncher icon name `{icon_name}` on {}",
                 def.event
             );
+            if !icon_color.is_empty() {
+                assert!(
+                    VALID_COLORS.contains(&icon_color),
+                    "invalid RecompLauncher icon color `{icon_color}` on {}",
+                    def.event
+                );
+            }
+
+            assert_eq!(entry.get("id").and_then(serde_json::Value::as_u64), Some(u64::from(def.id)));
+            assert_eq!(entry.get("event").and_then(serde_json::Value::as_str), Some(def.event));
+            assert_eq!(entry.get("title").and_then(serde_json::Value::as_str), Some(def.title));
+            assert_eq!(
+                entry.get("description").and_then(serde_json::Value::as_str),
+                Some(def.description)
+            );
+            assert_eq!(
+                entry.get("points").and_then(serde_json::Value::as_u64),
+                Some(u64::from(def.points))
+            );
+            assert_eq!(entry.get("type").and_then(serde_json::Value::as_str), def.kind);
+            assert_eq!(
+                entry.get("bonus").and_then(serde_json::Value::as_bool).unwrap_or(false),
+                def.bonus
+            );
+            assert_eq!(entry.get("icon").and_then(serde_json::Value::as_str), Some(def.icon));
+
             for lang in crate::settings::Language::ALL {
                 let title = def.title_in(lang);
                 let desc = def.description_in(lang);
@@ -1695,6 +1909,162 @@ mod tests {
             }
         }
         assert_eq!(ids.len(), 26);
+
+        let boards = root
+            .get("leaderboards")
+            .and_then(serde_json::Value::as_array)
+            .expect("achievements.json must contain a leaderboards array");
+        assert_eq!(boards.len(), 2);
+        let mut board_ids = BTreeSet::new();
+        for b in boards {
+            let bid = b.get("id").and_then(serde_json::Value::as_u64).expect("board id");
+            assert!(board_ids.insert(bid), "duplicate leaderboard id {bid}");
+            let title = b.get("title").and_then(serde_json::Value::as_str).expect("board title");
+            let desc = b.get("description").and_then(serde_json::Value::as_str).unwrap_or("");
+            let fmt = b.get("format").and_then(serde_json::Value::as_str).expect("board format");
+            assert!(!title.is_empty() && title.chars().count() <= 60);
+            assert!(desc.chars().count() <= 160);
+            assert!(VALID_LB_FORMATS.contains(&fmt), "invalid leaderboard format {fmt}");
+            assert!(b.get("lower_is_better").and_then(serde_json::Value::as_bool).is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_channel_replays_local_store_and_save_milestones_without_duplicates() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("rh-ach-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rl.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut lines = Vec::new();
+            let mut buf = String::new();
+            while reader.read_line(&mut buf).unwrap_or(0) > 0 {
+                let trimmed = buf.trim().to_owned();
+                if trimmed.contains("\"t\":\"hello\"") {
+                    let _ = stream.write_all(b"{\"t\":\"quiet\"}\n");
+                    // Simulate launcher already holding #1 (`first_gem`) as Ranked.
+                    let _ = stream.write_all(
+                        b"{\"t\":\"list\",\"achievements\":[],\"unlocked\":[1],\"leaderboards\":[]}\n",
+                    );
+                    let _ = stream.flush();
+                }
+                lines.push(trimmed);
+                buf.clear();
+            }
+            lines
+        });
+
+        let mut ach = Achievements::with_session(Some(sock.to_string_lossy().into_owned()), false);
+        ach.store.unlocked.insert("first_gem".to_owned());
+        ach.store.unlocked.insert("gem_rainbow".to_owned());
+        ach.store.unlocked.insert("skip_cutscene".to_owned());
+        ach.store.unlocked.insert("classic_toggle".to_owned());
+        ach.store.gems_mask = 0x07;
+        ach.store.powerups_mask = 22; // 0b10110 (3 of 5 before campaign backfill)
+
+        for _ in 0..30 {
+            ach.tick();
+            if ach.handshake_synced {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ach.handshake_synced, "handshake must replay LocalStore unlocks on list/quiet");
+
+        // Build a complete 100% campaign save matching a finished playthrough.
+        let mut save = SaveState::default();
+        save.end_of_game = true;
+        save.current_env = 9;
+        save.scores[0] = 850_736;
+        save.scores[2] = 153_679;
+        save.cages[0] = r3_sim::campaign::TOTAL_CAMPAIGN_CAGES;
+        for st in r3_sim::campaign::all_stages() {
+            save.completed_levels.insert(st.id.to_owned());
+            save.unlocked_levels.insert(st.id.to_owned());
+            let mut prog = r3_sim::StageProgress::default();
+            for i in 0..st.cages {
+                prog.cages.insert(format!("cage_{i}"));
+            }
+            for i in 0..st.matuvus {
+                prog.matuvus.insert(format!("matuvu_{i}"));
+            }
+            for i in 0..st.tribelles {
+                prog.tribelles.insert(format!("tribelle_{i}"));
+            }
+            for i in 0..st.secrets {
+                prog.secrets.insert(format!("secret_{i}"));
+            }
+            if !prog.is_empty() {
+                save.stage_progress.insert(st.id.to_owned(), prog);
+            }
+        }
+
+        // Loading the save twice must emit each earlier event at most once.
+        ach.on_save_loaded(&save);
+        ach.on_save_loaded(&save);
+        // Earning an earlier-synced achievement live must still emit a live event (no `earlier`).
+        ach.unlock("skip_cutscene");
+        ach.shutdown();
+
+        let got = server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let parsed: Vec<serde_json::Value> = got
+            .iter()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect();
+        let earlier_events: Vec<&str> = parsed
+            .iter()
+            .filter(|v| {
+                v.get("t").and_then(serde_json::Value::as_str) == Some("event")
+                    && v.get("earlier").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+            .filter_map(|v| v.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        let unique_earlier: BTreeSet<&str> = earlier_events.iter().copied().collect();
+        assert_eq!(
+            earlier_events.len(),
+            unique_earlier.len(),
+            "earlier events must never be sent twice in one session: {earlier_events:?}"
+        );
+        // #1 (`first_gem`) was already reported in `list.unlocked`, and #25 (`photo_snap`)
+        // was never earned, so exactly 24 unique earlier events should be emitted.
+        assert!(!unique_earlier.contains("first_gem"));
+        assert!(!unique_earlier.contains("photo_snap"));
+        assert!(unique_earlier.contains("gem_rainbow"));
+        assert!(unique_earlier.contains("skip_cutscene"));
+        assert!(unique_earlier.contains("classic_toggle"));
+        assert!(unique_earlier.contains("all_powerups"));
+        assert!(unique_earlier.contains("all_cages"));
+        assert!(unique_earlier.contains("all_secrets"));
+        assert!(unique_earlier.contains("all_matuvus"));
+        assert!(unique_earlier.contains("all_tribelles"));
+        assert!(unique_earlier.contains("all_highways"));
+        assert!(unique_earlier.contains("beat_game"));
+        assert_eq!(unique_earlier.len(), 24);
+
+        // Live upgrade after earlier replay must emit without `"earlier": true`.
+        assert!(parsed.iter().any(|v| {
+            v.get("t").and_then(serde_json::Value::as_str) == Some("event")
+                && v.get("name").and_then(serde_json::Value::as_str) == Some("skip_cutscene")
+                && v.get("earlier").is_none()
+        }));
+
+        // Local state should show all 24 main achievements (Mastered + Beaten) + classic_toggle.
+        assert_eq!(ach.powerups_mask(), 0x1f);
+        assert_eq!(ach.unlocked_count(), 25);
+        assert!(ach.is_beaten());
+        assert!(ach.is_mastered());
+        assert!(!ach.is_unlocked("photo_snap"));
     }
 
     #[cfg(unix)]

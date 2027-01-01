@@ -403,6 +403,10 @@ struct Entry {
     velvet: Option<bool>,
     opacity: Option<f32>,
     vein_opacity: Option<f32>,
+    effect: Option<String>,
+    slide: Option<bool>,
+    alpha_panes: Option<bool>,
+    emissive_veins: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -513,14 +517,30 @@ impl ModernMaterials {
                     sway: e.sway.unwrap_or(1.0).clamp(0.0, 2.5),
                     trampoline: e.trampoline.unwrap_or(false),
                 }),
-                "surface" => ModernLook::Surface(SurfaceLook {
-                    pom: e.pom.unwrap_or(0.03).clamp(0.0, 0.08),
-                    sss: e.sss.unwrap_or(0.0).clamp(0.0, 1.5),
-                    sss_color: e.color.as_deref().and_then(parse_color).unwrap_or([0.85, 0.92, 0.35]),
-                    wetness: e.wetness.unwrap_or(0.0).clamp(0.0, 1.0),
-                    deform: e.deform.unwrap_or(0.0).clamp(0.0, 1.5),
-                    sparkle: e.sparkle.unwrap_or(0.0).clamp(0.0, 1.5),
-                }),
+                "surface" => {
+                    if e.emissive_veins.unwrap_or(false) {
+                        // Opaque pulsing emissive energy veins (e.g. `leptys/lep_veines.gf` in `lept_15`):
+                        // negative `sss = -3.0` sentinel keeps `Blend::Opaque`, disables POM shear on
+                        // scrolling UVs, and adds animated cyan emissive vein glow strictly in Modern mode.
+                        ModernLook::Surface(SurfaceLook {
+                            pom: 0.0,
+                            sss: -3.0,
+                            sss_color: e.color.as_deref().and_then(parse_color).unwrap_or([0.30, 0.95, 1.0]),
+                            wetness: e.wetness.unwrap_or(0.22).clamp(0.0, 1.0),
+                            deform: 0.0,
+                            sparkle: 0.0,
+                        })
+                    } else {
+                        ModernLook::Surface(SurfaceLook {
+                            pom: e.pom.unwrap_or(0.03).clamp(0.0, 0.08),
+                            sss: e.sss.unwrap_or(0.0).clamp(0.0, 1.5),
+                            sss_color: e.color.as_deref().and_then(parse_color).unwrap_or([0.85, 0.92, 0.35]),
+                            wetness: e.wetness.unwrap_or(0.0).clamp(0.0, 1.0),
+                            deform: e.deform.unwrap_or(0.0).clamp(0.0, 1.5),
+                            sparkle: e.sparkle.unwrap_or(0.0).clamp(0.0, 1.5),
+                        })
+                    }
+                }
                 "shell" => ModernLook::Shell(ShellLook {
                     height: e.height.unwrap_or(0.36).clamp(0.03, 1.2),
                     density: e.density.unwrap_or(24.0).clamp(4.0, 160.0),
@@ -534,6 +554,53 @@ impl ModernMaterials {
                     vein_opacity: e.vein_opacity.unwrap_or(0.45).clamp(0.0, 0.75),
                     iridescence: e.iridescence.unwrap_or(0.48).clamp(0.0, 1.5),
                     normal_strength: 0.0,
+                }),
+                // Bespoke Modern additive VFX shaders (`level.wgsl` `is_additive`):
+                // packed via negative `SurfaceLook.sss` sentinels (`-8.0` spectral runes,
+                // `-9.0` magic portal doorway, `-10.0` Rayman charge/tornado power rings,
+                // `-12.0` volumetric energy curtains, `-13.0` arcane plasma/shockwaves,
+                // `-14.0` high-voltage electric arcs, `-15.0` spectral energy cascades,
+                // `-16.0` Teensie Highway scrolling neon bokeh & light ribbons)
+                // so materials stay 100% `Blend::Additive` and revert cleanly in Classic 2003.
+                "additive_vfx" => {
+                    let (sentinel, default_col, aux_flag) = match e.effect.as_deref() {
+                        Some("spectral_runes") => (-8.0, [0.14, 0.92, 1.0], 0.0),
+                        Some("magic_portal") => (-9.0, [0.18, 0.95, 1.0], 0.0),
+                        Some("power_ring") => {
+                            let is_slide = e.slide.unwrap_or(false);
+                            let col = if is_slide { [1.0, 0.54, 0.16] } else { [1.0, 0.88, 0.48] };
+                            (-10.0, col, if is_slide { 1.0 } else { 0.0 })
+                        }
+                        Some("energy_curtain") => (-12.0, [1.0, 0.75, 0.24], 0.0),
+                        Some("arcane_plasma") => (-13.0, [1.0, 0.76, 0.24], 0.0),
+                        Some("electric_arc") => (-14.0, [0.32, 0.78, 1.0], 0.0),
+                        Some("energy_cascade") => (-15.0, [0.25, 0.89, 1.0], 0.0),
+                        Some("neon_ribbon") => (-16.0, [0.85, 0.22, 1.0], 0.0),
+                        other => {
+                            log::warn!("{source}: {}: unknown additive_vfx effect {other:?}", e.texture);
+                            continue;
+                        }
+                    };
+                    ModernLook::Surface(SurfaceLook {
+                        pom: 0.0,
+                        sss: sentinel,
+                        sss_color: e.color.as_deref().and_then(parse_color).unwrap_or(default_col),
+                        wetness: aux_flag,
+                        deform: 0.0,
+                        sparkle: 0.0,
+                    })
+                }
+                // Lit leaded cottage windows (`wood_window02.gf` opaque, `wood_window_night.gf`
+                // alpha panes over real interiors): negative `SurfaceLook.sss` sentinel (`-1.0`
+                // opaque lit panes, `-2.0` alpha panes) preserves opaque/alpha blend mode and
+                // caps `pom <= 0.021` so flat window facades never displace geometrically.
+                "lit_window" => ModernLook::Surface(SurfaceLook {
+                    pom: e.pom.unwrap_or(0.0).clamp(0.0, 0.021),
+                    sss: if e.alpha_panes.unwrap_or(false) { -2.0 } else { -1.0 },
+                    sss_color: e.color.as_deref().and_then(parse_color).unwrap_or([1.0, 0.75, 0.36]),
+                    wetness: e.wetness.unwrap_or(0.16).clamp(0.0, 1.0),
+                    deform: 0.0,
+                    sparkle: 0.0,
                 }),
                 other => {
                     log::warn!("{source}: {}: unknown kind {other:?}", e.texture);
@@ -679,6 +746,35 @@ mod tests {
                 "{tex} should use translucent insect_wing shader"
             );
         }
+        // Wave 2 Shaders & Biome Materials (A5 runes/portals, power rings, glacial ice, cocoons, lit windows)
+        assert!(matches!(builtin.get("lande/lan_stone60motif.gf"), Some(ModernLook::Surface(sf)) if sf.pom > 0.03 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("lande/lan_dallemagic.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -8.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("lande/lan_magicdoor02.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -9.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("sfx/ringofpower_fix.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -10.0).abs() < 1e-4 && sf.wetness == 0.0));
+        assert!(matches!(builtin.get("sfx/ringofpower_slide.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -10.0).abs() < 1e-4 && (sf.wetness - 1.0).abs() < 1e-4));
+        assert!(matches!(builtin.get("bonus/ball_iced.gf"), Some(ModernLook::Surface(sf)) if sf.sss > 0.5 && sf.sparkle > 0.6 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("maraisbego/mar_cocon.gf"), Some(ModernLook::Surface(sf)) if sf.sss > 0.65 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("wood/wood_window02.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -1.0).abs() < 1e-4 && sf.pom < 0.022 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("wood/wood_window_night.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -2.0).abs() < 1e-4 && sf.pom < 0.022 && sf.deform == 0.0));
+        // Wave 5 Track W5-D: fac_lantern1 glass fix, boss arena VFX, carved reliefs, windows, glacier ice & bonus water
+        assert!(builtin.get("factory/fac_lantern1.gf").is_none(), "factory/fac_lantern1.gf must not use kind = glass");
+        assert!(matches!(builtin.get("knagrott/beam_symb.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -8.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("knagrott/beam_socle02.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -12.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("knagrott/shockwave00.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -13.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("leptys/lep_etinc.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -14.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("leptys/lep_waterfall.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -15.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("leptys/lep_veines.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -3.0).abs() < 1e-4 && sf.pom == 0.0 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("sk8/sk8_fx1.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -16.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("concile/con_jumpad.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -8.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("lande/lan_balconad.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -8.0).abs() < 1e-4 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("tower/tow_surdoor1.gf"), Some(ModernLook::Surface(sf)) if sf.pom > 0.035 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("wood/wood_window.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -1.0).abs() < 1e-4 && sf.pom == 0.0));
+        assert!(matches!(builtin.get("maraisbego/raz_window1.gf"), Some(ModernLook::Surface(sf)) if (sf.sss - -1.0).abs() < 1e-4 && sf.pom == 0.0));
+        assert!(matches!(builtin.get("mountain/mo_ice_break.gf"), Some(ModernLook::Surface(sf)) if sf.sss > 0.25 && sf.wetness > 0.5 && sf.deform == 0.0));
+        assert!(matches!(builtin.get("bonus/ball_water.gf"), Some(ModernLook::Water(_))));
+        assert!(builtin.get("bonus/ball_water_path.gf").is_none(), "ball_water_path.gf is a sloped 3D ribbon, not flat water");
+        m.add("[[material]]\ntexture = 'sfx\\bad_fx.gf'\nkind = 'additive_vfx'\neffect = 'unknown'\n", "test");
+        assert!(m.get("sfx/bad_fx.gf").is_none());
     }
 
     #[test]

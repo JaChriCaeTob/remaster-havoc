@@ -3,13 +3,13 @@
 
 use egui_wgpu::wgpu;
 
-struct Readback {
-    width: u32,
-    height: u32,
-    rgb: Vec<u8>,
+pub struct Readback {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
 }
 
-fn readback_rgb(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Readback, String> {
+pub fn readback_rgb(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Readback, String> {
     if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC) {
         return Err("render surface does not support screenshot readback (COPY_SRC)".into());
     }
@@ -86,6 +86,26 @@ pub fn save_bmp(
     std::fs::write(path, bmp).map_err(|e| e.to_string())
 }
 
+/// Writes an in-memory 8-bit RGB buffer (`width * height * 3` bytes) as a lossless PNG.
+pub fn write_png_rgb(
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    path: &std::path::Path,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgb).map_err(|e| e.to_string())
+}
+
 /// Copies `texture` (the frame just rendered) and writes a lossless RGB PNG (for Photo Mode).
 pub fn save_png(
     device: &wgpu::Device,
@@ -94,13 +114,5 @@ pub fn save_png(
     path: &std::path::Path,
 ) -> Result<(), String> {
     let rb = readback_rgb(device, queue, texture)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), rb.width, rb.height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(&rb.rgb).map_err(|e| e.to_string())
+    write_png_rgb(rb.width, rb.height, &rb.rgb, path)
 }

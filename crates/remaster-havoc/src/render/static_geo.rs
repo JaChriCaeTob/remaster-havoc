@@ -798,6 +798,16 @@ fn emit_bevel_ring(patch: &TriPatch<'_>, r_inset: f32, out: &mut Vec<Vertex>) {
     }
 }
 
+/// Displacement edge subdivision factor: edges with `disp_locked` (`is_boundary`,
+/// `is_crease`, `uv_or_mat_seam`, or `edge_decal_pinned`) have `disp_mask == 0.0`
+/// identically along their entire span, so displacement never needs to split them.
+/// Smooth silhouette curving (`curve_subdiv`) still operates independently across
+/// UV/material seams.
+#[inline]
+fn edge_disp_subdiv(disp_locked: bool, max_disp_subdiv: u8) -> u8 {
+    if disp_locked { 1 } else { max_disp_subdiv }
+}
+
 /// Crack-free triangulation of a triangle with arbitrary per-edge segment counts
 /// `(s01, s12, s20)` (`>= 1`). Calls `emit(a, b, c)` with barycentric `[u, v, w]`
 /// triples in matching counter-clockwise winding order.
@@ -886,7 +896,11 @@ pub(crate) fn tessellate_barycentric(s01: u8, s12: u8, s20: u8, mut emit: impl F
     let c = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let counts = [s0, s1, s2];
 
-    if m == 3 {
+    if m == 3 || (m == 4 && s0 + s1 + s2 <= 8) {
+        // Fan sparse `m == 3` and `m == 4` mixed triples (e.g. `(4,1,1)`, `(4,2,1)`,
+        // `(4,2,2)`, `(4,3,1)`) cleanly to the interior centroid `[1/3, 1/3, 1/3]`:
+        // cuts triangle counts by 2–2.7× while keeping an interior vertex for crisp
+        // flat wall normals and 2D interior displacement.
         let center = [1.0 / 3.0; 3];
         for e in 0..3 {
             let a = c[e];
@@ -902,7 +916,10 @@ pub(crate) fn tessellate_barycentric(s01: u8, s12: u8, s20: u8, mut emit: impl F
     let r = 1.0 / m as f32;
     let hi = 1.0 - 2.0 * r;
     let inner_c = [[hi, r, r], [r, hi, r], [r, r, hi]];
-    let k = m - 2;
+    // `inner_c` has side length `(m - 3) / m`, so dividing it into `k = m - 3`
+    // segments yields exact `1 / m` isotropic spacing matching the outer grid and
+    // guarantees `3 * (m + k) + k^2 == m^2` (mixed triples never exceed `m^2`).
+    let k = m - 3;
 
     for e in 0..3 {
         let oa = c[e];
@@ -1367,7 +1384,6 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             topo.first_n
         };
         let edge_decal_pinned = weld_acc[ga as usize].decal_pinned || weld_acc[gb as usize].decal_pinned;
-        let both_decal_pinned = weld_acc[ga as usize].decal_pinned && weld_acc[gb as usize].decal_pinned;
         let disp_locked = is_boundary || is_crease || topo.uv_or_mat_seam || edge_decal_pinned;
         if disp_locked {
             weld_disp_locked[ga as usize] = true;
@@ -1420,7 +1436,7 @@ pub fn refine_static_geometry(data: &mut LevelSceneData) {
             (0.0, (p_lo * 2.0 + p_hi) * (1.0 / 3.0), (p_hi * 2.0 + p_lo) * (1.0 / 3.0), 1)
         };
 
-        let disp_subdiv = if is_boundary || both_decal_pinned { 1 } else { topo.max_disp_subdiv };
+        let disp_subdiv = edge_disp_subdiv(disp_locked, topo.max_disp_subdiv);
         let subdiv = curve_subdiv.max(disp_subdiv);
 
         edge_plans.insert(
@@ -1663,7 +1679,13 @@ mod tests {
                             }
                         }
                     });
+                    let m = s0.max(s1).max(s2) as usize;
                     assert!(tri_count >= 1);
+                    assert!(
+                        tri_count <= m * m,
+                        "mixed tessellation ({s0},{s1},{s2}) emitted {tri_count} tris > m^2 ({})",
+                        m * m
+                    );
                     assert!(
                         (sum_area2 - orig_area2).abs() < 1e-4,
                         "area mismatch for ({s0},{s1},{s2}): got {sum_area2}, expected {orig_area2}"
@@ -1864,5 +1886,101 @@ mod tests {
             }
         }
         assert!(checked > 0, "expected to verify coplanar host stone triangles behind node 458 lan_balconad.gf");
+    }
+
+    #[test]
+    fn locked_edge_disp_subdiv_and_mixed_m4_stay_lean_and_watertight() {
+        assert_eq!(edge_disp_subdiv(true, 4), 1);
+        assert_eq!(edge_disp_subdiv(true, 3), 1);
+        assert_eq!(edge_disp_subdiv(false, 4), 4);
+        assert_eq!(edge_disp_subdiv(false, 2), 2);
+        assert_eq!(edge_disp_subdiv(false, 1), 1);
+
+        let count = |a: u8, b: u8, c: u8| -> usize {
+            let mut n = 0;
+            tessellate_barycentric(a, b, c, |_, _, _| n += 1);
+            n
+        };
+        assert_eq!(count(4, 1, 1), 6);
+        assert_eq!(count(4, 2, 1), 7);
+        assert_eq!(count(4, 2, 2), 8);
+        assert_eq!(count(4, 3, 1), 8);
+        assert_eq!(count(4, 3, 2), 13);
+        assert_eq!(count(4, 4, 1), 13);
+        assert_eq!(count(4, 4, 2), 14);
+        assert_eq!(count(4, 4, 3), 15);
+        assert_eq!(count(4, 4, 4), 16);
+
+        let mut has_interior = false;
+        tessellate_barycentric(4, 1, 1, |a, b, c| {
+            for v in [a, b, c] {
+                if v[0] > 0.2 && v[1] > 0.2 && v[2] > 0.2 {
+                    has_interior = true;
+                }
+            }
+        });
+        assert!(has_interior, "(4,1,1) fan must retain an interior centroid vertex for planar wall normals");
+
+        let q = |w: [f32; 3]| -> [i32; 3] {
+            [(w[0] * 100_000.0).round() as i32, (w[1] * 100_000.0).round() as i32, (w[2] * 100_000.0).round() as i32]
+        };
+        for s0 in 1..=6u8 {
+            for s1 in 1..=6u8 {
+                for s2 in 1..=6u8 {
+                    let mut dir_edges: HashMap<([i32; 3], [i32; 3]), usize> = HashMap::new();
+                    tessellate_barycentric(s0, s1, s2, |a, b, c| {
+                        let (qa, qb, qc) = (q(a), q(b), q(c));
+                        *dir_edges.entry((qa, qb)).or_insert(0) += 1;
+                        *dir_edges.entry((qb, qc)).or_insert(0) += 1;
+                        *dir_edges.entry((qc, qa)).or_insert(0) += 1;
+                    });
+                    let mut bnd_edges = 0usize;
+                    for (&(u, v), &cnt) in &dir_edges {
+                        assert_eq!(cnt, 1, "duplicate directed edge in ({s0},{s1},{s2})");
+                        if !dir_edges.contains_key(&(v, u)) {
+                            let on_bnd = (u[0] == 0 && v[0] == 0) || (u[1] == 0 && v[1] == 0) || (u[2] == 0 && v[2] == 0);
+                            assert!(on_bnd, "internal crack edge in ({s0},{s1},{s2}): {u:?} -> {v:?}");
+                            bnd_edges += 1;
+                        }
+                    }
+                    assert_eq!(bnd_edges, (s0 + s1 + s2) as usize, "boundary edge count mismatch for ({s0},{s1},{s2})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tower_30_modern_triangles_stay_within_budget() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let level = r3_data::level::Level::load(&dir, "Tower_30").unwrap();
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).unwrap();
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || crate::render::level::TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+            source: None,
+        };
+        let scene = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+        assert!(
+            (45_000..=55_000).contains(&scene.triangles),
+            "Classic Tower_30 triangle count must remain untouched, got {}",
+            scene.triangles
+        );
+        assert!(
+            scene.modern_triangles <= 340_000,
+            "Tower_30 modern_triangles must stay well under the 400k QC budget, got {}",
+            scene.modern_triangles
+        );
+        assert!(
+            scene.modern_triangles > scene.triangles * 4,
+            "Tower_30 modern refinement must remain active, got {} vs classic {}",
+            scene.modern_triangles,
+            scene.triangles
+        );
     }
 }

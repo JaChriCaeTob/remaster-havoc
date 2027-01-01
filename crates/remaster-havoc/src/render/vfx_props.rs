@@ -25,7 +25,7 @@
 //!    RGB dispersion/refraction shader (`crystal.wgsl::shade_ghost_spirit`) + 3 softly waving
 //!    short trailing spectral streak ribbons skinned to spine/robe bones (`bone[0]/bone[4]/bone[5]`).
 //! 7. **Bay #108 — Giant Rolling Snowball (`SET_mGenSnowBall`, `mountain/snowball.gf`):**
-//!    1,568-tri pole-free organic lumpy octahedral snow-clump sphere with exact per-octant
+//!    800-tri pole-free organic lumpy octahedral snow-clump sphere with exact per-octant
 //!    octahedral `uv0` encoding paired with our 360° Object-Space Triplanar Sparkly Fluffy
 //!    SSS Snow Shader in `level.wgsl` (`sss = -2.0`) so snow clumps, bumpy normal relief,
 //!    and micro-crystalline glitter roll 100% rigidly with the snowball!
@@ -56,7 +56,6 @@ const ICE_BLOCK_OBJ: &str = include_str!("../../assets/ice_block_globox.obj");
 const SHIP_FLAG_OBJ: &str = include_str!("../../assets/ship_flag.obj");
 const SHIP_FLAG_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/ship_flag_albedo.png");
 const SHIP_FLAG_PBR_PNG: &[u8] = include_bytes!("../../assets/ship_flag_pbr.png");
-const CAG_PROJECTILE_OBJ: &str = include_str!("../../assets/cag_projectile_vfx.obj");
 
 const FLAG_ATLAS_SIZE: u32 = 1024;
 pub(crate) const SHIP_FLAG_ALBEDO_TEX_PATH: &str = "procedural/ship_flag_albedo.gf";
@@ -158,11 +157,6 @@ fn parsed_ship_flag() -> &'static ParsedObj {
     CACHE.get_or_init(|| parse_obj(SHIP_FLAG_OBJ))
 }
 
-fn parsed_cag_projectile() -> &'static ParsedObj {
-    static CACHE: OnceLock<ParsedObj> = OnceLock::new();
-    CACHE.get_or_init(|| parse_obj(CAG_PROJECTILE_OBJ))
-}
-
 struct BakedFlagTextures {
     albedo_mips: Vec<Vec<u8>>,
     pbr_mips: Vec<Vec<u8>>,
@@ -201,7 +195,6 @@ fn baked_ship_flag_textures() -> &'static BakedFlagTextures {
 pub(crate) fn prewarm() {
     let _ = parsed_ice_block();
     let _ = parsed_ship_flag();
-    let _ = parsed_cag_projectile();
     let _ = baked_ship_flag_textures();
 }
 
@@ -240,9 +233,10 @@ fn ensure_vfx_white_tex(scene: &mut LevelSceneData) -> usize {
     slot
 }
 
-fn get_or_register_crystal_vfx_material(
+fn get_or_register_crystal_vfx_material_with_wrap(
     scene: &mut LevelSceneData,
     tex_slot: usize,
+    wrap: Wrap,
     modern: ModernLook,
     cull: bool,
 ) -> usize {
@@ -251,10 +245,10 @@ fn get_or_register_crystal_vfx_material(
             && m.cull == cull
             && m.layers.len() == 1
             && m.layers[0].texture == tex_slot
+            && m.layers[0].wrap == wrap
     }) {
         return existing;
     }
-    let wrap = Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false };
     let mat_idx = scene.materials.len();
     scene.materials.push(MaterialData {
         layers: vec![LayerData { texture: tex_slot, wrap, scroll: [0.0; 2], sphere_map: false }],
@@ -273,6 +267,16 @@ fn get_or_register_crystal_vfx_material(
         glitch_wall: false,
     });
     mat_idx
+}
+
+fn get_or_register_crystal_vfx_material(
+    scene: &mut LevelSceneData,
+    tex_slot: usize,
+    modern: ModernLook,
+    cull: bool,
+) -> usize {
+    let wrap = Wrap { repeat_u: false, repeat_v: false, mirror_u: false, mirror_v: false };
+    get_or_register_crystal_vfx_material_with_wrap(scene, tex_slot, wrap, modern, cull)
 }
 
 /// Generates a clean outward-wound smooth UV-mapped icosphere centered at `center` with `radii`.
@@ -348,6 +352,90 @@ fn append_geodesic_ellipsoid(
 // 1. Bay #33 — Hoodmonger Blunderbuss Shot (`YAM_CagProjectile`)
 // =============================================================================
 
+/// Curvature-matched analytical revolution stations `(y, r, u_axial, n_rad, n_y)`
+/// for `YAM_CagProjectile`'s incandescent plasma core (16 rad segs × 10 spans = 320 tris,
+/// down 69% from the 1,024-tri OBJ with <0.003 radial error).
+const CAG_CORE_PROFILE: [(f32, f32, f32, f32, f32); 11] = [
+    (-0.240000, 0.002000, 0.000000, 0.00000, -1.00000),
+    (-0.197500, 0.076665, 0.062500, 0.77866, -0.62744),
+    (-0.155000, 0.102481, 0.125000, 0.90872, -0.41741),
+    (-0.070000, 0.127035, 0.250000, 0.98791, -0.15501),
+    ( 0.015000, 0.132542, 0.375000, 0.99987,  0.01638),
+    ( 0.100000, 0.125470, 0.500000, 0.98961,  0.14375),
+    ( 0.185000, 0.108417, 0.625000, 0.96929,  0.24594),
+    ( 0.270000, 0.082572, 0.750000, 0.94271,  0.33361),
+    ( 0.355000, 0.048137, 0.875000, 0.90882,  0.41719),
+    ( 0.397500, 0.027274, 0.937500, 0.88485,  0.46587),
+    ( 0.440000, 0.002000, 1.000000, 0.00000,  1.00000),
+];
+
+/// Curvature-matched analytical revolution stations `(y, r, u_axial, n_rad, n_y)`
+/// for `YAM_CagProjectile`'s Mach Doppler shock cone: densely sampled around the
+/// curved bow shock and lean along the straight linear wake (24 rad segs × 12 spans
+/// = 576 tris, down 89% from the 5,376-tri OBJ with <0.0012 radial error!).
+const CAG_CONE_PROFILE: [(f32, f32, f32, f32, f32); 13] = [
+    (-0.340000, 0.003000, 0.000000, 0.00000, -1.00000),
+    (-0.310000, 0.131530, 0.017857, 0.47482, -0.88009),
+    (-0.280000, 0.173385, 0.035714, 0.68045, -0.73279),
+    (-0.250000, 0.200404, 0.053571, 0.79543, -0.60604),
+    (-0.220000, 0.220534, 0.071429, 0.85919, -0.51166),
+    (-0.160000, 0.250615, 0.107143, 0.91844, -0.39555),
+    (-0.100000, 0.273905, 0.142857, 0.94264, -0.33382),
+    (-0.010000, 0.302959, 0.196429, 0.95813, -0.28634),
+    ( 0.110000, 0.336612, 0.267857, 0.96625, -0.25760),
+    ( 0.320000, 0.390020, 0.392857, 0.97102, -0.23902),
+    ( 0.620000, 0.462458, 0.571429, 0.97266, -0.23223),
+    ( 0.980000, 0.548171, 0.785714, 0.97280, -0.23163),
+    ( 1.340000, 0.634100, 1.000000, 0.97246, -0.23307),
+];
+
+/// Emits a shared-vertex outward-wound surface of revolution around the Y axis matching
+/// `crystal.wgsl::shade_plasma_core` and `shade_doppler_shot` (`uv0 = [axial, azimuth]`).
+fn append_y_revolution(
+    vertices: &mut Vec<Vec3>,
+    normals: &mut Vec<Vec3>,
+    corners: &mut Vec<(u32, [f32; 2])>,
+    scale: f32,
+    rad_segs: usize,
+    profile: &[(f32, f32, f32, f32, f32)],
+) {
+    let base = vertices.len() as u32;
+    let inv_segs = 1.0 / rad_segs as f32;
+    for &(y, r, _u, nr, ny) in profile {
+        let ys = y * scale;
+        let rs = r * scale;
+        for s in 0..rad_segs {
+            let theta = (s as f32 * inv_segs) * std::f32::consts::TAU;
+            let (st, ct) = theta.sin_cos();
+            vertices.push(Vec3::new(rs * ct, ys, rs * st));
+            normals.push(Vec3::new(nr * ct, ny, nr * st).normalize_or(Vec3::Y));
+        }
+    }
+    let stride = rad_segs as u32;
+    for ri in 0..profile.len().saturating_sub(1) {
+        let u0 = profile[ri].2;
+        let u1 = profile[ri + 1].2;
+        let row0 = base + (ri as u32) * stride;
+        let row1 = row0 + stride;
+        for s in 0..rad_segs {
+            let s0 = s as u32;
+            let s1 = ((s + 1) % rad_segs) as u32;
+            let v0 = s as f32 * inv_segs;
+            let v1 = (s + 1) as f32 * inv_segs;
+            let i00 = row0 + s0;
+            let i01 = row0 + s1;
+            let i10 = row1 + s0;
+            let i11 = row1 + s1;
+            corners.push((i00, [u0, v0]));
+            corners.push((i10, [u1, v0]));
+            corners.push((i11, [u1, v1]));
+            corners.push((i00, [u0, v0]));
+            corners.push((i11, [u1, v1]));
+            corners.push((i01, [u0, v1]));
+        }
+    }
+}
+
 /// Builds the modern 3D glowing incandescent plasma core + sweeping Doppler-wave
 /// shock cone & concentric refraction rings for `YAM_CagProjectile` (`sfx/cag_projectil_ad.gf`).
 pub(super) fn try_build_cag_projectile_rework(
@@ -363,7 +451,6 @@ pub(super) fn try_build_cag_projectile_rework(
     // Reference slot 0 spans y = -0.093..+1.062 (1.155u); scale smoothly if another slot differs.
     let scale = (orig_y_span / 1.155).clamp(0.62, 1.85);
 
-    let obj = parsed_cag_projectile();
     let white_tex = ensure_vfx_white_tex(scene);
     // Stage 1 (non-glass Crystal pass, depth_write=false): incandescent plasma slug
     let core_mat = get_or_register_crystal_vfx_material(
@@ -391,34 +478,35 @@ pub(super) fn try_build_cag_projectile_rework(
         true,
     );
 
-    let mut vertices = Vec::with_capacity(obj.positions.len() * 2);
-    let mut normals = Vec::with_capacity(obj.positions.len() * 2);
-    let mut parts = Vec::with_capacity(2);
+    // 488 shared vertices, 896 triangles total (320 CorePlasma + 576 DopplerCone;
+    // down 86% from 6,400 tris / 19,200 verts with identical analytical shading!).
+    let mut vertices = Vec::with_capacity(11 * 16 + 13 * 24);
+    let mut normals = Vec::with_capacity(11 * 16 + 13 * 24);
 
-    for op in &obj.parts {
-        let is_core = op.name.contains("Core");
-        let mat_idx = if is_core { core_mat } else { doppler_mat };
-        let mut corners = Vec::with_capacity(op.tris.len() * 3);
-        for tri in &op.tris {
-            for &(vi, ti, ni) in tri {
-                let idx = vertices.len() as u32;
-                vertices.push(obj.positions[vi] * scale);
-                normals.push(obj.normals[ni]);
-                corners.push((idx, obj.uvs[ti]));
-            }
-        }
-        parts.push(ReworkedCharPart {
-            material: mat_idx,
+    let mut core_corners = Vec::with_capacity(10 * 16 * 6);
+    append_y_revolution(&mut vertices, &mut normals, &mut core_corners, scale, 16, &CAG_CORE_PROFILE);
+
+    let mut cone_corners = Vec::with_capacity(12 * 24 * 6);
+    append_y_revolution(&mut vertices, &mut normals, &mut cone_corners, scale, 24, &CAG_CONE_PROFILE);
+
+    let parts = vec![
+        ReworkedCharPart {
+            material: core_mat,
             diffuse: [1.0, 1.0, 1.0, 1.0],
             ambient: [0.0; 4],
             unlit_additive: false,
-            corners,
+            corners: core_corners,
             is_liquid_glass: false,
-        });
-    }
-    if parts.is_empty() {
-        return None;
-    }
+        },
+        ReworkedCharPart {
+            material: doppler_mat,
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.0; 4],
+            unlit_additive: false,
+            corners: cone_corners,
+            is_liquid_glass: false,
+        },
+    ];
     Some(ReworkedCharacterMesh { vertices, normals, weights: Vec::new(), parts })
 }
 
@@ -454,10 +542,10 @@ pub(super) fn try_build_cag_projectile_orb_rework(
         true,
     );
 
-    let mut vertices = Vec::with_capacity(162);
-    let mut normals = Vec::with_capacity(162);
+    let mut vertices = Vec::with_capacity(42);
+    let mut normals = Vec::with_capacity(42);
     let mut weights = Vec::new();
-    let mut corners = Vec::with_capacity(320 * 3);
+    let mut corners = Vec::with_capacity(80 * 3);
     append_geodesic_ellipsoid(
         &mut vertices,
         &mut normals,
@@ -465,7 +553,7 @@ pub(super) fn try_build_cag_projectile_orb_rework(
         &mut corners,
         Vec3::ZERO,
         Vec3::splat(rad),
-        2,
+        1,
         None,
         |d| [d.x * 0.5 + 0.5, d.z * 0.5 + 0.5],
     );
@@ -924,7 +1012,7 @@ pub(super) fn try_build_mansion_mouse_rework(
             &mut body_corners,
             ear_ctr,
             ear_rad,
-            2,
+            1,
             Some((3, 1.0)),
             |d| {
                 // Front face (`d.y < -0.25`) shows soft warm pink inner ear (`u=0.08..0.34, v=0.06..0.24`),
@@ -940,7 +1028,7 @@ pub(super) fn try_build_mansion_mouse_rework(
 
     // Add twin sculpted mirror-glossy 3D mouse eyeballs skinned to `bone[3]` (head),
     // looking slightly forward (-Y) and gently outward (±X) with crisp iris/pupil UV mapping!
-    let mut eye_corners: Vec<(u32, [f32; 2])> = Vec::with_capacity(320 * 3);
+    let mut eye_corners: Vec<(u32, [f32; 2])> = Vec::with_capacity(160 * 3);
     for sx in [-1.0f32, 1.0f32] {
         let eye_ctr = Vec3::new(sx * 0.066, -0.398, 0.056);
         let eye_rad = Vec3::new(0.044, 0.042, 0.046);
@@ -954,7 +1042,7 @@ pub(super) fn try_build_mansion_mouse_rework(
             &mut eye_corners,
             eye_ctr,
             eye_rad,
-            2,
+            1,
             Some((3, 1.0)),
             |d| {
                 let fwd = d.dot(gaze);
@@ -1288,7 +1376,7 @@ pub(super) fn try_build_evil_shadow_rework(
     // volume inside `crystal.wgsl::shade_ghost_volumetric_trail`. Encoding `uv0 = [d.x, d.y]` on the
     // unit sphere lets the fragment shader reconstruct the exact scale-invariant local 3D frame
     // `(X_w, Y_w, Z_w)` with zero seams from every camera angle (front, side, top, back)!
-    let mut trail_corners: Vec<(u32, [f32; 2])> = Vec::with_capacity(1280 * 3);
+    let mut trail_corners: Vec<(u32, [f32; 2])> = Vec::with_capacity(320 * 3);
     append_geodesic_ellipsoid(
         &mut out_verts,
         &mut out_norms,
@@ -1296,7 +1384,7 @@ pub(super) fn try_build_evil_shadow_rework(
         &mut trail_corners,
         Vec3::new(0.0, 1.55, -0.25),
         Vec3::splat(2.05),
-        3,
+        2,
         Some((0, 1.0)),
         |d| [d.x, d.y],
     );
@@ -1330,11 +1418,11 @@ pub(super) fn try_build_evil_shadow_rework(
 // 7. Bay #108 — Giant Rolling Snowball (`SET_mGenSnowBall`, `mountain/snowball.gf`)
 // =============================================================================
 
-/// Subdivisions per octahedron face edge (`8 * N^2 = 1,568` triangles, `4 * N^2 + 2 = 786` shared vertices).
+/// Subdivisions per octahedron face edge (`8 * N^2 = 800` triangles, `4 * N^2 + 2 = 402` shared vertices).
 /// Every triangle lies strictly inside a single octant, so GPU linear interpolation of octahedral `uv0`
 /// never crosses an octahedral boundary fold and `snowball_oct_decode(uv0)` in `level.wgsl` reconstructs
 /// the exact continuous 3D object-space unit sphere direction with zero poles and zero seams.
-const SNOWBALL_OCT_SUBDIVS: usize = 14;
+const SNOWBALL_OCT_SUBDIVS: usize = 10;
 
 /// Smooth C∞ isotropic multi-octave snow-clump radius multiplier (`~0.88..1.12`) on `S^2`,
 /// giving the rolling snowball organic hand-packed snow mounds with zero poles or axis bias.
@@ -1369,7 +1457,7 @@ fn snowball_octant_uv(sx: i32, sy: i32, sz: i32, i: usize, j: usize, n: usize) -
     [ou * 0.5 + 0.5, ov * 0.5 + 0.5]
 }
 
-/// Builds the 1,568-tri octahedral lumpy snowball mesh with shared manifold vertices across
+/// Builds the 800-tri octahedral lumpy snowball mesh with shared manifold vertices across
 /// octant edges (guaranteeing 100% seamless smooth area-weighted normals) and per-corner
 /// octant-local octahedral `uv0` coordinates.
 fn build_octahedral_snowball_mesh(
@@ -1469,7 +1557,7 @@ fn build_octahedral_snowball_mesh(
 }
 
 /// Replaces the pole-stretched low-poly 2003 UV-sphere (`mountain/snowball.gf`, 160 tris)
-/// with a 1,568-tri pole-free organic lumpy octahedral snow-clump sphere carrying exact
+/// with an 800-tri pole-free organic lumpy octahedral snow-clump sphere carrying exact
 /// per-octant octahedral `uv0` object-space coordinates for our rolling 360° Object-Space
 /// Triplanar Sparkly Fluffy SSS Snow Shader in `level.wgsl` (`sss = -2.0`).
 pub(super) fn try_build_snowball_rework(
@@ -1507,6 +1595,375 @@ pub(super) fn try_build_snowball_rework(
             corners,
             is_liquid_glass: false,
         }],
+    })
+}
+
+// =============================================================================
+// 8. Wave 3 — Teensie Ghost Spectral Refraction (`SET_mTeensyGhost`, 8 bones)
+// =============================================================================
+
+fn upscale_spectral_ghost_tex(
+    orig_mat_idx: usize,
+    enh_path: &str,
+    sharp_strength: f32,
+    transparent: bool,
+    scene: &mut LevelSceneData,
+) -> Option<(usize, Wrap)> {
+    let orig_layer = scene.materials.get(orig_mat_idx)?.layers.first()?;
+    let orig_tex_slot = orig_layer.texture;
+    let orig_wrap = orig_layer.wrap;
+    let enh_tex_slot = if let Some(existing) = scene.textures.iter().position(|t| t.path == enh_path) {
+        existing
+    } else {
+        let src_tex = scene.textures.get(orig_tex_slot)?;
+        let (rgba, sw, sh) = (
+            src_tex.data.mips.first()?.clone(),
+            src_tex.data.width as usize,
+            src_tex.data.height as usize,
+        );
+        let up_img = upscale_enhanced_albedo(&rgba, sw, sh, 512, sharp_strength);
+        let up_td = TextureData::from_images(vec![up_img])?;
+        let slot = scene.textures.len();
+        scene.textures.push(TextureSlot {
+            path: enh_path.into(),
+            source: None,
+            data: up_td,
+            transparent,
+            light: false,
+        });
+        slot
+    };
+    Some((enh_tex_slot, orig_wrap))
+}
+
+/// Builds **Wave 3 Teensie Ghost (`SET_mTeensyGhost`)** spectral refraction rework
+/// across `moor_00`, `moor_30`, `moor_60` & the Dev Playground bay:
+/// - 1-level organic Loop subdivision preserving 100% of all 8 bones & skinning weights
+/// - 512px crisp upscaled `teen_ghost01_ad.gf` & `teen_ghost02_ad.gf` textures
+/// - Part 0 (`teen_ghost01_ad.gf`, head + floating hands, `cull: true`): front-face
+///   depth-writing aquamarine-cyan spectral ectoplasm (`iridescence = -4.0`) with real-time
+///   refraction, turquoise/violet chromatic dispersion, rising spirit wisps, and strict
+///   ink-black preservation of the Teensie Ghost's crisp dark eyes & cheerful grin!
+/// - Part 1 (`teen_ghost02_ad.gf`, conical robe & tattered hem, `cull: false`): alpha-faded
+///   cyan-aqua spectral refraction (`iridescence = -4.5`) preserving original texture wrap
+///   so the tattered floating hem shimmers & dissolves cleanly into the mist!
+fn mat_tex0_path(scene: &LevelSceneData, mat_idx: usize) -> &str {
+    scene
+        .materials
+        .get(mat_idx)
+        .and_then(|m| m.layers.first())
+        .and_then(|l| scene.textures.get(l.texture))
+        .map(|t| t.path.as_str())
+        .unwrap_or("")
+}
+
+pub(super) fn try_build_teensie_ghost_rework(
+    verts: &[Vec3],
+    weights: &[Vec<(u8, f32)>],
+    parts: &[MeshPart],
+    bones: &[Mat4],
+    scene: &mut LevelSceneData,
+) -> Option<ReworkedCharacterMesh> {
+    if bones.len() != 8 || parts.len() != 2 {
+        return None;
+    }
+    if mat_tex0_path(scene, parts[0].material) != "charact/teen_ghost01_ad.gf"
+        || mat_tex0_path(scene, parts[1].material) != "charact/teen_ghost02_ad.gf"
+    {
+        return None;
+    }
+
+    let (body_tex, body_wrap) = upscale_spectral_ghost_tex(
+        parts[0].material,
+        "enhanced/charact/teen_ghost01_spectral.gf",
+        0.32,
+        false,
+        scene,
+    )?;
+    let (hem_tex, hem_wrap_orig) = upscale_spectral_ghost_tex(
+        parts[1].material,
+        "enhanced/charact/teen_ghost02_spectral.gf",
+        0.22,
+        true,
+        scene,
+    )?;
+    // `part[1]` UVs wrap across `u in [0.03..1.13], v in [-0.19..0.52]` to tile the cyan robe seamlessly!
+    let hem_wrap = Wrap {
+        repeat_u: true,
+        repeat_v: true,
+        mirror_u: hem_wrap_orig.mirror_u,
+        mirror_v: hem_wrap_orig.mirror_v,
+    };
+
+    let body_mat = get_or_register_crystal_vfx_material_with_wrap(
+        scene,
+        body_tex,
+        body_wrap,
+        ModernLook::Bubble(BubbleLook {
+            ior: 1.18,
+            iridescence: -4.0, // Sentinel -> `crystal.wgsl::shade_ghost_spirit` (Teensie Ghost head/hands)
+            dispersion: 0.28,
+            specular: 1.15,
+            arcane: false,
+            world_scale: 1.0, // >= 0.5 => `depth_write = true`
+        }),
+        true,
+    );
+    let hem_mat = get_or_register_crystal_vfx_material_with_wrap(
+        scene,
+        hem_tex,
+        hem_wrap,
+        ModernLook::Bubble(BubbleLook {
+            ior: 1.14,
+            iridescence: -4.5, // Sentinel -> `crystal.wgsl::shade_ghost_spirit` (Teensie Ghost wispy hem)
+            dispersion: 0.22,
+            specular: 0.90,
+            arcane: false,
+            world_scale: 1.0,
+        }),
+        false,
+    );
+
+    let inputs = [
+        HeroSubdivPartInput {
+            material: parts[0].material,
+            diffuse: parts[0].diffuse,
+            ambient: parts[0].ambient,
+            unlit_additive: false,
+            corners: &parts[0].corners,
+            smoothable: true,
+            is_liquid_glass: false,
+            is_rune_shield: false,
+            profile: SubdivProfile::Organic,
+            use_uv1_as_uv0: false,
+        },
+        HeroSubdivPartInput {
+            material: parts[1].material,
+            diffuse: parts[1].diffuse,
+            ambient: parts[1].ambient,
+            unlit_additive: false,
+            corners: &parts[1].corners,
+            smoothable: true,
+            is_liquid_glass: false,
+            is_rune_shield: false,
+            profile: SubdivProfile::Organic,
+            use_uv1_as_uv0: false,
+        },
+    ];
+    let mat_overrides = [body_mat, hem_mat];
+    let is_hero = [true, true];
+    let refined = subdivide_hero_mesh_iters(verts, weights, &inputs, &mat_overrides, &is_hero, None, 1)?;
+
+    let out_parts = refined
+        .parts
+        .into_iter()
+        .zip([body_mat, hem_mat])
+        .map(|(rp, mat_idx)| ReworkedCharPart {
+            material: mat_idx,
+            diffuse: [1.0, 1.0, 1.0, 1.0],
+            ambient: [0.0; 4],
+            unlit_additive: false,
+            corners: rp.corners.into_iter().map(|(vi, uv0, _)| (vi as u32, uv0)).collect(),
+            is_liquid_glass: false,
+        })
+        .collect();
+
+    Some(ReworkedCharacterMesh {
+        vertices: refined.vertices,
+        normals: refined.normals,
+        weights: refined.weights,
+        parts: out_parts,
+    })
+}
+
+// =============================================================================
+// 9. Wave 3 — Reflux Boss 3D Volumetric Solar-Magma Fireball (`Tower_40` `YAM_mRefluxProj`)
+// =============================================================================
+
+/// Appends a clean closed, pole-free, outward-wound (`vol6 > 0`) unit octahedral sphere
+/// (`8 * n^2` triangles, `4 * n^2 + 2` shared vertices) centered at `center` with `radius`.
+fn append_octa_sphere(
+    vertices: &mut Vec<Vec3>,
+    normals: &mut Vec<Vec3>,
+    weights: &mut Vec<Vec<(u8, f32)>>,
+    corners: &mut Vec<(u32, [f32; 2])>,
+    center: Vec3,
+    radius: f32,
+    n: usize,
+    bone_weight: Option<(u8, f32)>,
+) {
+    let mut vert_map: std::collections::HashMap<(i32, i32, i32), u32> =
+        std::collections::HashMap::with_capacity(4 * n * n + 2);
+    let mut get_or_insert = |key: (i32, i32, i32)| -> u32 {
+        *vert_map.entry(key).or_insert_with(|| {
+            let idx = vertices.len() as u32;
+            let d = Vec3::new(key.0 as f32, key.1 as f32, key.2 as f32).normalize();
+            vertices.push(center + d * radius);
+            normals.push(d);
+            if let Some(bw) = bone_weight {
+                weights.push(vec![bw]);
+            }
+            idx
+        })
+    };
+
+    for sx in [-1i32, 1i32] {
+        for sy in [-1i32, 1i32] {
+            for sz in [-1i32, 1i32] {
+                let outward = sx * sy * sz > 0;
+                let mut emit_tri = |a: (usize, usize), b: (usize, usize), c: (usize, usize)| {
+                    let key_of = |(i, j): (usize, usize)| -> (i32, i32, i32) {
+                        let k = n - i - j;
+                        (sx * i as i32, sy * j as i32, sz * k as i32)
+                    };
+                    let ka = key_of(a);
+                    let kb = key_of(b);
+                    let kc = key_of(c);
+                    let va = get_or_insert(ka);
+                    let vb = get_or_insert(kb);
+                    let vc = get_or_insert(kc);
+                    let uv_of = |key: (i32, i32, i32)| -> [f32; 2] {
+                        let d = Vec3::new(key.0 as f32, key.1 as f32, key.2 as f32).normalize();
+                        [d.x * 0.5 + 0.5, d.z * 0.5 + 0.5]
+                    };
+                    let ca = (va, uv_of(ka));
+                    let cb = (vb, uv_of(kb));
+                    let cc = (vc, uv_of(kc));
+                    let ord = if outward { [ca, cb, cc] } else { [ca, cc, cb] };
+                    corners.extend_from_slice(&ord);
+                };
+                for i in 0..n {
+                    for j in 0..(n - i) {
+                        emit_tri((i, j), (i + 1, j), (i, j + 1));
+                        if i + j + 1 < n {
+                            emit_tri((i + 1, j), (i + 1, j + 1), (i, j + 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Builds the shared vertex/normal/weight buffers and `[core_corners, corona_corners]`
+/// for Reflux's 3D volumetric solar-magma fireball (`200 + 128 = 328` tris total, `vol6 > 0`).
+fn build_reflux_fireball_geometry(
+    orig_lo: Vec3,
+    orig_hi: Vec3,
+    bones: &[Mat4],
+) -> (Vec<Vec3>, Vec<Vec3>, Vec<Vec<(u8, f32)>>, Vec<(u32, [f32; 2])>, Vec<(u32, [f32; 2])>) {
+    let orig_ctr = (orig_lo + orig_hi) * 0.5;
+    let half_ext = (orig_hi - orig_lo) * 0.5;
+    let max_half = half_ext.x.max(half_ext.y).max(half_ext.z);
+    // `Tower_40` `YAM_mRefluxProj` Slots 0/1 have half-extent 1.228m -> `rad ≈ 0.95m`.
+    let rad = (max_half * 0.77).clamp(0.45, 1.45);
+    let core_r = rad * 0.70;
+    let corona_r = rad * 1.12;
+
+    let (core_ctr, corona_ctr, core_bw, corona_bw) = if bones.len() == 2 {
+        let bone_pos = |m: Mat4| -> Option<Vec3> {
+            (m.determinant().abs() > 1e-6).then(|| m.inverse().w_axis.truncate())
+        };
+        let b0 = bone_pos(bones[0])
+            .filter(|p| p.is_finite() && p.length() < 8.0)
+            .unwrap_or(Vec3::new(orig_ctr.x, orig_ctr.y, orig_hi.z));
+        let b1 = bone_pos(bones[1]).filter(|p| p.is_finite() && p.length() < 8.0);
+        // Keep corona strictly concentric with core; if bone 1 shares the pivot, bind corona to bone 1
+        // so counter-rotating animations spin the solar corona smoothly around the molten magma core!
+        if let Some(p1) = b1.filter(|&p1| (p1 - b0).length() < 0.35) {
+            (b0, p1, Some((0u8, 1.0f32)), Some((1u8, 1.0f32)))
+        } else {
+            (b0, b0, Some((0u8, 1.0f32)), Some((0u8, 1.0f32)))
+        }
+    } else {
+        (orig_ctr, orig_ctr, None, None)
+    };
+
+    let mut vertices = Vec::with_capacity(102 + 66);
+    let mut normals = Vec::with_capacity(102 + 66);
+    let mut weights = if bones.is_empty() { Vec::new() } else { Vec::with_capacity(102 + 66) };
+    let mut core_corners = Vec::with_capacity(200 * 3);
+    let mut corona_corners = Vec::with_capacity(128 * 3);
+
+    // Inner blazing molten-magma core sphere (`8 * 5^2 = 200` tris, `102` verts)
+    append_octa_sphere(&mut vertices, &mut normals, &mut weights, &mut core_corners, core_ctr, core_r, 5, core_bw);
+    // Outer translucent heat-refraction & golden-ember solar corona shell (`8 * 4^2 = 128` tris, `66` verts)
+    append_octa_sphere(&mut vertices, &mut normals, &mut weights, &mut corona_corners, corona_ctr, corona_r, 4, corona_bw);
+
+    (vertices, normals, weights, core_corners, corona_corners)
+}
+
+/// Replaces `Tower_40` `YAM_mRefluxProj`'s flat 2-tri / 4-tri billboard cards
+/// (`sfx/reflux_fireball.gf`, Slots 0 [`0` bones, `look_at=1`] & 1 [`2` bones]) with a
+/// **3D volumetric solar-magma fireball** (`328` tris total):
+/// - Stage 1 (`depth_write = true`, `cull = true`): inner blazing turbulent molten-magma core
+///   with dark volcanic crust plates & incandescent orange-gold fissures (`iridescence = -6.0`)!
+/// - Stage 3 (`ALPHA_BLENDING`, `depth_write = false`, `cull = true`): outer translucent
+///   convective heat-refraction & golden-ember solar corona shell (`Shockwave { strength: -3.0 }`)
+///   refracting both the Stage-1 magma core and the `Tower_40` sky/arena cleanly!
+pub(super) fn try_build_reflux_fireball_rework(
+    orig_mesh: &Mesh,
+    bones: &[Mat4],
+    scene: &mut LevelSceneData,
+) -> Option<ReworkedCharacterMesh> {
+    if !(bones.is_empty() || bones.len() == 2) || orig_mesh.vertices.len() > 16 {
+        return None;
+    }
+    let (orig_lo, orig_hi) = orig_mesh_bounds(orig_mesh)?;
+    let (vertices, normals, weights, core_corners, corona_corners) =
+        build_reflux_fireball_geometry(orig_lo, orig_hi, bones);
+
+    let white_tex = ensure_vfx_white_tex(scene);
+    // Stage 1 (non-glass Crystal pass, `depth_write = true`, `cull = true`):
+    // Blazing 3D molten-magma core with dark volcanic crust islands & glowing gold veins!
+    let core_mat = get_or_register_crystal_vfx_material(
+        scene,
+        white_tex,
+        ModernLook::Bubble(BubbleLook {
+            ior: 1.38,
+            iridescence: -6.0, // Sentinel -> `crystal.wgsl::shade_reflux_fireball_core`
+            dispersion: 0.35,
+            specular: 1.85,
+            arcane: false,
+            world_scale: 1.0, // >= 0.5 => `depth_write = true`
+        }),
+        true,
+    );
+    // Stage 3 (`level post-blend refract`, `ALPHA_BLENDING`, `depth_write = false`, `cull = true`):
+    // Translucent optical heat-refraction & golden-ember solar corona shell refracting the
+    // Stage-1 magma core and background cleanly with ZERO black patches or white blobs!
+    let corona_mat = get_or_register_crystal_vfx_material(
+        scene,
+        white_tex,
+        ModernLook::Shockwave(ShockwaveLook {
+            strength: -3.0, // Sentinel -> `crystal.wgsl::shade_reflux_fireball_corona` (Stage 3!)
+            dispersion: 0.45,
+        }),
+        true,
+    );
+
+    Some(ReworkedCharacterMesh {
+        vertices,
+        normals,
+        weights,
+        parts: vec![
+            ReworkedCharPart {
+                material: core_mat,
+                diffuse: [1.0, 1.0, 1.0, 1.0],
+                ambient: [0.0; 4],
+                unlit_additive: false,
+                corners: core_corners,
+                is_liquid_glass: false,
+            },
+            ReworkedCharPart {
+                material: corona_mat,
+                diffuse: [1.0, 1.0, 1.0, 1.0],
+                ambient: [0.0; 4],
+                unlit_additive: false,
+                corners: corona_corners,
+                is_liquid_glass: false,
+            },
+        ],
     })
 }
 
@@ -2028,16 +2485,106 @@ mod tests {
             arcane: false,
             world_scale: 1.0,
         });
+        let teensie_ghost_body = ModernLook::Bubble(BubbleLook {
+            ior: 1.18,
+            iridescence: -4.0,
+            dispersion: 0.28,
+            specular: 1.15,
+            arcane: false,
+            world_scale: 1.0,
+        });
+        let teensie_ghost_hem = ModernLook::Bubble(BubbleLook {
+            ior: 1.14,
+            iridescence: -4.5,
+            dispersion: 0.22,
+            specular: 0.90,
+            arcane: false,
+            world_scale: 1.0,
+        });
+        let reflux_magma_core = ModernLook::Bubble(BubbleLook {
+            ior: 1.38,
+            iridescence: -6.0,
+            dispersion: 0.35,
+            specular: 1.85,
+            arcane: false,
+            world_scale: 1.0,
+        });
+        let reflux_solar_corona = ModernLook::Shockwave(ShockwaveLook {
+            strength: -3.0,
+            dispersion: 0.45,
+        });
 
         assert!(is_glass(&glass_floor) && !is_refract(&glass_floor) && !is_emissive(&glass_floor));
-        for vfx in [&shockwave, &doppler, &ghost_trail, &soap_bubble] {
+        for vfx in [&shockwave, &doppler, &ghost_trail, &soap_bubble, &reflux_solar_corona] {
             assert!(is_refract(vfx) && !is_glass(vfx) && !is_emissive(vfx));
         }
         for core in [&plasma_core, &plasma_aura] {
             assert!(is_emissive(core) && !is_refract(core) && !is_glass(core));
         }
-        for stage1 in [&ice_bubble, &ghost_body] {
+        for stage1 in [&ice_bubble, &ghost_body, &teensie_ghost_body, &teensie_ghost_hem, &reflux_magma_core] {
             assert!(!is_glass(stage1) && !is_refract(stage1) && !is_emissive(stage1));
+        }
+    }
+
+    #[test]
+    fn reflux_fireball_3d_spheres_have_positive_volume_and_clean_weights() {
+        use glam::Mat4;
+        // Test both Slot 0 (rigid, 0 bones) and Slot 1 (skinned, 2 bones) bounds from Tower_40.
+        let cases: [(&str, Vec3, Vec3, Vec<Mat4>); 2] = [
+            (
+                "slot0_rigid",
+                Vec3::new(0.0, -1.228448, -1.228448),
+                Vec3::new(0.0, 1.228448, 1.228448),
+                Vec::new(),
+            ),
+            (
+                "slot1_2bone",
+                Vec3::new(-1.228448, -1.228448, -1.05),
+                Vec3::new(1.228448, 1.228448, 0.0),
+                vec![Mat4::IDENTITY, Mat4::IDENTITY],
+            ),
+        ];
+
+        for (label, lo, hi, bones) in cases {
+            let (verts, norms, weights, core_corners, corona_corners) =
+                super::build_reflux_fireball_geometry(lo, hi, &bones);
+            assert_eq!(core_corners.len(), 200 * 3, "{label}: inner magma core should have 200 tris");
+            assert_eq!(corona_corners.len(), 128 * 3, "{label}: outer corona shell should have 128 tris");
+            assert_eq!(verts.len(), norms.len());
+            if bones.is_empty() {
+                assert!(weights.is_empty(), "{label}: rigid slot must have empty weights");
+            } else {
+                assert_eq!(weights.len(), verts.len(), "{label}: skinned slot must weight every vertex");
+                for (vi, ws) in weights.iter().enumerate() {
+                    let sum: f32 = ws.iter().map(|(_, w)| *w).sum();
+                    assert!((sum - 1.0).abs() < 1e-5, "{label} vert {vi} weights must sum to 1");
+                    assert!(ws.iter().all(|&(b, _)| (b as usize) < bones.len()), "{label} vert {vi} bone in range");
+                }
+            }
+
+            // Compute exact 6× signed volume (`vol6 > 0`) for BOTH concentric 3D spheres!
+            for (part_name, corners) in [("core", &core_corners), ("corona", &corona_corners)] {
+                let mut sum_p = Vec3::ZERO;
+                let mut cnt = 0usize;
+                for &(vi, _) in corners {
+                    sum_p += verts[vi as usize];
+                    cnt += 1;
+                }
+                let ctr = sum_p / cnt.max(1) as f32;
+                let mut vol6 = 0.0f32;
+                for tri in corners.chunks_exact(3) {
+                    let a = verts[tri[0].0 as usize] - ctr;
+                    let b = verts[tri[1].0 as usize] - ctr;
+                    let c = verts[tri[2].0 as usize] - ctr;
+                    let tri_vol6 = a.dot(b.cross(c));
+                    assert!(tri_vol6 > 0.0, "{label}/{part_name}: triangle must be outward CCW wound");
+                    vol6 += tri_vol6;
+                }
+                assert!(vol6 > 0.5, "{label}/{part_name}: closed 3D sphere must have positive volume (vol6={vol6})");
+            }
+            for (vi, &n) in norms.iter().enumerate() {
+                assert!((n.length() - 1.0).abs() < 1e-5, "{label} vert {vi} normal must be unit length");
+            }
         }
     }
 }

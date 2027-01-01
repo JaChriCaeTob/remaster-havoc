@@ -1,7 +1,8 @@
 //! High-fidelity Organic Mushroom Giant Vortex Screw Platform (`vortex_screw`):
-//! replaces BOTH static `lande/lan_pasdevis00.gf` (`moor_00`, `moor_30`, `moor_60`,
-//! `knaar_20`) AND static `wood/wood_padvis.gf` (`wood_10`, `wood_11`, `wood_19`) —
-//! **7 CAMPAIGN LEVELS + Dev Playground!**
+//! replaces static `lande/lan_pasdevis00.gf` (`moor_00`, `moor_30`, `moor_60`, `knaar_20`),
+//! static `wood/wood_padvis.gf` (`wood_10`, `wood_11`, `wood_19`), AND static
+//! `maraisbego/mar_mushroom.gf` (`swamp_81`, `swamp_82`, `swamp_83`) —
+//! **10 CAMPAIGN LEVELS + Dev Playground!**
 //!
 //! - **Lean Watertight Blender 5.3 Organic Mushroom Silhouette (`assets/vortex_screw.obj`, 2,554 tris, 1 draw call):**
 //!   plump, gently domed & organically uneven 56-segment toadstool pileus with wavy natural
@@ -9,7 +10,7 @@
 //!   underside gill bell carrying 72 sculpted wavy mushroom *Lamellen* (36 primary + 36
 //!   secondary intercalary gills — zero straight architectural bars!), and an organically
 //!   undulating 3.1-turn helical auger stem tapering into a 4-fluted drill tip.
-//! - **TWO Dedicated 1024×1024 Cycles OptiX Baked Biome Atlases (2048→1024 supersampled):**
+//! - **THREE Dedicated 1024×1024 Cycles OptiX Baked Biome Atlases (2048→1024 supersampled):**
 //!   - **Limestone (`assets/vortex_screw_limestone_{albedo,pbr}.png`, `lan_pasdevis00.gf`):**
 //!     petrified ancient Livid Dead grey-lavender stone-mushroom with weathered Teensie
 //!     spiral rune channels, natural stone fissures, olive-emerald crevice moss, and
@@ -18,7 +19,12 @@
 //!     luminous rose-pink & crimson spotted organic toadstool dome (warm glowing crown,
 //!     botanical radial folds, recessed velvety burgundy dimple spots) opening into creamy
 //!     blush-rose *Lamellen* gills over a smoky purple-slate Celtic-carved helical stem.
-//! - **100% Optional & Toggleable:** toggles cleanly back to Ubisoft's original 2003 165-tri
+//!   - **Bog of Murk Swamp (`assets/vortex_screw_swamp_{albedo,pbr}.png`, `mar_mushroom.gf`):**
+//!     rich bog-swamp mottled golden-amber, russet & damp olive-moss toadstool pileus with
+//!     dark plum central dimple, 20 sculpted creamy-ivory fungal warts and scalloped pale
+//!     blush-cream rim, opening into warm fleshy salmon-peach *Lamellen* gills over a
+//!     gnarled fibrous bone-cream & moss-patinated helical auger stem (`A = 0` natural bog).
+//! - **100% Optional & Toggleable:** toggles cleanly back to Ubisoft's original 2003 146–173-tri
 //!   screw platforms whenever **Updated Models (`M`)** or **Classic 2003 (`F1`)** is off.
 
 use std::ops::Range;
@@ -38,17 +44,22 @@ const VORTEX_SCREW_LIMESTONE_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/vo
 const VORTEX_SCREW_LIMESTONE_PBR_PNG: &[u8] = include_bytes!("../../assets/vortex_screw_limestone_pbr.png");
 const VORTEX_SCREW_FOREST_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/vortex_screw_forest_albedo.png");
 const VORTEX_SCREW_FOREST_PBR_PNG: &[u8] = include_bytes!("../../assets/vortex_screw_forest_pbr.png");
+const VORTEX_SCREW_SWAMP_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/vortex_screw_swamp_albedo.png");
+const VORTEX_SCREW_SWAMP_PBR_PNG: &[u8] = include_bytes!("../../assets/vortex_screw_swamp_pbr.png");
 
 const ATLAS_SIZE: u32 = 1024;
 pub(crate) const VORTEX_SCREW_LIMESTONE_ALBEDO_TEX_PATH: &str = "procedural/vortex_screw_limestone_albedo.gf";
 const VORTEX_SCREW_LIMESTONE_PBR_TEX_PATH: &str = "procedural/vortex_screw_limestone_pbr.gf";
 pub(crate) const VORTEX_SCREW_FOREST_ALBEDO_TEX_PATH: &str = "procedural/vortex_screw_forest_albedo.gf";
 const VORTEX_SCREW_FOREST_PBR_TEX_PATH: &str = "procedural/vortex_screw_forest_pbr.gf";
+pub(crate) const VORTEX_SCREW_SWAMP_ALBEDO_TEX_PATH: &str = "procedural/vortex_screw_swamp_albedo.gf";
+const VORTEX_SCREW_SWAMP_PBR_TEX_PATH: &str = "procedural/vortex_screw_swamp_pbr.gf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScrewBiome {
     Limestone,
     ForestSlate,
+    Swamp,
 }
 
 struct ParsedBakedObj {
@@ -169,10 +180,22 @@ fn baked_forest_textures() -> &'static BakedAtlasTextures {
     })
 }
 
+fn baked_swamp_textures() -> &'static BakedAtlasTextures {
+    static CACHE: OnceLock<BakedAtlasTextures> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        decode_atlas_pair(
+            VORTEX_SCREW_SWAMP_ALBEDO_PNG,
+            VORTEX_SCREW_SWAMP_PBR_PNG,
+            "vortex_screw swamp atlas",
+        )
+    })
+}
+
 pub(crate) fn prewarm() {
     let _ = parsed_vortex_screw();
     let _ = baked_limestone_textures();
     let _ = baked_forest_textures();
+    let _ = baked_swamp_textures();
 }
 
 fn get_or_register_vortex_screw_material(scene: &mut LevelSceneData, biome: ScrewBiome) -> usize {
@@ -189,6 +212,13 @@ fn get_or_register_vortex_screw_material(scene: &mut LevelSceneData, biome: Scre
             VORTEX_SCREW_FOREST_PBR_TEX_PATH,
             baked_forest_textures(),
             1.25,
+            1.24,
+        ),
+        ScrewBiome::Swamp => (
+            VORTEX_SCREW_SWAMP_ALBEDO_TEX_PATH,
+            VORTEX_SCREW_SWAMP_PBR_TEX_PATH,
+            baked_swamp_textures(),
+            0.75,
             1.24,
         ),
     };
@@ -275,9 +305,12 @@ fn mesh_bounds(mesh: &Mesh) -> Option<(Vec3, Vec3)> {
     Some((lo, hi))
 }
 
-/// Detects standalone giant Vortex helical screw platforms across 7 campaign levels:
+/// Detects standalone giant Vortex helical screw platforms across 10 campaign levels:
 /// - `lande/lan_pasdevis00.gf` (`moor_00`, `moor_30`, `moor_60`, `knaar_20`) -> `Limestone`
 /// - `wood/wood_padvis.gf` (`wood_10`, `wood_11`, `wood_19`) -> `ForestSlate`
+/// - `maraisbego/mar_mushroom.gf` (`swamp_81`, `swamp_82`, `swamp_83` — 10 giant helical
+///   screw platforms `tris=146..158, sz=7.10×6.58×8.21..9.85m`; flat decorative swamp
+///   toadstools have `tris=68..94, sz.z=0.63..2.62m` and are strictly excluded!) -> `Swamp`
 pub(super) fn detect_standalone_vortex_screw(mesh: &Mesh, layer0_path: &str) -> Option<ScrewBiome> {
     let norm = layer0_path.to_ascii_lowercase().replace('\\', "/");
     let biome = if norm == "lande/lan_pasdevis00.gf"
@@ -292,6 +325,12 @@ pub(super) fn detect_standalone_vortex_screw(mesh: &Mesh, layer0_path: &str) -> 
         || norm.ends_with("/wood/wood_padvis.tga")
     {
         ScrewBiome::ForestSlate
+    } else if norm == "maraisbego/mar_mushroom.gf"
+        || norm == "maraisbego/mar_mushroom.tga"
+        || norm.ends_with("/maraisbego/mar_mushroom.gf")
+        || norm.ends_with("/maraisbego/mar_mushroom.tga")
+    {
+        ScrewBiome::Swamp
     } else {
         return None;
     };
@@ -364,11 +403,37 @@ mod tests {
         let s = parsed_vortex_screw();
         let tris = s.tris.len();
         assert!((1600..=3000).contains(&tris), "vortex_screw tris={tris}");
-        for tex in [baked_limestone_textures(), baked_forest_textures()] {
-            assert!(!tex.albedo_emissive_mips.is_empty());
-            assert!(!tex.normal_pbr_mips.is_empty());
-            assert_eq!(tex.albedo_emissive_mips[0].len(), (ATLAS_SIZE * ATLAS_SIZE * 4) as usize);
+        for (label, tex) in [
+            ("limestone", baked_limestone_textures()),
+            ("forest", baked_forest_textures()),
+            ("swamp", baked_swamp_textures()),
+        ] {
+            assert!(!tex.albedo_emissive_mips.is_empty(), "{label} albedo mips");
+            assert!(!tex.normal_pbr_mips.is_empty(), "{label} pbr mips");
+            assert_eq!(
+                tex.albedo_emissive_mips[0].len(),
+                (ATLAS_SIZE * ATLAS_SIZE * 4) as usize,
+                "{label} albedo size"
+            );
+            // Verify non-blank normal & roughness channels (prevents GPU OOM blank-bake regressions!)
+            let pbr = &tex.normal_pbr_mips[0];
+            let (mut r_lo, mut r_hi) = (255u8, 0u8);
+            let (mut g_lo, mut g_hi) = (255u8, 0u8);
+            let (mut a_lo, mut a_hi) = (255u8, 0u8);
+            for px in pbr.chunks_exact(4) {
+                r_lo = r_lo.min(px[0]);
+                r_hi = r_hi.max(px[0]);
+                g_lo = g_lo.min(px[1]);
+                g_hi = g_hi.max(px[1]);
+                a_lo = a_lo.min(px[3]);
+                a_hi = a_hi.max(px[3]);
+            }
+            assert!(r_hi - r_lo >= 60 && g_hi - g_lo >= 60, "{label} flat normal map");
+            assert!(a_hi - a_lo >= 40, "{label} flat roughness map ({a_lo}..{a_hi})");
         }
+        // Swamp biome must keep natural non-emissive alpha == 0
+        let swamp_alb = &baked_swamp_textures().albedo_emissive_mips[0];
+        assert!(swamp_alb.chunks_exact(4).all(|px| px[3] == 0), "swamp screw must be non-emissive");
     }
 
     #[test]
@@ -505,10 +570,12 @@ mod tests {
             render_shot(&mut renderer, &mut scene, &cam, true, None);
         }
 
-        // Verify both biome campaign levels (`moor_00` & `wood_10`) hook their dedicated 1024×1024 biome atlases!
+        // Verify all 3 biome campaign levels (`moor_00`, `wood_10`, `swamp_81`, `swamp_82`) hook their dedicated 1024×1024 biome atlases!
         for (lvl_name, expected_path) in [
             ("moor_00", VORTEX_SCREW_LIMESTONE_ALBEDO_TEX_PATH),
             ("wood_10", VORTEX_SCREW_FOREST_ALBEDO_TEX_PATH),
+            ("swamp_81", VORTEX_SCREW_SWAMP_ALBEDO_TEX_PATH),
+            ("swamp_82", VORTEX_SCREW_SWAMP_ALBEDO_TEX_PATH),
         ] {
             let lvl = r3_data::level::Level::load(&dir, lvl_name).expect(lvl_name);
             let geo = r3_data::level::geometry::StaticGeometry::read(&lvl).expect("geo");

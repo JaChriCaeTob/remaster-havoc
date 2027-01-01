@@ -1144,10 +1144,15 @@ impl World {
                     return true;
                 }
             }
-            // Scripted cutaway where Rayman's input is locked (`UByte_4 > 0`)
-            // while a camera script forces position/target. Ignore the +1 lock
-            // held by `StdCam.rule[9]` itself during first-person Look Mode.
-            if self.is_externally_input_locked(actor) && self.camera.is_forced() {
+            // Scripted cutaway or non-Rayman minigame intro/gameplay (e.g.
+            // `ship_map`, `crush`, `ballmap` `ZHT_BonusInterface`) where
+            // Rayman is parked/hidden, his AI is disabled (`NO_AI`), or his
+            // input is locked (`UByte_4 > 0`) while a camera script forces
+            // position/target. Ignore the +1 lock held by `StdCam.rule[9]`
+            // itself during first-person Look Mode.
+            let rayman_inactive = actor.is_parked_hidden()
+                || (actor.custom_bits & crate::world::custom_bits::NO_AI != 0);
+            if (rayman_inactive || self.is_externally_input_locked(actor)) && self.camera.is_forced() {
                 return true;
             }
         }
