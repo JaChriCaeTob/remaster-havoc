@@ -48,6 +48,33 @@ pub struct ReleaseNotes {
 /// Complete chronological release archive (newest first).
 pub const RELEASES: &[ReleaseNotes] = &[
     ReleaseNotes {
+        version: "1.16.1",
+        title: "Factory Crates Steep-POM Displacement, Outer Refinery Secret & Dark Lum Collectible Red Lums",
+        date: "2027-01-01",
+        summary: "Adds zero-extra-geometry physical Steep-POM displacement for Hoodlum HQ crates, registers the hidden Outer Refinery (Fact_40) Bonus Room secret (17 total), fixes grimaced Dark Lum Red Lums so they are reliably collectible, and reworks spawned Red Lums into 3D glowing winged fairies.",
+        highlights: &[
+            "Factory Crates Steep-POM Displacement: High-impact Cycles-baked normal/height/roughness parallax occlusion depth with glossy glass bottles, recessed timber slats, and parallax self-shadowing at zero extra triangle cost.",
+            "Dark Lum Grimace Fix & 3D Red Lums: Grimacing on Dark Lums now reliably heals (even on cage-extended HP bars or while sprinting) and despawns cleanly at full HP, upgraded in Modern mode to a 3D glowing ruby Red Lum with four fluttering veined fairy wings and sparkles.",
+            "Outer Refinery (Fact_40) Missing Secret: Registered Salle 1's hidden under-floor Bonus Room (17 total campaign secrets) with automatic Secret Finder tracking.",
+        ],
+        sections: &[
+            ChangeGroup {
+                kind: ChangeKind::Added,
+                items: &[
+                    "Factory Crates Physical Steep-POM Displacement (materials.toml, modern.rs, render/level.rs, render/level.wgsl): Added zero-extra-geometry Mode 12 physical Steep Parallax Occlusion Mapping for factory/box.gf and factory/fac_boxbase.gf with Cycles OptiX baked albedo/normal/height/roughness textures, exact signed-determinant tangent Jacobians for mirrored UVs, top-plane sticker pinning, parallax self-shadowing, and instant Classic F1 revert.",
+                    "3D Glowing Winged Spawned Red Lums (r3-sim/src/effects.rs, render/effects.rs): Upgraded grimaced Dark Lum Red Lums in Modern mode to a 3D volumetric ruby core with 4 fluttering translucent veined iridescent fairy wings, orbiting energy halo, dynamic wake ribbon, and twinkling ruby-gold sparkles, while keeping deduplicated crisp sprites in Classic 2003 (F1).",
+                ],
+            },
+            ChangeGroup {
+                kind: ChangeKind::Fixed,
+                items: &[
+                    "Grimaced Dark Lum Collectible Red Lums (r3-sim/src/world.rs): Lifted the global Int_62 heal ceiling to match cage-extended max HP, added smooth sprint catch-up so homing Red Lums reliably orbit, heal +4 HP, sync global.hit_points, and despawn, redirected visible full-HP Red Lums if Rayman takes damage mid-flight, replaced cone-only NOT_ON_SCREEN with a perspective frustum so full-HP Lums exit smoothly instead of hovering forever, and woke grimaced Dark Lums immediately from brain_freq sleep.",
+                    "Outer Refinery (Fact_40) Missing Secret (r3-sim/src/campaign.rs, r3-sim/src/world.rs, src/achievements.rs, achievements.json): Registered Salle 1's under-floor wooden-crate Bonus Room (OLP_GenCamCut_BonusRoom) as Fact_40's secret (16 -> 17 total secrets) with Secret Finder support and synced 5-language Master of Mysteries descriptions.",
+                ],
+            },
+        ],
+    },
+    ReleaseNotes {
         version: "1.16.0",
         title: "World Prop & Architecture Remaster (Waves 1–5 + Giant Veined Mushrooms), 4-Layer QC & RecompLauncher Achievements",
         date: "2027-01-01",

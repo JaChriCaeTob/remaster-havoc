@@ -108,7 +108,7 @@ pub const ACHIEVEMENTS: &[AchievementDef] = &[
         id: 7,
         event: "all_secrets",
         title: "Master of Mysteries",
-        description: "Discover all 16 hidden secrets across every world.",
+        description: "Discover all 17 hidden secrets across every world.",
         points: 50,
         kind: None,
         bonus: false,
@@ -584,10 +584,10 @@ impl AchievementDef {
             "all_secrets" => t(
                 lang,
                 self.description,
-                "Découvrez les 16 secrets cachés dans tous les mondes.",
-                "Descubre los 16 secretos ocultos en todos los mundos.",
-                "Scopri tutti i 16 segreti nascosti in ogni mondo.",
-                "Entdecke alle 16 Geheimnisse in allen Welten.",
+                "Découvrez les 17 secrets cachés dans tous les mondes.",
+                "Descubre los 17 secretos ocultos en todos los mundos.",
+                "Scopri tutti i 17 segreti nascosti in ogni mondo.",
+                "Entdecke alle 17 Geheimnisse in allen Welten.",
             ),
             "first_matuvu" => t(
                 lang,

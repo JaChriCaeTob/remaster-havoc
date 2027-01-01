@@ -2100,3 +2100,25 @@ sss = 0.0
 wetness = 0.12
 deform = 0.0
 sparkle = 0.04
+
+# Hoodlum Headquarters / Factory Plum-Juice Shipping Crates (`Fact_40`, `Fact_22`, `Wood_50`,
+# `ship_map`): true physical height-map Steep POM + baked DirectX tangent normals + per-texel
+# matte-wood vs glossy-glass PBR roughness with ZERO added geometry (0 extra vertices/draws).
+# Outer beveled timber frame stays top-plane pinned at `height = 1.0` so crate corners never
+# tear and `factory/fac_stickers.gf` decals sit cleanly on top while vertical/diagonal slats
+# and packed purple plum-juice glass jugs recede deeply into the crate cavity.
+[[material]]
+texture = 'factory/box.gf'
+kind = 'displacement'
+preset = 'fac_crate_box'
+depth = 0.088
+normal_strength = 1.18
+self_shadow = 0.80
+
+[[material]]
+texture = 'factory/fac_boxbase.gf'
+kind = 'displacement'
+preset = 'fac_crate_base'
+depth = 0.056
+normal_strength = 1.12
+self_shadow = 0.72

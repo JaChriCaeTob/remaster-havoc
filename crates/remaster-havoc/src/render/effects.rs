@@ -4,6 +4,7 @@
 //! across the way it was launched.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use glam::Vec3;
 use r3_data::level::memory::Ptr;
@@ -11,6 +12,31 @@ use r3_sim::effects::{BeamEffect, MagicBurst, Sprite, TrailLook};
 
 use super::characters::{PosedDraw, smooth_ellipsoid};
 use super::level::Vertex;
+
+/// Last live camera eye position captured by [`squares_with_water`] each frame
+/// so view-angle volumetric shells inside [`teensie_magic`] (e.g. spawned 3D
+/// Red Lums) smoothly feather to zero at grazing angles without modifying
+/// `level.rs`'s call signature.
+static LAST_EFFECT_EYE: [AtomicU32; 3] = [
+    AtomicU32::new(f32::NAN.to_bits()),
+    AtomicU32::new(f32::NAN.to_bits()),
+    AtomicU32::new(f32::NAN.to_bits()),
+];
+
+#[inline]
+fn record_effect_eye(eye: Vec3) {
+    LAST_EFFECT_EYE[0].store(eye.x.to_bits(), Ordering::Relaxed);
+    LAST_EFFECT_EYE[1].store(eye.y.to_bits(), Ordering::Relaxed);
+    LAST_EFFECT_EYE[2].store(eye.z.to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn last_effect_eye() -> Option<Vec3> {
+    let x = f32::from_bits(LAST_EFFECT_EYE[0].load(Ordering::Relaxed));
+    let y = f32::from_bits(LAST_EFFECT_EYE[1].load(Ordering::Relaxed));
+    let z = f32::from_bits(LAST_EFFECT_EYE[2].load(Ordering::Relaxed));
+    (x.is_finite() && y.is_finite() && z.is_finite()).then_some(Vec3::new(x, y, z))
+}
 
 /// Adds the squares to `vertices` and `draws`, one draw for each run of the
 /// same material. `right` and `up` are the camera's; `eye` is where it is.
@@ -38,6 +64,7 @@ pub fn squares_with_water(
     vertices: &mut Vec<Vertex>,
     draws: &mut Vec<PosedDraw>,
 ) {
+    record_effect_eye(eye);
     let mut run: Option<(usize, Option<usize>, u32)> = None;
     let close = |run: Option<(usize, Option<usize>, u32)>, vertices: &[Vertex], draws: &mut Vec<PosedDraw>| {
         if let Some((material, _, start)) = run {
@@ -518,11 +545,13 @@ pub fn teensie_magic(
     // 1. Active freed-Teensie casting beams (`2026`), Ghost-summoned storm
     //    lightning bolts (`2025`), Reflux's Awakening sky lightning strikes
     //    (`10031`), Phase 3 Leptys mega-beam (`10032`), crackling scepter/shield/
-    //    crawler electric arcs (`10035`), and LockJaw electric shock bolts (`10998`):
-    //    crackling 3D forked lightning conduit; `2026` also wraps counter-
-    //    spiralling arcane energy ribbons + target halo rings; `10998` wraps
-    //    crackling high-voltage arcs directly around the shocked enemy.
+    //    crawler electric arcs (`10035`), LockJaw electric shock bolts (`10998`),
+    //    and grimaced Dark-Lum spawned 3D glowing winged Red Lums (`10996`).
     for b in beams {
+        if b.kind == r3_sim::effects::SPAWNED_RED_LUM_BEAM_KIND {
+            emit_modern_red_lum(b, elapsed, vertices, &mut lo, &mut hi);
+            continue;
+        }
         if !matches!(b.kind, 2025 | 2026 | 10031 | 10032 | 10035 | 10036 | 10998) {
             continue;
         }
@@ -1191,6 +1220,530 @@ pub fn teensie_magic(
             force_double_sided: true,
             rt_index: None,
         });
+    }
+}
+
+/// Emits a reworked true-3D glowing winged Red Lum for grimaced `ODA_mDarkLum`
+/// (`SPAWNED_RED_LUM_BEAM_KIND = 10996`, replacing the flat 2D `sfx/lumvie03_ad.gf`
+/// billboard in Modern mode while Classic 2003 keeps the original sprite untouched):
+/// 1. Sculpted 4-shell volumetric ruby-crimson teardrop core with a warm
+///    peach-gold incandescent heart and soft rose outer corona (calibrated for
+///    `Blend::Additive` double-pass so it glows vividly without blowing out to white).
+/// 2. Twin delicate 3D cambered translucent ruby-rose fairy wings (sweeping upper
+///    forewings + scalloped lower hindwings) with animated rapid wingbeat, spanwise
+///    twist, glowing 3D gossamer veins, and luminous rose-magenta wing rims.
+/// 3. Precessing tilted 3D ruby-gold orbiting energy wisp + silky undulating
+///    flight wake ribbon streaming behind the Lum's live velocity vector.
+/// 4. True-3D 6-pointed twinkling ruby-gold star sparkle motes (extra celebratory
+///    golden-ruby healing burst when orbiting Rayman's head in `rule[5]`).
+fn emit_modern_red_lum(
+    b: &BeamEffect,
+    elapsed: f32,
+    vertices: &mut Vec<Vertex>,
+    lo: &mut Vec3,
+    hi: &mut Vec3,
+) {
+    #[inline]
+    fn mk_vert(p: Vec3, color: [f32; 4], lo: &mut Vec3, hi: &mut Vec3) -> Vertex {
+        *lo = lo.min(p);
+        *hi = hi.max(p);
+        Vertex {
+            position: p.into(),
+            color,
+            uv0: [0.5, 0.5],
+            uv1: [0.5, 0.5],
+            weights: [1.0; 2],
+            wind: [0.0; 4],
+            normal: [0.0; 3],
+        }
+    }
+
+    fn push_lum_tube(
+        pts: &[Vec3],
+        radii: &[f32],
+        colors: &[[f32; 4]],
+        vertices: &mut Vec<Vertex>,
+        lo: &mut Vec3,
+        hi: &mut Vec3,
+    ) {
+        if pts.len() < 2 || pts.len() != radii.len() || pts.len() != colors.len() {
+            return;
+        }
+        const SIDES: usize = 5;
+        let segs = pts.len() - 1;
+        let first_dir = (pts[1] - pts[0]).normalize_or(Vec3::X);
+        let ref_up = if first_dir.z.abs() > 0.90 { Vec3::X } else { Vec3::Z };
+        let mut prev_u = ref_up.cross(first_dir).normalize_or(Vec3::Y);
+        let mut rings: Vec<([Vec3; SIDES], [f32; 4])> = Vec::with_capacity(pts.len());
+        for i in 0..pts.len() {
+            let tan = if i == 0 {
+                (pts[1] - pts[0]).normalize_or(first_dir)
+            } else if i == segs {
+                (pts[segs] - pts[segs - 1]).normalize_or(first_dir)
+            } else {
+                (pts[i + 1] - pts[i - 1]).normalize_or(first_dir)
+            };
+            let u = (prev_u - tan * prev_u.dot(tan)).normalize_or_zero();
+            let u = if u.length_squared() > 1e-4 {
+                u
+            } else {
+                let alt = if tan.z.abs() > 0.90 { Vec3::X } else { Vec3::Z };
+                alt.cross(tan).normalize_or(Vec3::Y)
+            };
+            let v = tan.cross(u).normalize_or(Vec3::Z);
+            prev_u = u;
+            let r = radii[i];
+            let mut ring = [Vec3::ZERO; SIDES];
+            for s in 0..SIDES {
+                let ang = (s as f32 / SIDES as f32) * std::f32::consts::TAU;
+                let (sn, cs) = ang.sin_cos();
+                ring[s] = pts[i] + (u * cs + v * sn) * r;
+            }
+            rings.push((ring, colors[i]));
+        }
+        for i in 0..segs {
+            let (r0, c0) = rings[i];
+            let (r1, c1) = rings[i + 1];
+            for s in 0..SIDES {
+                let sn = (s + 1) % SIDES;
+                let va = mk_vert(r0[s], c0, lo, hi);
+                let vb = mk_vert(r0[sn], c0, lo, hi);
+                let vc = mk_vert(r1[sn], c1, lo, hi);
+                let vd = mk_vert(r1[s], c1, lo, hi);
+                vertices.extend([va, vb, vc, va, vc, vd]);
+            }
+        }
+    }
+
+    // Emits a true-3D 6-pointed elongated crystal star mote (zero 2D card clipping).
+    fn push_star_mote(
+        pos: Vec3,
+        r: f32,
+        a0: Vec3,
+        a1: Vec3,
+        a2: Vec3,
+        core_col: [f32; 4],
+        tip_col: [f32; 4],
+        vertices: &mut Vec<Vertex>,
+        lo: &mut Vec3,
+        hi: &mut Vec3,
+    ) {
+        if r <= 0.002 {
+            return;
+        }
+        let w = r * 0.24;
+        let spikes = [(a0, a1, a2, r * 1.15), (a1, a2, a0, r * 0.95), (a2, a0, a1, r * 1.25)];
+        for (axis, u, v, len) in spikes {
+            let p_pos = pos + axis * len;
+            let p_neg = pos - axis * len;
+            let ring = [pos + u * w, pos + v * w, pos - u * w, pos - v * w];
+            for i in 0..4 {
+                let j = (i + 1) % 4;
+                let t0 = mk_vert(p_pos, tip_col, lo, hi);
+                let t1 = mk_vert(p_neg, tip_col, lo, hi);
+                let ri = mk_vert(ring[i], core_col, lo, hi);
+                let rj = mk_vert(ring[j], core_col, lo, hi);
+                vertices.extend([t0, ri, rj, t1, rj, ri]);
+            }
+        }
+    }
+
+    let fade = (b.ttl / 0.055).clamp(0.0, 1.0);
+    if fade <= 0.01 {
+        return;
+    }
+    let pop = (b.age / 0.12).clamp(0.35, 1.0);
+    let orbiting = b.width > 1.1;
+    let phase = (b.handle as f32) * 1.618_034;
+    let t = elapsed + phase;
+
+    // Flight-aligned upright 3D coordinate frame (`fwd`, `right`, `up`).
+    let vel = b.end - b.start;
+    let speed = vel.length();
+    let fwd_raw = if speed > 0.25 {
+        vel / speed
+    } else {
+        Vec3::new((t * 1.3).cos(), (t * 1.3).sin(), 0.18).normalize()
+    };
+    let horiz = Vec3::new(fwd_raw.x, fwd_raw.y, 0.0).normalize_or(Vec3::Y);
+    let pitch = (fwd_raw.z * 0.42).clamp(-0.42, 0.42);
+    let fwd = (horiz * pitch.cos() + Vec3::Z * pitch.sin()).normalize_or(Vec3::Y);
+    let right = fwd.cross(Vec3::Z).normalize_or(Vec3::X);
+    let up = right.cross(fwd).normalize_or(Vec3::Z);
+
+    let flap_freq = if orbiting { 33.0 } else { 26.0 };
+    let flap_sin = (t * flap_freq).sin();
+    let flap_cos = (t * flap_freq).cos();
+    let breathe = 1.0 + 0.065 * (t * 7.2).sin() + if orbiting { 0.045 * (t * 14.0).cos() } else { 0.0 };
+    let scale = pop * (if orbiting { 1.12 } else { 1.0 }) * breathe;
+    let bob = up * (0.028 * flap_sin * scale);
+    let center = b.start + bob;
+
+    // --- 1. Silky-Smooth 4-Shell Volumetric Ruby-Crimson Plasma Core ---
+    // Uses true view-angle `pow(max(N·V, 0), p)` falloff (matching `characters.rs`
+    // `emit_volumetric_lum_shells`) so back-facing triangles contribute 0 and every
+    // shell feathers invisibly to 0 at grazing angles — ZERO hard onion-ring edges,
+    // ZERO octagonal facets, and a radiant peach-gold heart melting seamlessly into
+    // molten ruby-crimson and an ethereal velvet rose corona!
+    let view_eye = last_effect_eye().unwrap_or(center + fwd * 4.0 + right * 2.0 + up * 1.0);
+    let view_dir = (view_eye - center).normalize_or(Vec3::Y);
+    let orb_boost = if orbiting { 1.12 } else { 1.0 };
+    let shells: [(Vec3, Vec3, f32, [f32; 3], [f32; 3]); 4] = [
+        // Shell 0: radiant sunlit peach-gold incandescent nucleus
+        (
+            up * (0.018 * scale),
+            Vec3::new(0.165, 0.172, 0.180) * scale,
+            1.25,
+            [1.34 * orb_boost, 0.86 * orb_boost, 0.26 * orb_boost],
+            [1.22 * orb_boost, 0.56 * orb_boost, 0.15 * orb_boost],
+        ),
+        // Shell 1: saturated molten ruby-scarlet body
+        (
+            Vec3::ZERO,
+            Vec3::new(0.285, 0.295, 0.305) * scale,
+            1.65,
+            [1.28 * orb_boost, 0.20 * orb_boost, 0.10],
+            [1.06 * orb_boost, 0.065, 0.095],
+        ),
+        // Shell 2: lush velvet crimson inner plasma corona
+        (
+            Vec3::ZERO,
+            Vec3::new(0.45, 0.46, 0.47) * scale,
+            2.40,
+            [0.72 * orb_boost, 0.040, 0.068],
+            [0.56 * orb_boost, 0.022, 0.060],
+        ),
+        // Shell 3: whisper-soft ethereal ruby-rose atmospheric glow halo
+        (
+            Vec3::ZERO,
+            Vec3::new(0.68, 0.70, 0.70) * scale,
+            3.35,
+            [0.32 * orb_boost, 0.014, 0.046],
+            [0.24 * orb_boost, 0.008, 0.038],
+        ),
+    ];
+
+    // Gentle wingbeat squash/stretch makes the glowing orb feel springy & alive.
+    let sq_z = 1.0 - 0.042 * flap_sin;
+    let sq_xy = 1.0 + 0.022 * flap_sin;
+    let (sv2, _sn2, sc2) = smooth_ellipsoid(Vec3::ZERO, Vec3::ONE, 2);
+    for (offset, radii, power, top_rgb, bot_rgb) in shells {
+        let shell_center = center + offset;
+        let mut verts_pre: Vec<(Vec3, [f32; 4])> = Vec::with_capacity(sv2.len());
+        for &u in &sv2 {
+            // Subtle plump fairy-orb taper (slightly fuller lower belly, graceful crown).
+            let y_norm = u.z;
+            let pear = 1.0 - 0.08 * y_norm;
+            let lx = u.x * radii.x * pear * sq_xy;
+            let ly = u.y * radii.y * pear * sq_xy;
+            let lz = u.z * radii.z * sq_z;
+            let p = shell_center + right * lx + fwd * ly + up * lz;
+            let n_world = (right * u.x + fwd * u.y + up * u.z).normalize_or(Vec3::Z);
+            let ndv = n_world.dot(view_dir).max(0.0);
+            let glow = if ndv > 0.0 { ndv.powf(power) * fade } else { 0.0 };
+            let g = (y_norm * 0.5 + 0.5).clamp(0.0, 1.0);
+            let col = [
+                (bot_rgb[0] + (top_rgb[0] - bot_rgb[0]) * g) * glow,
+                (bot_rgb[1] + (top_rgb[1] - bot_rgb[1]) * g) * glow,
+                (bot_rgb[2] + (top_rgb[2] - bot_rgb[2]) * g) * glow,
+                1.0,
+            ];
+            verts_pre.push((p, col));
+        }
+        for &(vi, _, _) in &sc2 {
+            let (p, col) = verts_pre[vi as usize];
+            vertices.push(mk_vert(p, col, lo, hi));
+        }
+    }
+
+    // --- 2. Twin Lush Curved 3D Translucent Pixie/Butterfly Ruby-Rose Wings ---
+    // Full rounded fairy-butterfly forewings + cute scalloped lower hindwings with
+    // silky gossamer translucency, luminous golden-coral wing roots, soft feathered
+    // rose-magenta rims, and hair-fine interior gossamer veins (zero wireframe tubes!).
+    for &side in &[-1.0f32, 1.0f32] {
+        let shoulder = center + right * (side * 0.115 * scale) - fwd * (0.055 * scale) + up * (0.045 * scale);
+
+        let mut emit_wing_lobe = |root: Vec3,
+                                  span_len: f32,
+                                  chord_ratio: f32,
+                                  elev_ang: f32,
+                                  sweep_ang: f32,
+                                  twist_ang: f32,
+                                  arch_up: f32,
+                                  camber: f32,
+                                  u_segs: usize,
+                                  v_segs: usize,
+                                  is_forewing: bool| {
+            let (se, ce) = elev_ang.sin_cos();
+            let (ss, cs) = sweep_ang.sin_cos();
+            let out_base = (right * (side * cs) - fwd * ss).normalize();
+            let span_dir = (out_base * ce + up * se).normalize();
+            let chord_base = (up * (-ce) + out_base * se).normalize();
+            let normal_base = (span_dir.cross(chord_base) * side).normalize_or(fwd);
+
+            let sample_wing = |u: f32, v: f32| -> (Vec3, [f32; 4]) {
+                // Full, rounded butterfly/pixie teardrop lobe (wider & rounder at outer
+                // 65% instead of a narrow pointy blade, with a gentle fairy scallop).
+                let tip_round = (1.0 - u.powf(2.15)).max(0.0).powf(0.46);
+                let root_taper = u.powf(0.42);
+                let scallop = if is_forewing {
+                    1.0 + 0.065 * (u * std::f32::consts::PI * 2.0).sin().max(0.0)
+                } else {
+                    1.0
+                };
+                let chord = span_len * chord_ratio * root_taper * tip_round * scallop;
+                let flex = twist_ang * u.powf(1.2);
+                let (st, ct) = flex.sin_cos();
+                let chord_dir = (chord_base * ct + normal_base * (st * side)).normalize();
+                let n_dir = (normal_base * ct - chord_base * (st * side)).normalize();
+                let lead_arch = up * (arch_up * (u * std::f32::consts::PI * 0.78).sin() * span_len)
+                    - fwd * (0.10 * u * u * span_len);
+                let v_offset = chord_dir * (chord * (v - 0.16)) - fwd * (chord * v * 0.18);
+                let dome = n_dir * (camber * span_len * (u * std::f32::consts::PI).sin() * (v * std::f32::consts::PI).sin());
+                let pos = root + span_dir * (u * span_len) + lead_arch + v_offset + dome;
+
+                // Silky iridescent gossamer fairy-wing shading:
+                // - Warm glowing coral-gold shoulder root (`root_glow`)
+                // - Soft translucent ruby-rose iridescent membrane (`mid_shimmer`)
+                // - Luminous rose-pink outer scallop glow (`rim`) with silky feathered
+                //   outer edge (`outer_feather`) so there is ZERO harsh polygon step!
+                let dist_center_v = (v * 2.0 - 1.0).abs(); // 0 center, 1 edge
+                let rim_band = ((dist_center_v - 0.52).max(0.0) / 0.48).powf(1.7)
+                    + ((u - 0.65).max(0.0) / 0.35).powf(1.8) * 0.65;
+                let rim = rim_band.clamp(0.0, 1.0);
+                // Delicate feather right at the very edge (`v=0, v=1, u=1`) so silhouettes stay dreamy.
+                let edge_feather = (1.0 - ((dist_center_v - 0.90).max(0.0) / 0.10) * 0.35)
+                    * (1.0 - ((u - 0.94).max(0.0) / 0.06) * 0.45);
+                let root_glow = (1.0 - (u / 0.34).clamp(0.0, 1.0)).powf(1.55);
+                let mid_shimmer = (u * std::f32::consts::PI).sin() * (1.0 - dist_center_v * dist_center_v);
+                // Subtle delicate eyespot shimmer near outer lobe (`u ≈ 0.66, v ≈ 0.46`) on forewings!
+                let eye_d = ((u - 0.64) * 3.8).hypot((v - 0.46) * 3.2);
+                let pixie_spot = if is_forewing { (1.0 - eye_d).max(0.0).powi(2) * 0.42 } else { 0.0 };
+
+                let base_a = if is_forewing { 0.255 } else { 0.225 };
+                let r = 1.24 + 0.34 * root_glow + 0.36 * rim + 0.28 * pixie_spot;
+                let g = 0.20 + 0.56 * root_glow + 0.18 * mid_shimmer + 0.18 * rim + 0.52 * pixie_spot;
+                let bl = 0.30 + 0.06 * root_glow + 0.14 * mid_shimmer + 0.28 * rim + 0.20 * pixie_spot;
+                let a = (base_a + 0.16 * rim + 0.15 * root_glow + 0.14 * pixie_spot) * edge_feather * fade;
+                (pos, [r * orb_boost, g * orb_boost, bl * orb_boost, a])
+            };
+
+            let cols = v_segs + 1;
+            let mut grid: Vec<(Vec3, [f32; 4])> = Vec::with_capacity((u_segs + 1) * cols);
+            for iu in 0..=u_segs {
+                let u = iu as f32 / u_segs as f32;
+                for iv in 0..=v_segs {
+                    let v = iv as f32 / v_segs as f32;
+                    grid.push(sample_wing(u, v));
+                }
+            }
+            for iu in 0..u_segs {
+                for iv in 0..v_segs {
+                    let i00 = iu * cols + iv;
+                    let i10 = (iu + 1) * cols + iv;
+                    let i11 = (iu + 1) * cols + (iv + 1);
+                    let i01 = iu * cols + (iv + 1);
+                    let (p00, c00) = grid[i00];
+                    let (p10, c10) = grid[i10];
+                    let (p11, c11) = grid[i11];
+                    let (p01, c01) = grid[i01];
+                    let v00 = mk_vert(p00, c00, lo, hi);
+                    let v10 = mk_vert(p10, c10, lo, hi);
+                    let v11 = mk_vert(p11, c11, lo, hi);
+                    let v01 = mk_vert(p01, c01, lo, hi);
+                    vertices.extend([v00, v10, v11, v00, v11, v01]);
+                }
+            }
+
+            // Ultra-delicate hair-fine gossamer leading arch & interior radiating veins
+            // (tapering smoothly to zero before the outer edge — graceful & organic,
+            // never thick wireframe outlines!).
+            let vein_specs: &[(f32, f32, f32, f32, [f32; 4])] = if is_forewing {
+                &[
+                    (0.05, 0.90, 0.0062, 0.0014, [1.62 * orb_boost, 0.68 * orb_boost, 0.42, 0.34 * fade]),
+                    (0.36, 0.84, 0.0044, 0.0010, [1.48 * orb_boost, 0.44 * orb_boost, 0.40, 0.24 * fade]),
+                    (0.66, 0.78, 0.0038, 0.0010, [1.40 * orb_boost, 0.34, 0.42, 0.21 * fade]),
+                ]
+            } else {
+                &[(0.12, 0.82, 0.0046, 0.0011, [1.50 * orb_boost, 0.50, 0.44, 0.26 * fade])]
+            };
+            for &(v_coord, u_max, r_root, r_tip, v_col) in vein_specs {
+                let mut pts = Vec::with_capacity(u_segs + 1);
+                let mut rads = Vec::with_capacity(u_segs + 1);
+                let mut cols_v = Vec::with_capacity(u_segs + 1);
+                for iu in 0..=u_segs {
+                    let frac = iu as f32 / u_segs as f32;
+                    let u = frac * u_max;
+                    let (p, _) = sample_wing(u, v_coord);
+                    pts.push(p);
+                    let tip_fade = 1.0 - frac.powf(1.8);
+                    rads.push((r_root * (1.0 - frac) + r_tip * frac) * scale);
+                    cols_v.push([v_col[0], v_col[1], v_col[2], v_col[3] * (0.25 + 0.75 * tip_fade)]);
+                }
+                push_lum_tube(&pts, &rads, &cols_v, vertices, lo, hi);
+            }
+        };
+
+        // Upper Forewings: fuller rounded pixie wings spread gracefully open (`sweep ~0.24`)
+        // so BOTH left and right wings read richly in 3D from every viewing angle!
+        let fore_elev = 0.28 + 0.48 * flap_sin;
+        let fore_sweep = 0.22 + 0.12 * flap_cos;
+        let fore_twist = 0.22 * flap_cos;
+        emit_wing_lobe(
+            shoulder,
+            0.50 * scale,
+            0.70,
+            fore_elev,
+            fore_sweep,
+            fore_twist,
+            0.26,
+            0.070,
+            12,
+            7,
+            true,
+        );
+
+        // Lower Hindwings: adorable rounded butterfly lower lobes tucked snugly underneath!
+        let hind_sin = (t * flap_freq - 0.38).sin();
+        let hind_cos = (t * flap_freq - 0.38).cos();
+        let hind_root = shoulder - up * (0.088 * scale) - fwd * (0.020 * scale);
+        emit_wing_lobe(
+            hind_root,
+            0.31 * scale,
+            0.78,
+            -0.32 + 0.36 * hind_sin,
+            0.30 + 0.10 * hind_cos,
+            0.18 * hind_cos,
+            0.08,
+            0.052,
+            8,
+            5,
+            false,
+        );
+    }
+
+    // --- 3. Silky 32-Segment Orbiting Golden-Ruby Firefly Wisp & Flight Wake Ribbon ---
+    {
+        const ARC_SEGS: usize = 32;
+        let prec = t * 2.2;
+        let tilt = 0.48;
+        let w_u = (right * prec.cos() + fwd * prec.sin() + up * (tilt * (prec * 0.7).sin())).normalize();
+        let w_v = w_u.cross((up * tilt.cos() - fwd * tilt.sin()).normalize()).normalize_or(up);
+        let arc_r = (0.39 + 0.025 * (t * 5.0).sin()) * scale;
+        let head_ang = t * (if orbiting { 7.4 } else { 5.0 });
+        let span = 4.20; // ~240° silky tapering comet arc
+        let mut pts = Vec::with_capacity(ARC_SEGS + 1);
+        let mut rads = Vec::with_capacity(ARC_SEGS + 1);
+        let mut cols = Vec::with_capacity(ARC_SEGS + 1);
+        for i in 0..=ARC_SEGS {
+            let f = i as f32 / ARC_SEGS as f32;
+            let a = head_ang - (1.0 - f) * span;
+            let z_wave = (f * std::f32::consts::PI * 2.0 + t * 3.8).sin() * 0.028 * scale;
+            pts.push(center + (w_u * a.cos() + w_v * a.sin()) * arc_r + up * z_wave);
+            let env = f.powf(1.15) * (1.0 - ((f - 0.90).max(0.0) / 0.10) * 0.45);
+            rads.push((0.0018 + 0.0085 * env) * scale);
+            cols.push([
+                (1.25 + 0.70 * f) * orb_boost,
+                (0.24 + 0.78 * f * f) * orb_boost,
+                0.18 + 0.24 * f,
+                (0.04 + 0.30 * env) * fade,
+            ]);
+        }
+        push_lum_tube(&pts, &rads, &cols, vertices, lo, hi);
+        // Tiny sparkling firefly star riding right at the wisp's glowing head!
+        if let Some(&head_pos) = pts.last() {
+            push_star_mote(
+                head_pos,
+                0.046 * scale,
+                right,
+                fwd,
+                up,
+                [2.15 * orb_boost, 1.38 * orb_boost, 0.48, 0.68 * fade],
+                [1.60 * orb_boost, 0.55, 0.20, 0.24 * fade],
+                vertices,
+                lo,
+                hi,
+            );
+        }
+    }
+
+    // Silky undulating ruby-rose flight wake streaming behind `-fwd` when moving.
+    if speed > 0.35 {
+        const WAKE_SEGS: usize = 14;
+        let wake_len = (0.55 + speed * 0.075).clamp(0.65, 1.45) * scale;
+        let mut pts = Vec::with_capacity(WAKE_SEGS + 1);
+        let mut outer_r = Vec::with_capacity(WAKE_SEGS + 1);
+        let mut inner_r = Vec::with_capacity(WAKE_SEGS + 1);
+        let mut outer_c = Vec::with_capacity(WAKE_SEGS + 1);
+        let mut inner_c = Vec::with_capacity(WAKE_SEGS + 1);
+        for i in 0..=WAKE_SEGS {
+            let f = i as f32 / WAKE_SEGS as f32;
+            let sway1 = (f * 5.2 - t * 13.0).sin() * 0.070 * f * scale;
+            let sway2 = (f * 4.1 - t * 10.5).cos() * 0.050 * f * scale;
+            let p = center - fwd * (0.16 * scale + f * wake_len) + right * sway1 + up * sway2;
+            let env = (1.0 - f).powf(1.4) * (f / 0.14).min(1.0);
+            pts.push(p);
+            outer_r.push((0.006 + 0.054 * env) * scale);
+            inner_r.push((0.002 + 0.018 * env) * scale);
+            outer_c.push([1.15 * orb_boost, 0.12, 0.19, 0.20 * env * fade]);
+            inner_c.push([1.85 * orb_boost, 0.82 * orb_boost, 0.32, 0.36 * env * fade]);
+        }
+        push_lum_tube(&pts, &outer_r, &outer_c, vertices, lo, hi);
+        push_lum_tube(&pts, &inner_r, &inner_c, vertices, lo, hi);
+    }
+
+    // --- 4. True-3D Twinkling Ruby-Gold Star Sparkle Motes (Zero 2D Cards!) ---
+    let trail_motes = 7u32;
+    for k in 0..trail_motes {
+        let rate = 1.45 + (k % 3) as f32 * 0.32;
+        let cyc = (elapsed * rate + phase * 0.37 + k as f32 / trail_motes as f32).fract();
+        let env = (cyc / 0.14).min(1.0) * (1.0 - cyc).powf(1.25);
+        let twinkle = 0.55 + 0.45 * (elapsed * (15.0 + k as f32 * 2.3) + phase + k as f32 * 1.9).sin().abs();
+        let sz = (0.042 + 0.032 * (k % 2) as f32) * scale * env * twinkle;
+        if sz <= 0.005 {
+            continue;
+        }
+        let swirl = cyc * 4.8 + k as f32 * 2.399_963 + phase;
+        let rad = (0.14 + cyc * 0.34) * scale;
+        let back = (0.15 + cyc * (if speed > 0.35 { 1.35 } else { 0.55 })) * scale;
+        let pos = center - fwd * back + right * (swirl.cos() * rad) + up * (swirl.sin() * rad + cyc * 0.18 * scale);
+        let (core_c, tip_c) = if k % 2 == 0 {
+            ([2.10, 1.32, 0.44, 0.62 * env * fade], [1.65, 0.55, 0.18, 0.24 * env * fade])
+        } else {
+            ([1.90, 0.32, 0.42, 0.58 * env * fade], [1.45, 0.12, 0.28, 0.22 * env * fade])
+        };
+        let spin = elapsed * 3.5 + k as f32 * 1.1;
+        let a0 = (right * spin.cos() + fwd * spin.sin()).normalize();
+        let a1 = (fwd * spin.cos() - right * spin.sin()).normalize();
+        push_star_mote(pos, sz, a0, a1, up, core_c, tip_c, vertices, lo, hi);
+    }
+
+    // Extra joyful cascading golden-ruby healing stars when orbiting Rayman's head (`rule[5]`)!
+    if orbiting {
+        const ORBIT_STARS: u32 = 9;
+        for k in 0..ORBIT_STARS {
+            let cyc = (elapsed * (1.85 + (k % 3) as f32 * 0.35) + phase * 0.61 + k as f32 / ORBIT_STARS as f32).fract();
+            let env = (cyc / 0.12).min(1.0) * (1.0 - cyc).powf(1.15);
+            let twinkle = 0.50 + 0.50 * (elapsed * (19.0 + k as f32 * 2.7) + k as f32 * 1.3).sin().abs();
+            let sz = (0.048 + 0.036 * ((k + 1) % 2) as f32) * scale * env * twinkle;
+            if sz <= 0.005 {
+                continue;
+            }
+            let az = cyc * 5.6 + k as f32 * (std::f32::consts::TAU / ORBIT_STARS as f32) + phase;
+            let rad = (0.28 + cyc * 0.52) * scale;
+            let dz = (-0.18 + cyc * 0.72) * scale;
+            let pos = center + Vec3::new(az.cos() * rad, az.sin() * rad, dz);
+            let (core_c, tip_c) = if k % 3 != 0 {
+                ([2.25, 1.48, 0.48, 0.68 * env * fade], [1.75, 0.65, 0.22, 0.26 * env * fade])
+            } else {
+                ([2.00, 0.30, 0.48, 0.62 * env * fade], [1.55, 0.12, 0.32, 0.24 * env * fade])
+            };
+            let spin = -elapsed * 4.2 + k as f32 * 0.9;
+            let a0 = Vec3::new(spin.cos(), spin.sin(), 0.25).normalize();
+            let a1 = a0.cross(Vec3::Z).normalize_or(Vec3::X);
+            let a2 = a0.cross(a1).normalize_or(Vec3::Z);
+            push_star_mote(pos, sz, a0, a1, a2, core_c, tip_c, vertices, lo, hi);
+        }
     }
 }
 
@@ -2324,5 +2877,314 @@ mod tests {
         lockjaw_chains(&swing, 0.5, 77, &mut vsw, &mut dsw);
         assert_eq!(dsw.len(), 1);
         assert!(vsw.len() > 2000, "stitched grapple swing chain must emit full interlocking 3D links");
+    }
+
+    #[test]
+    fn spawned_red_lum_emits_3d_ruby_core_veined_wings_and_sparkles() {
+        let flight = [BeamEffect {
+            handle: 9,
+            kind: r3_sim::effects::SPAWNED_RED_LUM_BEAM_KIND,
+            start: Vec3::new(10.0, 20.0, 3.0),
+            end: Vec3::new(10.0, 30.0, 3.8),
+            material: Some(r3_sim::effects::RED_LUM_SPRITE_MAT),
+            width: 1.0,
+            ttl: 0.085,
+            age: 0.45,
+        }];
+        let orbit = [BeamEffect {
+            handle: 10,
+            kind: r3_sim::effects::SPAWNED_RED_LUM_BEAM_KIND,
+            start: Vec3::new(10.0, 20.0, 3.0),
+            end: Vec3::new(16.0, 24.0, 3.4),
+            material: Some(r3_sim::effects::RED_LUM_SPRITE_MAT),
+            width: 1.24,
+            ttl: 0.085,
+            age: 0.85,
+        }];
+
+        let (mut vf, mut df) = (Vec::new(), Vec::new());
+        teensie_magic(&flight, &[], &[], &[], &[], 1.25, 88, &mut vf, &mut df);
+        assert_eq!(df.len(), 1, "spawned 3D Red Lum batches into teensie_magic's single additive draw");
+        assert_eq!(df[0].material, 88);
+        assert!(vf.len() >= 3500, "expected 4-shell core + 4 cambered veined wings + wisp + wake + 3D stars, got {}", vf.len());
+        for v in &vf {
+            assert!(v.position.iter().all(|x| x.is_finite()), "no NaN/Inf positions");
+            assert!(v.color.iter().all(|x| x.is_finite()), "no NaN/Inf colors");
+            assert!(v.color[0] >= v.color[1] && v.color[0] >= v.color[2], "Red Lum palette must stay ruby/peach-gold dominant (got {:?})", v.color);
+        }
+        // Must have both warm peach-gold incandescent heart AND saturated crimson-ruby body vertices.
+        assert!(vf.iter().any(|v| v.color[0] > 1.3 && v.color[1] > 0.75 && v.color[2] < 0.55), "must have warm peach-gold heart");
+        assert!(vf.iter().any(|v| v.color[0] > 1.1 && v.color[1] < 0.28), "must have rich ruby-crimson core");
+        // Wingspan must extend visibly laterally in X (> 0.5u per side) for readable fairy silhouette.
+        assert!(df[0].hi.x - df[0].lo.x > 0.95, "winged Red Lum must span >0.95u tip-to-tip (got {:.2})", df[0].hi.x - df[0].lo.x);
+
+        let (mut vo, mut do_draws) = (Vec::new(), Vec::new());
+        teensie_magic(&orbit, &[], &[], &[], &[], 1.25, 88, &mut vo, &mut do_draws);
+        assert_eq!(do_draws.len(), 1);
+        assert!(vo.len() > vf.len(), "orbiting-heal Red Lum must emit extra celebratory 3D healing stars ({} vs {})", vo.len(), vf.len());
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_preview_darklum_spawned_red_lum() {
+        use crate::render::{
+            characters::CharacterSceneData, level, post::PostOverrides, water, wind::WindUniform, CameraUniform,
+            FlyCamera, LevelScene, LevelSceneData, Renderer,
+        };
+        let out_dir = std::env::var_os("DARKLUM_REDLUM_PREVIEW_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    "/home/stabilergott/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/c27249c8-18dc-448a-bb08-5f0ca6479492/scratch/darklum_redlum_preview",
+                )
+            });
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            panic!("no Rayman 3 install found");
+        };
+        std::fs::create_dir_all(&out_dir).expect("create preview dir");
+
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("crates/remaster-havoc/assets/materials.toml"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> level::TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return level::TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            level::TextureLookup {
+                source: None,
+                images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![128, 128, 128, 255] }]),
+            }
+        };
+
+        let instance = crate::gpu::create_instance();
+        let adapter = crate::gpu::request_adapter(&instance, None).expect("adapter");
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let (device, queue) = pollster::block_on(adapter.request_device(&egui_wgpu::wgpu::DeviceDescriptor {
+            label: Some("darklum_redlum_preview"),
+            required_features: optional_hdr,
+            required_limits: egui_wgpu::wgpu::Limits::default().using_resolution(adapter.limits()),
+            experimental_features: Default::default(),
+            memory_hints: egui_wgpu::wgpu::MemoryHints::Performance,
+            trace: Default::default(),
+        }))
+        .expect("device");
+
+        let size = (1280u32, 800u32);
+        let fmt = egui_wgpu::wgpu::TextureFormat::Rgba8Unorm;
+        let tex = device.create_texture(&egui_wgpu::wgpu::TextureDescriptor {
+            label: Some("redlum_preview_target"),
+            size: egui_wgpu::wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: egui_wgpu::wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: egui_wgpu::wgpu::TextureUsages::RENDER_ATTACHMENT | egui_wgpu::wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let mut renderer = Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+
+        let lvl_name = "wood_10";
+        let level = r3_data::level::Level::load(&dir, lvl_name).expect("wood_10");
+        let geo = r3_data::level::geometry::StaticGeometry::read(&level).expect("geo");
+        let chars = r3_data::level::character::Characters::read(&level).expect("chars");
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).expect("ai"));
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        data.characters = CharacterSceneData::build(&level, chars.clone(), &mut data, &modern, &mut lookup);
+        let mut w = r3_sim::World::new(&level, ai.clone(), &chars);
+
+        // Advance past `wood_10`'s ~5s entry cutscene and trigger a REAL grimaced `ODA_mDarkLum` -> `rule[3]` mid-flight!
+        for _ in 0..380 {
+            w.step(1.0 / 60.0);
+        }
+        let ray = w.find("Rayman").expect("Rayman");
+        let glob = w.find("global").expect("global");
+        w.unlock_grimace();
+        // Hurt Rayman so grimaced Black Lum turns into a collectible healing Red Lum (`rule[3]` -> `rule[5]`).
+        w.actors[glob].hit_points = 20;
+        w.actors[glob].mind.as_mut().unwrap().vars[60] = r3_sim::Value::Int(20);
+        w.actors[glob].mind.as_mut().unwrap().vars[59] = r3_sim::Value::Int(20);
+
+        let dl_tpl = w
+            .actors
+            .iter()
+            .position(|a| a.model.as_deref() == Some("ODA_mDarkLum"))
+            .expect("ODA_mDarkLum template");
+        let rp0 = w.actors[ray].position();
+        let rf0 = w.actors[ray].sighting();
+        let side0 = rf0.cross(Vec3::Z).normalize_or(Vec3::X);
+        // Spawn slightly out into the open mossy clearing so neither Modern nor Classic
+        // Red Lum sits right against the dark corridor corner!
+        let dl = w.generate(dl_tpl, rp0 + rf0 * 5.2 - side0 * 1.4 + Vec3::Z * 1.5).expect("spawn DarkLum");
+        for _ in 0..105 {
+            w.step(1.0 / 60.0);
+        }
+        let grimace_key = w.controls.key_for("Key_Affiche_Jauge").expect("grimace key");
+        w.input.keys.insert(grimace_key);
+        let mut in_flight = false;
+        for t in 0..60 {
+            if t == 2 {
+                w.input.keys.remove(&grimace_key);
+            }
+            w.step(1.0 / 60.0);
+            let ri = w.actors[dl]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| ai.behavior_ref(r))
+                .map(|b| b.index);
+            if ri == Some(3) && w.actors[dl].position().distance(w.actors[ray].position()) < 5.0 {
+                in_flight = true;
+                break;
+            }
+        }
+        assert!(in_flight, "grimaced DarkLum must enter mid-flight rule[3] for preview");
+
+        let make_cam = |eye: Vec3, target: Vec3| -> FlyCamera {
+            let d = (target - eye).normalize();
+            FlyCamera::new(eye, d.y.atan2(d.x), d.z.clamp(-0.99, 0.99).asin())
+        };
+
+        // Populate `effect_materials` exactly like `viewer.rs` so Classic 2003 (`F1`)
+        // renders the authentic `sfx/lumvie03_ad.gf` & `lumfont_electronred_ad.gf` sprites!
+        let mut effect_mats: Vec<_> = w.ai().references().visual_materials.into_iter().collect();
+        effect_mats.sort();
+        for at in effect_mats {
+            if let Ok(m) = r3_data::level::geometry::Material::read(&level.memory, at) {
+                let index = data.add_material(&level, Some(&m), None, &modern, &mut lookup);
+                data.effect_materials.insert(at, index);
+            }
+        }
+        data.world = Some(w);
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+
+        let render_pair = |renderer: &mut Renderer,
+                           scene: &mut LevelScene,
+                           device: &egui_wgpu::wgpu::Device,
+                           queue: &egui_wgpu::wgpu::Queue,
+                           cam: &FlyCamera,
+                           time: f32,
+                           modern_name: &str,
+                           classic_name: &str| {
+            for (is_mod, fname) in [(true, modern_name), (false, classic_name)] {
+                scene.set_modern(device, queue, renderer, is_mod);
+                scene.update_characters(device, queue, 0.0, cam, false);
+                let mut u = CameraUniform {
+                    view_proj: cam.view_proj(size.0 as f32 / size.1 as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [time, 1.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.08, 0.12, 0.18, 1.0],
+                    clip: [0.0; 4],
+                    wind: WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                u.set_fog(scene.fog_at(cam.position));
+                let wi = water::WaterInput { focus: cam.position.truncate(), dt: 1.0 / 60.0, drops: Vec::new() };
+                let mut enc = device.create_command_encoder(&Default::default());
+                let pre = renderer.draw(device, queue, &mut enc, &view, size, scene, &u, &wi, PostOverrides::default());
+                queue.submit(pre.into_iter().chain([enc.finish()]));
+                let _ = device.poll(egui_wgpu::wgpu::PollType::wait_indefinitely());
+                crate::capture::save_png(device, queue, &tex, &out_dir.join(fname)).expect("save png");
+            }
+        };
+
+        // Shots 1 & 2: 3rd-person mid-flight view (Modern vs Classic)
+        // Shots 3 & 4: Close-up hero view of the reworked 3D winged Red Lum (Modern vs Classic)
+        let (ray_pos, lum_pos, side_dir) = {
+            let world = scene.world_mut().unwrap();
+            let rp = world.actors[ray].position();
+            let lp = world.actors[dl].position();
+            let fwd = (rp - lp).normalize_or(Vec3::Y);
+            let side = fwd.cross(Vec3::Z).normalize_or(Vec3::X);
+            (rp, lp, side)
+        };
+        let mid_target = ray_pos.lerp(lum_pos, 0.55) + Vec3::Z * 0.9;
+        let mid_cam = make_cam(mid_target + side_dir * 4.8 + Vec3::Z * 1.15 - (lum_pos - ray_pos).normalize_or(Vec3::Y) * 1.4, mid_target);
+        render_pair(
+            &mut renderer,
+            &mut scene,
+            &device,
+            &queue,
+            &mid_cam,
+            2.15,
+            "01_modern_midflight.png",
+            "02_classic_midflight.png",
+        );
+
+        // Close-up 3/4 front-above hero view (`~1.55u` away) framing BOTH lush spread wings,
+        // silky volumetric ruby-crimson core, peach-gold heart, orbiting firefly wisp & stars!
+        let to_ray = (ray_pos - lum_pos).normalize_or(Vec3::Y);
+        let hero_eye = lum_pos + to_ray * 1.32 + side_dir * 0.72 + Vec3::Z * 0.45;
+        let hero_cam = make_cam(hero_eye, lum_pos + Vec3::Z * 0.04);
+        render_pair(
+            &mut renderer,
+            &mut scene,
+            &device,
+            &queue,
+            &hero_cam,
+            2.15,
+            "03_modern_closeup_hero.png",
+            "04_classic_closeup_hero.png",
+        );
+
+        // Step the REAL simulation until `ODA_mDarkLum` enters `rule[5]` orbiting Rayman's head!
+        let mut orbiting = false;
+        {
+            let world = scene.world_mut().unwrap();
+            for _ in 0..90 {
+                world.step(1.0 / 60.0);
+                let ri = world.actors[dl]
+                    .mind
+                    .as_ref()
+                    .and_then(|m| m.rule)
+                    .and_then(|r| ai.behavior_ref(r))
+                    .map(|b| b.index);
+                if ri == Some(5) {
+                    // Advance ~12 frames into the orbit so sparkles are rich and swirling!
+                    for _ in 0..12 {
+                        world.step(1.0 / 60.0);
+                    }
+                    orbiting = true;
+                    break;
+                }
+            }
+        }
+        assert!(orbiting, "grimaced DarkLum must reach Rayman and enter orbiting rule[5]");
+
+        let (rp_orb, rf_orb) = {
+            let world = scene.world_mut().unwrap();
+            (world.actors[ray].position(), world.actors[ray].sighting())
+        };
+        let orbit_target = rp_orb + Vec3::Z * 1.45;
+        let orbit_side = rf_orb.cross(Vec3::Z).normalize_or(Vec3::X);
+        let orbit_cam = make_cam(orbit_target + rf_orb * 3.1 + orbit_side * 1.85 + Vec3::Z * 0.75, orbit_target);
+        render_pair(
+            &mut renderer,
+            &mut scene,
+            &device,
+            &queue,
+            &orbit_cam,
+            2.65,
+            "05_modern_orbit_rayman.png",
+            "06_classic_orbit_rayman.png",
+        );
     }
 }

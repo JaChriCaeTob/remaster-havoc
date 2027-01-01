@@ -2,6 +2,18 @@
 
 All notable changes to **Remaster Havoc** are documented here and displayed inside the game's Main Menu and **Version History** screen.
 
+## [1.16.1] — 2027-01-01 — Factory Crates Steep-POM Displacement, Outer Refinery Secret & Dark Lum Collectible Red Lums
+
+### Added
+- **Physical Steep-POM Displacement Pipeline for Factory Crates (`assets/materials.toml`, `src/modern.rs`, `render/level.rs`, `render/level.wgsl`)**: Added a zero-extra-geometry physical Steep Parallax Occlusion Mapping (`kind = 'displacement'`, Mode 12) material for Hoodlum Headquarters plum-juice crates (`factory/box.gf`, `factory/fac_boxbase.gf`) across *Outer Refinery* (`Fact_40`), *Fact_22*, *Wood_50*, and `ship_map`, backed by Cycles OptiX supersampled albedo + normal/height/roughness maps (`fac_crate_box_*.png`, `fac_crate_base_*.png`) with exact signed-determinant tangent Jacobians for mirrored UVs, top-plane sticker pinning, parallax self-shadowing, glossy blown-glass vs. matte timber roughness separation, and instant Classic 2003 (`F1`) revert.
+- **Reworked 3D Glowing Winged Red Lums (`r3-sim/src/effects.rs`, `render/effects.rs`)**: Replaced the flat 2D sprite card emitted by grimaced Dark Lums in Modern mode with a true 3D glowing ruby-crimson Red Lum featuring four fluttering translucent veined iridescent fairy wings, an orbiting energy halo, a dynamic flight wake ribbon, and twinkling 3D ruby-gold sparkles, while deduplicating Classic 2003 (`F1`) sprites cleanly without stacking smear.
+
+### Fixed
+- **Grimaced Dark Lum Collectible Red Lums (`r3-sim/src/world.rs`, `r3-sim/src/tests.rs`)**: Fixed grimaced Dark Lums (`ODA_mDarkLum`) spawning Red Lums that hovered in front of the camera and followed Rayman uncollectibly — lifted the `"global".Int_62` heal ceiling to match cage-extended max HP (`Int_61`), added smooth sprint catch-up so homing Red Lums (`rule[3]`) overtake a running Rayman to orbit, heal `+4 HP` (synced to `global.hit_points`), and despawn cleanly, redirected visible full-HP Red Lums (`rule[4]`) into homing heal if Rayman takes damage mid-flight, replaced the cone-only `NOT_ON_SCREEN` check with a proper perspective frustum so full-HP fly-past Lums never stall under downward-pitched cameras, and woke grimaced Dark Lums immediately out of `brain_freq = 20` sleep.
+- **Missing Secret in *Outer Refinery* (`Fact_40`) (`r3-sim/src/campaign.rs`, `r3-sim/src/world.rs`, `src/achievements.rs`, `achievements.json`)**: Registered the hidden under-floor wooden-crate Bonus Room beneath Salle 1 (`OLP_GenCamCut_BonusRoom`, 16 gems + exit teleporter) as `Fact_40`'s secret (`16 → 17` campaign secrets), wired into Secret Finder and synced across all 5 localized *Master of Mysteries* achievement descriptions.
+
+---
+
 ## [1.16.0] — 2027-01-01 — World Prop & Architecture Remaster (Waves 1–5 + Giant Veined Mushrooms), 4-Layer QC & Replay Pipeline, RecompLauncher Achievements & Mesh Optimization
 
 ### Added

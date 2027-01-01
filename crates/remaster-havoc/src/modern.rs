@@ -247,6 +247,23 @@ pub struct SurfaceLook {
     pub sparkle: f32,
 }
 
+/// True physical heightfield Steep Parallax Occlusion Mapping (POM) + baked
+/// tangent-space normals + per-texel PBR roughness rendered inside `level.wgsl`
+/// with ZERO added geometry (0 extra vertices / draw calls). Top-plane pinned at
+/// `height = 1.0` so outer crate frames stay flush with box corners and overlaid
+/// decals (e.g. `factory/fac_stickers.gf`) never clip or sink.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplacementLook {
+    /// Physical inward displacement depth in UV space (typical `0.045..0.095`).
+    pub depth: f32,
+    /// Baked DirectX tangent-space normal perturbation strength (`1.0` = full baked relief).
+    pub normal_strength: f32,
+    /// Raymarched parallax self-shadowing intensity (`0.0..1.0`).
+    pub self_shadow: f32,
+    /// Baked 1024×1024 texture preset (`0` = `fac_crate_box`, `1` = `fac_crate_base`).
+    pub preset: u8,
+}
+
 /// 3D instanced shell-textured turf, moss, or plush velvet carpet rendered over
 /// upward-facing static triangles (`render/shells.rs`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -344,6 +361,7 @@ pub enum ModernLook {
     Metal(MetalLook),
     Cobweb(CobwebLook),
     Surface(SurfaceLook),
+    Displacement(DisplacementLook),
     LiquidGlass(LiquidGlassLook),
     Shell(ShellLook),
     PbrCharacter(PbrCharacterLook),
@@ -407,6 +425,10 @@ struct Entry {
     slide: Option<bool>,
     alpha_panes: Option<bool>,
     emissive_veins: Option<bool>,
+    preset: Option<String>,
+    depth: Option<f32>,
+    normal_strength: Option<f32>,
+    self_shadow: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -540,6 +562,22 @@ impl ModernMaterials {
                             sparkle: e.sparkle.unwrap_or(0.0).clamp(0.0, 1.5),
                         })
                     }
+                }
+                "displacement" => {
+                    let preset = match e.preset.as_deref() {
+                        Some("fac_crate_box") => 0u8,
+                        Some("fac_crate_base") => 1u8,
+                        other => {
+                            log::warn!("{source}: {}: unknown displacement preset {other:?}", e.texture);
+                            continue;
+                        }
+                    };
+                    ModernLook::Displacement(DisplacementLook {
+                        depth: e.depth.unwrap_or(0.080).clamp(0.01, 0.14),
+                        normal_strength: e.normal_strength.unwrap_or(1.15).clamp(0.0, 2.0),
+                        self_shadow: e.self_shadow.unwrap_or(0.78).clamp(0.0, 1.0),
+                        preset,
+                    })
                 }
                 "shell" => ModernLook::Shell(ShellLook {
                     height: e.height.unwrap_or(0.36).clamp(0.03, 1.2),
@@ -773,6 +811,8 @@ mod tests {
         assert!(matches!(builtin.get("mountain/mo_ice_break.gf"), Some(ModernLook::Surface(sf)) if sf.sss > 0.25 && sf.wetness > 0.5 && sf.deform == 0.0));
         assert!(matches!(builtin.get("bonus/ball_water.gf"), Some(ModernLook::Water(_))));
         assert!(builtin.get("bonus/ball_water_path.gf").is_none(), "ball_water_path.gf is a sloped 3D ribbon, not flat water");
+        assert!(matches!(builtin.get("factory/box.gf"), Some(ModernLook::Displacement(d)) if d.preset == 0 && d.depth >= 0.06));
+        assert!(matches!(builtin.get("factory/fac_boxbase.gf"), Some(ModernLook::Displacement(d)) if d.preset == 1 && d.depth >= 0.04));
         m.add("[[material]]\ntexture = 'sfx\\bad_fx.gf'\nkind = 'additive_vfx'\neffect = 'unknown'\n", "test");
         assert!(m.get("sfx/bad_fx.gf").is_none());
     }

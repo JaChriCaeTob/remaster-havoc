@@ -2162,7 +2162,10 @@ impl World {
                 };
                 if in_pass && self.actors[a].mind.is_some() && self.actors[a].active && self.awake(a) {
                     let freq = self.actors[a].brain_freq;
+                    let grimaced_darklum = self.actors[a].model.as_deref() == Some("ODA_mDarkLum")
+                        && (self.actors[a].custom_bits & (1u64 << 33)) != 0;
                     let run_now = if freq <= 1
+                        || grimaced_darklum
                         || self.actors[a].collider.as_ref().is_some_and(|c| c.hit)
                         || self.actors[a].mind.as_ref().is_some_and(|m| m.turns == 0)
                     {
@@ -2265,6 +2268,7 @@ impl World {
             self.assist_shock_rocket();
             self.assist_lockjaw_and_reflux();
             self.assist_lept15_effects();
+            self.assist_darklum_redlums(dt);
             self.fix_mastercag_squish_recovery();
             // Improve player-controlled Stomper (`Wood_50` `LAU_mMastercagSnipe`)
             // turning radius ("Wendekreis"): `rule[23]` restricts turns to one-foot
@@ -2321,6 +2325,7 @@ impl World {
             self.guard_mount_50_sequence();
             self.ground_mastercag_feet(dt);
             self.check_menu_10_secret();
+            self.check_fact_40_secret();
             self.update_sector_audio();
             self.sample_actor_cine_camera();
             self.apply_cine_camera();
@@ -3362,6 +3367,27 @@ impl World {
         }
     }
 
+    /// Detects entry into `Fact_40` (Outer Refinery)'s hidden wooden-crate Bonus Room
+    /// beneath Salle 1 (`x ≈ -36.6, y ≈ -53.2, z ≈ -9.8`, housing 16 `CheapCharacterList`
+    /// gems, an exit teleporter pad, and passive camera `OLP_GenCamCut_BonusRoom`).
+    fn check_fact_40_secret(&mut self) {
+        if self.clock.seconds <= 1.0 || !self.game_flow.current_level.eq_ignore_ascii_case("fact_40") {
+            return;
+        }
+        let Some(main) = self.main_actor else { return };
+        let pos = self.actors[main].position();
+        // Bonus Room floor sits at `z ≈ -9.8`, ceiling at `z ≈ -2.6` (strictly below Salle 1's
+        // main floor `z ≈ -2.6..-4.0` and well above Entrepôt `z ≈ -24..-56`).
+        if !(-11.5..=-4.5).contains(&pos.z) {
+            return;
+        }
+        let dx = pos.x - -36.6;
+        let dy = pos.y - -53.2;
+        if dx * dx + dy * dy <= 12.5 * 12.5 {
+            self.game_flow.record_secret("fact_40_bonus_room");
+        }
+    }
+
     /// Persist cage-freed counts and completed 6-cage max-HP extensions from
     /// `"global"` (`GlobalActorModel`) immediately into `self.game_flow.save`
     /// so players keep extended lifebars even if they quit or switch maps
@@ -4329,6 +4355,130 @@ impl World {
         }
     }
 
+    /// Keeps grimaced `ODA_mDarkLum` Red Lums responsive, collectible, and
+    /// unable to stall following the player forever:
+    /// 1. Keeps `"global".Int_62` (the Dark-Lum heal ceiling, initialized to `80`
+    ///    in `GlobalActorModel`) >= `"global".Int_61` (cage-extended max HP) so a
+    ///    hurt player with a 90–110+ HP bar is always healed (`rule[3]` -> `rule[5]`).
+    /// 2. Mirrors healed `"global".Int_60` back into `global.hit_points` (clamped
+    ///    to `hit_points_max`) when `ODA_mDarkLum.rule[6]` finishes healing.
+    /// 3. Gives homing Red Lums (`rule[3]`, native `10 u/s`) a smooth catch-up
+    ///    pull whenever Rayman sprints faster than `10 u/s` so the Red Lum always
+    ///    closes to `< 3u`, orbits his head (`rule[5]`), heals `+4 HP`, and despawns.
+    /// 4. For full-HP Red Lums (`rule[4]`), redirects into `rule[3]` if Rayman has
+    ///    since taken damage, and ensures reaching `StdCamer.Position + Vector_0`
+    ///    (even under a steep downward camera pitch) triggers `NOT_ON_SCREEN`
+    ///    cleanly so the Red Lum never hovers in front of the player forever.
+    fn assist_darklum_redlums(&mut self, dt: f32) {
+        let mut can_heal = false;
+        let mut healed_hp: Option<i32> = None;
+        if let Some(g) = self.find_global() {
+            if let Some(mind) = self.actors[g].mind.as_mut() {
+                let hp = mind.vars.get(60).map_or(0, Value::int);
+                let max_hp = mind.vars.get(61).map_or(0, Value::int);
+                let cap_hp = mind.vars.get(62).map_or(80, Value::int);
+                let effective_cap = cap_hp.max(max_hp);
+                if effective_cap > cap_hp {
+                    if let Some(v) = mind.vars.get_mut(62) {
+                        *v = Value::Int(effective_cap);
+                    }
+                }
+                can_heal = hp < effective_cap;
+                healed_hp = Some(hp);
+            }
+        }
+        let main_info = self.main_actor.map(|m| {
+            let a = &self.actors[m];
+            let pos = a.position();
+            let prev = a.prev_transform.w_axis.truncate();
+            let vel = if dt > 1e-4 { (pos - prev) / dt } else { Vec3::ZERO };
+            (m, pos, vel)
+        });
+        let std_cam = self.find("StdCamer").map(|c| (self.actors[c].position(), self.actors[c].sighting()));
+        let view_cam = self.view_camera.or(std_cam);
+
+        let mut synced_heal_hp = false;
+        for a in 0..self.actors.len() {
+            if !self.actors[a].active || self.actors[a].template {
+                continue;
+            }
+            if self.actors[a].model.as_deref() != Some("ODA_mDarkLum") {
+                continue;
+            }
+            let Some((model_ptr, rule_idx)) = self.actors[a].mind.as_ref().and_then(|m| {
+                let ri = m
+                    .rule
+                    .and_then(|r| self.ai.behavior_ref(r))
+                    .filter(|b| !b.reflex)
+                    .map(|b| b.index)?;
+                Some((m.model, ri))
+            }) else {
+                continue;
+            };
+            match rule_idx {
+                3 => {
+                    // Homing collectible Red Lum: ensure it smoothly overtakes a
+                    // running Rayman instead of lagging behind at 10 u/s forever.
+                    if let Some((_, ray_pos, ray_vel)) = main_info {
+                        let target = ray_pos + Vec3::Z * 1.0;
+                        let pos = self.actors[a].position();
+                        let to_ray = target - pos;
+                        let dist = to_ray.length();
+                        if dist >= 2.6 && dist > 1e-3 {
+                            let dir = to_ray / dist;
+                            let away_speed = ray_vel.dot(dir).max(0.0);
+                            // Native `rule[3]` steps `10.0 u/s`; add smooth catch-up
+                            // pull so it always closes at >= 6 u/s relative speed.
+                            let extra_speed = (away_speed + 4.5).clamp(4.0, 22.0);
+                            let step = (extra_speed * dt).min((dist - 2.2).max(0.0));
+                            if step > 0.0 {
+                                self.actors[a].set_position(pos + dir * step);
+                                self.actors[a].position_fixed = true;
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    // Full-HP Red Lum flying past the camera:
+                    // - If Rayman took damage while it is still visible, let him collect it!
+                    // - `rule[4]` aims for `StdCamer.Position + Vector_0`, where `Vector_0` uses
+                    //   world-up (`Me.Banking * Random(-3..1)`). Under a downward-pitched 3rd-person
+                    //   camera, negative Z projects IN FRONT of the camera so the Lum would hover at
+                    //   `cam_pos + Vector_0` forever instead of exiting off-screen. Project any
+                    //   forward component behind the camera plane so it always arcs smoothly past
+                    //   the viewport and triggers `rule[4]`'s native off-screen `KillPerso(Me)`.
+                    if can_heal {
+                        if let Some(rule3_ptr) = self.ai.model(model_ptr).and_then(|m| m.rules.get(3)).map(|b| b.at) {
+                            self.change_comport(a, Some(Some(rule3_ptr)), None);
+                            continue;
+                        }
+                    }
+                    if let Some((_, cam_fwd)) = view_cam {
+                        if let Some(v0_slot) = self.actors[a].mind.as_mut().and_then(|m| m.vars.first_mut()) {
+                            let v0 = v0_slot.vector();
+                            let fwd_proj = v0.dot(cam_fwd);
+                            if fwd_proj > -0.6 {
+                                *v0_slot = Value::Vector(v0 - cam_fwd * (fwd_proj + 1.2));
+                            }
+                        }
+                    }
+                }
+                6 => {
+                    synced_heal_hp = true;
+                }
+                _ => {}
+            }
+        }
+        if synced_heal_hp {
+            if let (Some(g), Some(hp)) = (self.find_global(), healed_hp) {
+                let max_hp = self.actors[g].hit_points_max.max(0);
+                if max_hp > 0 {
+                    self.actors[g].hit_points = hp.clamp(0, max_hp);
+                }
+            }
+        }
+    }
+
     /// Restores full health and expands the health bar to Rayman's maximum (80 HP).
     pub fn refill_and_max_health(&mut self) {
         if let Some(g) = self.find_global() {
@@ -4929,6 +5079,17 @@ impl World {
             })
         });
         let Some((cam_pos, cam_fwd)) = cam else { return };
+        let cam_right = cam_fwd.cross(Vec3::Z).normalize_or(Vec3::X);
+        let cam_up = cam_right.cross(cam_fwd).normalize_or(Vec3::Z);
+        // Perspective camera frustum (~76° vertical / ~108° horizontal, slightly
+        // wider than the rendered viewport so nothing visible on screen is ever
+        // falsely marked off-screen, while accurately catching actors that pass
+        // behind the near plane or exit below/beside the camera — e.g. grimaced
+        // full-HP `ODA_mDarkLum.rule[4]` Red Lums and fleeing `NIK_mTribelle`!).
+        const NEAR_CLIP: f32 = 0.55;
+        const FAR_CLIP: f32 = 180.0;
+        const TAN_HALF_X: f32 = 1.38;
+        const TAN_HALF_Y: f32 = 0.78;
         let player_pos = self.main_actor.map(|m| self.actors[m].position());
         for a in &mut self.actors {
             if !a.active || a.template {
@@ -4937,22 +5098,22 @@ impl World {
             // Keep actors that freeze AI off-screen (bit 13, `NO_AI_IF_NOT_ON_SCREEN`,
             // e.g. `YAM_mPowerz` powerup cans) awake when close to the player even if
             // Rayman stands right inside or behind the camera; actors that query
-            // `NOT_ON_SCREEN` directly (like `NIK_mTribelle` flying past `StdCamer` to
-            // despawn) must see the true camera frustum even within 10u of Rayman.
+            // `NOT_ON_SCREEN` directly (like `ODA_mDarkLum` / `NIK_mTribelle` flying
+            // past `StdCamer` to despawn) must see the true camera frustum even within
+            // 10u of Rayman.
             let freezes_offscreen = (a.custom_bits & (1u64 << 12)) != 0;
             let near_player = freezes_offscreen
                 && player_pos.is_some_and(|p| a.position().distance_squared(p) <= 10.0 * 10.0);
             let d = a.position() - cam_pos;
-            let dist = d.length();
+            let z_cam = d.dot(cam_fwd);
             let off_screen = if near_player {
                 false
-            } else if dist < 0.45 {
-                true
-            } else if dist > 180.0 {
+            } else if z_cam <= NEAR_CLIP || z_cam > FAR_CLIP {
                 true
             } else {
-                let cos = (d / dist).dot(cam_fwd);
-                cos < 0.12
+                let x_cam = d.dot(cam_right).abs();
+                let y_cam = d.dot(cam_up).abs();
+                x_cam > z_cam * TAN_HALF_X || y_cam > z_cam * TAN_HALF_Y
             };
             if off_screen {
                 a.custom_bits |= custom_bits::NOT_ON_SCREEN;

@@ -19,7 +19,7 @@ pub struct CampaignStage {
     pub matuvus: u8,
     /// Verified number of hidden Tribelles (`NIK_mTribelle`) in this stage (13 total).
     pub tribelles: u8,
-    /// Verified number of optional secrets / secret-jingle rooms in this stage (16 total).
+    /// Verified number of optional secrets / secret-jingle rooms in this stage (17 total).
     pub secrets: u8,
 }
 
@@ -86,7 +86,7 @@ pub const TOTAL_CAMPAIGN_MATUVUS: usize = 40;
 pub const TOTAL_CAMPAIGN_TRIBELLES: usize = 13;
 
 /// Total number of tracked optional secret rooms / secret-jingle puzzles across all 9 worlds.
-pub const TOTAL_CAMPAIGN_SECRETS: usize = 16;
+pub const TOTAL_CAMPAIGN_SECRETS: usize = 17;
 
 /// Complete, ordered Rayman 3 campaign graph from `intro_10` to `endgame`.
 pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
@@ -190,7 +190,7 @@ pub const CAMPAIGN_WORLDS: &[CampaignWorld] = &[
         cover_texture: "menu/mnu_blac.gf",
         accent_rgb: [0xff, 0x7c, 0x45],
         stages: &[
-            CampaignStage { id: "fact_40", title: "Outer Refinery", env: 8, playable: true, cages: 3, matuvus: 2, tribelles: 1, secrets: 0 },
+            CampaignStage { id: "fact_40", title: "Outer Refinery", env: 8, playable: true, cages: 3, matuvus: 2, tribelles: 1, secrets: 1 },
             CampaignStage { id: "fact_50", title: "Plum Juice Factory", env: 8, playable: true, cages: 2, matuvus: 2, tribelles: 1, secrets: 0 },
             CampaignStage { id: "fact_55", title: "Lava Foundry", env: 8, playable: true, cages: 2, matuvus: 1, tribelles: 1, secrets: 0 },
             CampaignStage { id: "fact_34", title: "Boiler Room", env: 8, playable: true, cages: 0, matuvus: 0, tribelles: 0, secrets: 0 },
@@ -298,6 +298,12 @@ pub fn secret_key_for_trigger(stage_id: &str, actor_name: &str) -> Option<&'stat
         // off the balloon trail) holding the stage's lone Green Gem (`PSY_NIK_mPickup_I7`)
         // inside the minecart.
         ("mount_50", "PSY_NIK_mPickup_I7") => Some("mount_50_ice_cave"),
+        // `fact_40`'s optional secret is the hidden under-floor wooden-crate Bonus Room
+        // beneath Salle 1 (`x ≈ -36.6, y ≈ -53.2, z ≈ -9.8`) housing 16 gems (8 yellow +
+        // 8 red), an exit teleporter pad, and `OLP_GenCamCut_BonusRoom`. Normal progression
+        // breakable doors (`OLP_BreakDoor_PONT`, `OLP_GenSpoBreakDoor`, etc.) and Cage #3's
+        // reward gem (`OLP_BigGreenPickup_Salle1`) remain excluded.
+        ("fact_40", "OLP_GenCamCut_BonusRoom") => Some("fact_40_bonus_room"),
         // Note: `tower_20`'s `AHO_mGenSoundJingle_BreakDoorBonus` (`PSY_NIK_mSpoBreakDoor_bonus`)
         // is an ordinary wooden breakable door guarding 3 piggybanks, NOT the stage's secret.
         // The real secret is the ground lever (`PSY_MAT_Gen_Switch_Ground_I1`, behind
@@ -526,6 +532,56 @@ mod secret_tests {
         assert!(w.is_secret_found_this_run("mount_50_ice_cave"));
         assert_eq!(w.game_flow.save.stage_counts("mount_50").secrets_found, 1);
         assert!(got_popup, "collecting mount_50 minecart Green Gem must emit Secret (1/1) popup");
+    }
+
+    #[test]
+    fn fact_40_bonus_room_is_secret_not_progression_doors() {
+        assert_eq!(find_stage("fact_40").unwrap().2.secrets, 1);
+        assert_eq!(
+            secret_key_for_trigger("fact_40", "OLP_GenCamCut_BonusRoom"),
+            Some("fact_40_bonus_room")
+        );
+        for forbidden in [
+            "AHO_mGenSoundJingle_01Breakable",
+            "AHO_mGenSoundJingle_02AutomaticDoorEntree",
+            "AHO_mGenSoundJingle_05BreakableArt01",
+            "AHO_mGenSoundJingle_06AutomaticSorcier",
+            "AHO_mGenSoundJingle_EndBreakDoor",
+            "OLP_BreakDoor_PONT",
+            "OLP_GenSpoBreakDoor",
+            "OLP_BigGreenPickup_Salle1",
+        ] {
+            assert_eq!(secret_key_for_trigger("fact_40", forbidden), None);
+        }
+        let Some(mut w) = load_world("Fact_40") else { return };
+        let ray = w.main_actor.expect("Rayman");
+        // Advance past the 1s startup guard while standing on the main Salle 1 walkway above the room.
+        w.actors[ray].set_position(glam::Vec3::new(-36.6, -53.2, -2.0));
+        for _ in 0..80 {
+            w.step(1.0 / 60.0);
+        }
+        assert!(
+            !w.is_secret_found_this_run("fact_40_bonus_room"),
+            "walking above Salle 1 floor (z=-2.0) must NOT false-trigger Fact_40 Bonus Room secret"
+        );
+        // Drop into the hidden wooden-crate Bonus Room (`z = -9.7`, near `OLP_GenCamCut_BonusRoom`).
+        w.actors[ray].set_position(glam::Vec3::new(-35.2, -57.0, -9.6));
+        w.actors[ray].prev_transform = w.actors[ray].transform;
+        let mut got_popup = false;
+        for _ in 0..15 {
+            w.step(1.0 / 60.0);
+            if w.game_flow.take_stat_updates().into_iter().any(|u| {
+                u.kind == crate::game_flow::StatUpdateKind::Secret
+                    && u.stage_id == "fact_40"
+                    && u.stage_found == 1
+                    && u.stage_total == 1
+            }) {
+                got_popup = true;
+            }
+        }
+        assert!(w.is_secret_found_this_run("fact_40_bonus_room"));
+        assert_eq!(w.game_flow.save.stage_counts("fact_40").secrets_found, 1);
+        assert!(got_popup, "entering Fact_40 hidden Bonus Room must emit Secret (1/1) popup");
     }
 
     #[test]

@@ -4381,7 +4381,7 @@ fn progression_breakdoors_do_not_trigger_secret() {
         ),
         (
             "fact_40",
-            0,
+            1,
             &["AHO_mGenSoundJingle_01Breakable", "AHO_mGenSoundJingle_05BreakableArt01"][..],
         ),
         ("fact_50", 0, &["AHO_mGenSoundJingle_01BreakDoor"][..]),
@@ -5109,6 +5109,336 @@ fn tower_40_phase3_rising_and_dissolving_platforms_authentic_duration() {
         act2_first_offset_y.is_some_and(|y| y <= -1.95),
         "Act 1->2 transition tick must normalize dissolve offset to -2.0 (got {act2_first_offset_y:?})"
     );
+}
+
+#[test]
+fn darklum_grimace_spawns_collectible_red_lum_heals_and_despawns_cleanly() {
+    let Some(dir) = std::env::var_os("R3_DATA")
+        .map(std::path::PathBuf::from)
+        .or_else(r3_data::install::guess)
+        .and_then(|d| r3_data::install::data_dir(&d))
+    else {
+        return;
+    };
+
+    let sync_follow_cam = |w: &mut World, ray: usize, pitch: f32| {
+        let rp = w.actors[ray].position();
+        let rf = w.actors[ray].sighting();
+        let horiz = pitch.cos();
+        let fwd = Vec3::new(rf.x * horiz, rf.y * horiz, pitch.sin()).normalize();
+        let target = rp + Vec3::Z * 1.6;
+        let cam_pos = target - fwd * 5.5;
+        w.sync_camera(cam_pos, fwd);
+        w.set_view_camera(cam_pos, fwd);
+    };
+
+    // --- Case 1: Real levels `Fact_40` (hurt 20/80, cage-extended 80/100, and sprinting Rayman)
+    //             + `wood_10` (hurt 20/40) ---
+    for &(lvl_name, start_hp, start_max, sprint_away) in &[
+        ("Fact_40", 20, 80, false),
+        ("Fact_40", 80, 100, false),
+        ("Fact_40", 20, 80, true),
+        ("wood_10", 20, 40, false),
+    ] {
+        let level = r3_data::level::Level::load(&dir, lvl_name).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let mut world = World::new(&level, ai.clone(), &chars);
+        // Wait past level intro cutscenes (wood_10 has a ~5s entry cutscene).
+        let settle_ticks = if lvl_name == "wood_10" { 380 } else { 180 };
+        for _ in 0..settle_ticks {
+            world.step(1.0 / 60.0);
+        }
+        let ray = world.find("Rayman").expect("Rayman");
+        let glob = world.find("global").expect("global");
+        world.unlock_grimace();
+        // Set Rayman's HP / Max HP (testing normal damage + cage-extended >80 max HP).
+        {
+            world.actors[glob].hit_points = start_hp;
+            world.actors[glob].hit_points_max = start_max;
+            let vars = &mut world.actors[glob].mind.as_mut().unwrap().vars;
+            vars[60] = Value::Int(start_hp);
+            vars[59] = Value::Int(start_hp);
+            vars[61] = Value::Int(start_max);
+        }
+        let dl_tpl = world
+            .actors
+            .iter()
+            .position(|a| a.model.as_deref() == Some("ODA_mDarkLum"))
+            .expect("ODA_mDarkLum template");
+        let rp0 = world.actors[ray].position();
+        let rf0 = world.actors[ray].sighting();
+        let dl = world.generate(dl_tpl, rp0 + rf0 * 8.0 + Vec3::Z * 1.5).expect("spawn DarkLum");
+        // Let the Dark Lum complete its intro hop (`rule[8]` -> `rule[7]` -> `rule[2]`).
+        for _ in 0..105 {
+            sync_follow_cam(&mut world, ray, -0.25);
+            world.step(1.0 / 60.0);
+        }
+        let grat_id = world.find("YAM_GenGratificator_I1");
+        let score_before = grat_id
+            .and_then(|g| world.actors[g].mind.as_ref())
+            .and_then(|m| m.vars.get(36))
+            .map_or(0, Value::int);
+        let grimace_key = world.controls.key_for("Key_Affiche_Jauge").expect("grimace key");
+        world.input.keys.insert(grimace_key);
+        let mut saw_rule3 = false;
+        let mut saw_rule5 = false;
+        let mut saw_rule6 = false;
+        let mut saw_convert_sfx = false;
+        let mut saw_heal_sfx = false;
+        let mut saw_modern_beam = false;
+        let mut saw_classic_sprite = false;
+        let mut saw_orbit_boost = false;
+        let mut despawned_at = None;
+        for t in 0..360 {
+            if t == 2 {
+                world.input.keys.remove(&grimace_key);
+            }
+            if sprint_away && t >= 20 {
+                // Simulate Rayman sprinting away at 12.2 u/s (> rule[3]'s native 10 u/s)!
+                let p = world.actors[ray].position();
+                let away = -rf0;
+                world.actors[ray].set_position(p + away * (12.2 / 60.0));
+            }
+            sync_follow_cam(&mut world, ray, -0.25);
+            world.step(1.0 / 60.0);
+            for cmd in world.take_sound_commands() {
+                if let crate::SoundCommand::Play { event_id, .. } = cmd {
+                    if event_id == 0x52_0023 {
+                        saw_convert_sfx = true;
+                    }
+                    if event_id == 0x52_0002 {
+                        saw_heal_sfx = true;
+                    }
+                }
+            }
+            if let Some(b) = world
+                .effects
+                .beams
+                .iter()
+                .find(|b| b.kind == crate::effects::SPAWNED_RED_LUM_BEAM_KIND)
+            {
+                saw_modern_beam = true;
+                if b.width > 1.1 {
+                    saw_orbit_boost = true;
+                }
+            }
+            if world
+                .effects
+                .sprites_with_options(false)
+                .iter()
+                .any(|s| s.material == Some(crate::effects::RED_LUM_SPRITE_MAT))
+            {
+                saw_classic_sprite = true;
+            }
+            let ri = world.actors[dl]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| ai.behavior_ref(r))
+                .map(|b| b.index);
+            match ri {
+                Some(3) => saw_rule3 = true,
+                Some(5) => saw_rule5 = true,
+                Some(6) => saw_rule6 = true,
+                _ => {}
+            }
+            if !world.actors[dl].active {
+                despawned_at = Some(t);
+                break;
+            }
+        }
+        let hp_after = world.actors[glob].mind.as_ref().unwrap().vars[60].int();
+        let hud = world.hud_snapshot();
+        let score_after = grat_id
+            .and_then(|g| world.actors[g].mind.as_ref())
+            .and_then(|m| m.vars.get(36))
+            .map_or(0, Value::int);
+        assert!(saw_convert_sfx, "{lvl_name} ({start_hp}/{start_max}, sprint={sprint_away}): must play convert SFX 0x520023");
+        assert!(saw_rule3, "{lvl_name} ({start_hp}/{start_max}, sprint={sprint_away}): must enter homing rule[3]");
+        assert!(saw_rule5, "{lvl_name} ({start_hp}/{start_max}, sprint={sprint_away}): must reach Rayman and orbit in rule[5]");
+        assert!(saw_rule6, "{lvl_name} ({start_hp}/{start_max}, sprint={sprint_away}): must complete orbit and enter rule[6]");
+        assert!(saw_heal_sfx, "{lvl_name} ({start_hp}/{start_max}, sprint={sprint_away}): must play heal SFX 0x520002");
+        assert!(saw_modern_beam, "{lvl_name}: must track Modern 3D spawned Red Lum beam");
+        assert!(saw_classic_sprite, "{lvl_name}: must preserve Classic 2003 Red Lum sprite");
+        assert!(saw_orbit_boost, "{lvl_name}: orbiting rule[5] must tag 3D Red Lum with orbit sparkle boost");
+        assert_eq!(
+            hp_after,
+            start_hp + 4,
+            "{lvl_name} ({start_hp}/{start_max}, sprint={sprint_away}): must heal +4 HP"
+        );
+        assert_eq!(hud.hp, start_hp + 4, "{lvl_name}: HUD snapshot must reflect healed HP");
+        assert!(
+            score_after >= score_before + 10 || grat_id.is_none(),
+            "{lvl_name}: grimacing Dark Lum must award >=10 pts (before={score_before}, after={score_after})"
+        );
+        assert!(
+            despawned_at.is_some(),
+            "{lvl_name} ({start_hp}/{start_max}, sprint={sprint_away}): healed Red Lum must despawn cleanly"
+        );
+    }
+
+    // --- Case 2: Full-HP (`80/80` in `Fact_40`) across ALL 25 `Vector_0` offsets & steep pitch:
+    //             must NEVER hover/follow Rayman forever, AND must immediately redirect to heal
+    //             if Rayman takes damage while the Red Lum is still visible! ---
+    let level = r3_data::level::Level::load(&dir, "Fact_40").unwrap();
+    let chars = r3_data::level::character::Characters::read(&level).unwrap();
+    let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+    let mut stuck = 0usize;
+    for &(pitch, rx_vals, rz_vals) in &[
+        (-0.25f32, &[-4.0f32, -2.0, 0.0, 2.0, 4.0][..], &[-3.0f32, -2.0, -1.0, 0.0, 1.0][..]),
+        (-1.05f32, &[-2.0f32, 0.0, 2.0][..], &[-3.0f32, -1.0, 1.0][..]),
+    ] {
+        for &rx in rx_vals {
+            for &rz in rz_vals {
+                let mut world = World::new(&level, ai.clone(), &chars);
+                for _ in 0..180 {
+                    world.step(1.0 / 60.0);
+                }
+                let ray = world.find("Rayman").unwrap();
+                world.unlock_grimace();
+                let dl_tpl = world
+                    .actors
+                    .iter()
+                    .position(|a| a.model.as_deref() == Some("ODA_mDarkLum"))
+                    .unwrap();
+                let rp0 = world.actors[ray].position();
+                let rf0 = world.actors[ray].sighting();
+                let dl = world.generate(dl_tpl, rp0 + rf0 * 6.0 + Vec3::Z * 1.5).unwrap();
+                for _ in 0..105 {
+                    sync_follow_cam(&mut world, ray, pitch);
+                    world.step(1.0 / 60.0);
+                }
+                let grimace_key = world.controls.key_for("Key_Affiche_Jauge").unwrap();
+                world.input.keys.insert(grimace_key);
+                let mut patched_v0 = false;
+                let mut gone = false;
+                for t in 0..240 {
+                    if t == 2 {
+                        world.input.keys.remove(&grimace_key);
+                    }
+                    sync_follow_cam(&mut world, ray, pitch);
+                    world.step(1.0 / 60.0);
+                    let ri = world.actors[dl]
+                        .mind
+                        .as_ref()
+                        .and_then(|m| m.rule)
+                        .and_then(|r| ai.behavior_ref(r))
+                        .map(|b| b.index);
+                    if !patched_v0 && ri == Some(4) {
+                        let cam_id = world.find("StdCamer").unwrap();
+                        let horiz = world.actors[cam_id].rotation().x_axis;
+                        let bank = world.actors[dl].rotation().z_axis;
+                        world.actors[dl].mind.as_mut().unwrap().vars[0] = Value::Vector(horiz * rx + bank * rz);
+                        patched_v0 = true;
+                    }
+                    if !world.actors[dl].active {
+                        gone = true;
+                        break;
+                    }
+                }
+                if !gone {
+                    stuck += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(stuck, 0, "full-HP grimaced Red Lum must NEVER get stuck following camera/player");
+
+    // --- Case 3: Immediate wake-up from `rule[1]` (`brain_freq = 20`) on grimace ---
+    {
+        let mut world = World::new(&level, ai.clone(), &chars);
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        let ray = world.find("Rayman").unwrap();
+        let glob = world.find("global").unwrap();
+        world.unlock_grimace();
+        world.actors[glob].mind.as_mut().unwrap().vars[60] = Value::Int(40);
+        let dl_tpl = world
+            .actors
+            .iter()
+            .position(|a| a.model.as_deref() == Some("ODA_mDarkLum"))
+            .unwrap();
+        let rp0 = world.actors[ray].position();
+        let rf0 = world.actors[ray].sighting();
+        let dl = world.generate(dl_tpl, rp0 + rf0 * 6.0 + Vec3::Z * 1.5).unwrap();
+        for _ in 0..105 {
+            sync_follow_cam(&mut world, ray, -0.25);
+            world.step(1.0 / 60.0);
+        }
+        // Force `rule[1]` with `brain_freq = 20` and set custom bit 34 (grimace hit):
+        // must react immediately on the very next tick instead of sleeping up to 19 ticks.
+        let model_ptr = world.actors[dl].mind.as_ref().unwrap().model;
+        let rule1_ptr = ai.model(model_ptr).unwrap().rules[1].at;
+        world.actors[dl].mind.as_mut().unwrap().rule = Some(rule1_ptr);
+        world.actors[dl].brain_freq = 20;
+        world.actors[dl].mind.as_mut().unwrap().turns = 1;
+        world.actors[dl].custom_bits |= 1u64 << 33;
+        sync_follow_cam(&mut world, ray, -0.25);
+        world.step(1.0 / 60.0);
+        let ri = world.actors[dl]
+            .mind
+            .as_ref()
+            .and_then(|m| m.rule)
+            .and_then(|r| ai.behavior_ref(r))
+            .map(|b| b.index);
+        assert_eq!(ri, Some(3), "grimaced Dark Lum in rule[1] (brain_freq=20) must wake immediately into rule[3]");
+    }
+
+    // --- Case 4: Full-HP `rule[4]` Red Lum redirects into collectible heal `rule[3]`
+    //             if Rayman takes damage while it is still visible ---
+    {
+        let mut world = World::new(&level, ai.clone(), &chars);
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        let ray = world.find("Rayman").unwrap();
+        let glob = world.find("global").unwrap();
+        world.unlock_grimace();
+        let dl_tpl = world
+            .actors
+            .iter()
+            .position(|a| a.model.as_deref() == Some("ODA_mDarkLum"))
+            .unwrap();
+        let rp0 = world.actors[ray].position();
+        let rf0 = world.actors[ray].sighting();
+        let dl = world.generate(dl_tpl, rp0 + rf0 * 9.0 + Vec3::Z * 1.5).unwrap();
+        for _ in 0..105 {
+            sync_follow_cam(&mut world, ray, -0.25);
+            world.step(1.0 / 60.0);
+        }
+        let grimace_key = world.controls.key_for("Key_Affiche_Jauge").unwrap();
+        world.input.keys.insert(grimace_key);
+        let mut hurt_done = false;
+        for t in 0..240 {
+            if t == 2 {
+                world.input.keys.remove(&grimace_key);
+            }
+            sync_follow_cam(&mut world, ray, -0.25);
+            world.step(1.0 / 60.0);
+            let ri = world.actors[dl]
+                .mind
+                .as_ref()
+                .and_then(|m| m.rule)
+                .and_then(|r| ai.behavior_ref(r))
+                .map(|b| b.index);
+            if !hurt_done && ri == Some(4) {
+                world.actors[glob].mind.as_mut().unwrap().vars[60] = Value::Int(50);
+                hurt_done = true;
+            }
+            if !world.actors[dl].active {
+                break;
+            }
+        }
+        assert!(hurt_done, "full-HP grimace must initially enter rule[4]");
+        assert_eq!(
+            world.actors[glob].mind.as_ref().unwrap().vars[60].int(),
+            54,
+            "mid-flight hurt must redirect visible rule[4] Red Lum into rule[3] to heal +4 HP"
+        );
+        assert!(!world.actors[dl].active, "redirected healed Red Lum must despawn cleanly");
+    }
 }
 
 

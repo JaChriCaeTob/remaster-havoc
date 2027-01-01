@@ -3922,6 +3922,344 @@ fn shade_pbr_insect_wing(
     return vec4<f32>(mix(premul_rgb, fog_rgb * alpha, fog), alpha);
 }
 
+// Mode 12 (`ModernLook::Displacement`): True Physical Heightfield Steep Parallax Occlusion
+// Mapping (POM) + Baked DirectX Tangent-Space Normals + Per-Texel Wood-vs-Glass PBR Roughness.
+// - ZERO extra geometry: all 3D crate recess depth, beveled inner frame walls, floating diagonal
+//   brace planks, and deep recessed glossy purple plum-juice glass jugs come purely from raymarching
+//   the baked physical height map (`tex1.b`).
+// - Top-plane pinned (`height = 1.0` -> `Δuv = 0`): outer wooden perimeter frame stays locked dead-still
+//   to 3D box corners with ZERO edge tearing, and overlaid decals (`fac_stickers.gf`) never clip/sink.
+// - Exact signed-determinant metric tangent Jacobian handles normal, 90°-rotated, stretched, and
+//   mirrored UVs (`det_uv < 0`) with zero sideways sliding or inverted normals.
+fn shade_physical_displacement(
+    in: VertexOut,
+    n_geo: vec3<f32>,
+    view: vec3<f32>,
+    dist_eye: f32,
+    dx: vec3<f32>,
+    dy: vec3<f32>,
+    duvx_raw: vec2<f32>,
+    duvy_raw: vec2<f32>,
+    duvx: vec2<f32>,
+    duvy: vec2<f32>,
+    n_edge: f32,
+    modern: bool,
+    in_reflection_pass: bool,
+) -> FragOut {
+    let disp_depth = clamp(material.water.x, 0.01, 0.14);
+    let normal_strength = clamp(material.water.y, 0.0, 2.0);
+    let self_shadow_str = clamp(material.water.z, 0.0, 1.0);
+    let key_dir = normalize(vec3<f32>(0.26, 0.22, 0.94));
+
+    // Exact signed-determinant metric tangent basis (100% invariant across mirrored & stretched UVs).
+    let det_uv = duvx_raw.x * duvy_raw.y - duvx_raw.y * duvy_raw.x;
+    var basis_ok = abs(det_uv) > 1e-8;
+    var t_uv = vec3<f32>(1.0, 0.0, 0.0);
+    var b_uv = vec3<f32>(0.0, 1.0, 0.0);
+    var grad_u = vec3<f32>(0.0);
+    var grad_v = vec3<f32>(0.0);
+    if (basis_ok) {
+        let inv_det = 1.0 / det_uv;
+        let t_raw = (dx * duvy_raw.y - dy * duvx_raw.y) * inv_det;
+        let b_raw = (dy * duvx_raw.x - dx * duvy_raw.x) * inv_det;
+        let t_ortho = t_raw - n_geo * dot(t_raw, n_geo);
+        let b_ortho = b_raw - n_geo * dot(b_raw, n_geo);
+        let g00 = dot(t_ortho, t_ortho);
+        let g01 = dot(t_ortho, b_ortho);
+        let g11 = dot(b_ortho, b_ortho);
+        let gdet = g00 * g11 - g01 * g01;
+        if (g00 > 1e-5 && g11 > 1e-5 && gdet > max(g00 * g11 * 0.02, 1e-7)) {
+            let inv_gdet = 1.0 / gdet;
+            grad_u = (t_ortho * g11 - b_ortho * g01) * inv_gdet;
+            grad_v = (b_ortho * g00 - t_ortho * g01) * inv_gdet;
+            let gu_len = length(grad_u);
+            let gv_len = length(grad_v);
+            if (gu_len > 3.5) {
+                grad_u *= 3.5 / gu_len;
+            }
+            if (gv_len > 3.5) {
+                grad_v *= 3.5 / gv_len;
+            }
+            t_uv = t_ortho * inverseSqrt(g00);
+            let b_gs = b_ortho - t_uv * dot(b_ortho, t_uv);
+            let b_gs2 = dot(b_gs, b_gs);
+            b_uv = select(b_ortho * inverseSqrt(g11), b_gs * inverseSqrt(b_gs2), b_gs2 > 1e-8);
+        } else {
+            basis_ok = false;
+        }
+    }
+
+    let world_fp = max(length(dx), length(dy));
+    let fp_aa = 1.0 - smoothstep(0.08, 0.34, world_fp);
+    let normal_fade = (1.0 - smoothstep(55.0, 95.0, dist_eye)) * fp_aa;
+    let dist_fade = (1.0 - smoothstep(38.0, 68.0, dist_eye)) * fp_aa;
+    let ndv_geo = clamp(dot(view, n_geo), 0.0, 1.0);
+    // Smooth grazing-angle taper eliminates floor grazing stepping while keeping 100% deep
+    // parallax across all wall & oblique viewing angles (>= 30 deg).
+    let angle_fade = smoothstep(0.22, 0.50, ndv_geo);
+    let crease_fade = 1.0 - smoothstep(0.14, 0.36, n_edge);
+    let pom_fade = select(0.0, dist_fade * angle_fade * crease_fade, basis_ok);
+
+    let tex_sz = max(vec2<f32>(textureDimensions(tex1)), vec2<f32>(1.0));
+    let tx_dx = duvx * tex_sz;
+    let tx_dy = duvy * tex_sz;
+    let pom_lod = max(0.5 * log2(max(max(dot(tx_dx, tx_dx), dot(tx_dy, tx_dy)), 1.0)), 0.0);
+
+    var uv_pom = in.uv0;
+    var h_hit = textureSampleLevel(tex1, samp1, in.uv0, pom_lod).b;
+
+    // Top-plane pinned Steep POM raymarch: early-outs immediately on the flush outer wooden frame
+    // (`h >= 0.985`), and marches deeply inward across slats and packed purple plum-juice jugs!
+    if (pom_fade > 0.01 && h_hit < 0.985) {
+        let gu_len = max(length(grad_u), 1e-4);
+        let gv_len = max(length(grad_v), 1e-4);
+        let face_scale = 1.0 / max(sqrt(gu_len * gv_len), 0.06);
+        let world_depth = disp_depth * face_scale * pom_fade;
+        let vz = max(ndv_geo, 0.42);
+        var total_shift = vec2<f32>(dot(view, grad_u), dot(view, grad_v)) * (world_depth / vz);
+        let max_uv_shift = min(disp_depth * 1.55, 0.106) * pom_fade;
+        let shift_len = length(total_shift);
+        if (shift_len > max_uv_shift && shift_len > 1e-6) {
+            total_shift *= max_uv_shift / shift_len;
+        }
+
+        let steps_f = mix(20.0, 10.0, smoothstep(0.36, 0.88, ndv_geo)) * mix(0.65, 1.0, dist_fade);
+        let steps = clamp(u32(round(steps_f)), 8u, 20u);
+        let layer_step = 1.0 / f32(steps);
+        let delta_uv = total_shift * layer_step;
+
+        var cur_uv = in.uv0;
+        var cur_layer = 1.0;
+        var cur_h = h_hit;
+        var prev_uv = cur_uv;
+        var prev_layer = cur_layer;
+        var prev_h = cur_h;
+        var hit = false;
+
+        for (var i = 0u; i < 20u; i = i + 1u) {
+            if (i >= steps) {
+                break;
+            }
+            prev_uv = cur_uv;
+            prev_layer = cur_layer;
+            prev_h = cur_h;
+            cur_uv -= delta_uv;
+            cur_layer -= layer_step;
+            cur_h = textureSampleLevel(tex1, samp1, cur_uv, pom_lod).b;
+            if (cur_h >= cur_layer) {
+                hit = true;
+                break;
+            }
+        }
+
+        if (hit) {
+            // 4-step binary search refinement (up to 320 effective depth layers) + secant finish.
+            var lo_uv = prev_uv;
+            var hi_uv = cur_uv;
+            var lo_layer = prev_layer;
+            var hi_layer = cur_layer;
+            var lo_h = prev_h;
+            var hi_h = cur_h;
+            for (var b = 0u; b < 4u; b = b + 1u) {
+                let mid_uv = 0.5 * (lo_uv + hi_uv);
+                let mid_layer = 0.5 * (lo_layer + hi_layer);
+                let mid_h = textureSampleLevel(tex1, samp1, mid_uv, pom_lod).b;
+                if (mid_h >= mid_layer) {
+                    hi_uv = mid_uv;
+                    hi_layer = mid_layer;
+                    hi_h = mid_h;
+                } else {
+                    lo_uv = mid_uv;
+                    lo_layer = mid_layer;
+                    lo_h = mid_h;
+                }
+            }
+            let after = max(hi_h - hi_layer, 0.0);
+            let before = max(lo_layer - lo_h, 0.0);
+            let w = after / max(after + before, 1e-5);
+            uv_pom = mix(hi_uv, lo_uv, w);
+            h_hit = mix(hi_h, lo_h, w);
+        } else {
+            uv_pom = cur_uv;
+            h_hit = cur_h;
+        }
+    }
+
+    // 4-step soft heightfield parallax self-shadowing (frame lip & diagonal brace cast crisp shadows
+    // onto the recessed vertical slats and glossy purple glass jugs behind them).
+    var pom_shadow = 1.0;
+    if (pom_fade > 0.01 && self_shadow_str > 0.01 && h_hit < 0.94) {
+        let sun_l = select(key_dir, normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && length(shadow.sun.xyz) > 0.1);
+        let overhead_front = normalize(n_geo * 0.62 + vec3<f32>(0.24, -0.18, 0.74));
+        let l_sh = normalize(mix(overhead_front, sun_l, smoothstep(0.05, 0.45, dot(n_geo, sun_l)) * 0.60));
+        let l_nd = max(dot(l_sh, n_geo), 0.36);
+        let gu_len_s = max(length(grad_u), 1e-4);
+        let gv_len_s = max(length(grad_v), 1e-4);
+        let face_scale_s = 1.0 / max(sqrt(gu_len_s * gv_len_s), 0.06);
+        let world_depth_s = disp_depth * face_scale_s;
+        var l_shift = vec2<f32>(dot(l_sh, grad_u), dot(l_sh, grad_v)) * (world_depth_s / l_nd);
+        let l_max = min(disp_depth * 1.40, 0.098);
+        let l_len = length(l_shift);
+        if (l_len > l_max && l_len > 1e-6) {
+            l_shift *= l_max / l_len;
+        }
+        let sh_lod = pom_lod + 0.35;
+        let remaining_h = max(1.0 - h_hit, 0.02);
+        let fracs = array<f32, 4>(0.16, 0.38, 0.64, 0.92);
+        var max_occ = 0.0;
+        for (var s = 0u; s < 4u; s = s + 1u) {
+            let frac = fracs[s];
+            let ray_h = h_hit + remaining_h * frac;
+            let sample_h = textureSampleLevel(tex1, samp1, uv_pom + l_shift * (remaining_h * frac), sh_lod).b;
+            let diff = sample_h - ray_h;
+            if (diff > 0.0) {
+                max_occ = max(max_occ, diff * (1.85 - 0.80 * frac));
+            }
+        }
+        pom_shadow = 1.0 - clamp(max_occ * 2.05, 0.0, 0.64) * self_shadow_str * pom_fade;
+    }
+
+    // Anisotropic-filtered final albedo & baked normal/height/roughness at raymarched `uv_pom`.
+    let t0_pom = textureSampleGrad(tex0, samp0, uv_pom, duvx, duvy);
+    let t1_pom = textureSampleGrad(tex1, samp1, uv_pom, duvx, duvy);
+    let raw_albedo = t0_pom.rgb;
+    let raw_rough = clamp(t1_pom.a, 0.10, 0.95);
+    let glass_mask = smoothstep(0.36, 0.20, raw_rough);
+    let nail_mask = smoothstep(0.62, 0.44, raw_rough) * (1.0 - glass_mask);
+
+    // Physical cavity chiaroscuro + authentic deep royal-plum blown glass richness:
+    // - Flush outer perimeter frame (`h ~ 1.0`) gets full exterior light (`1.00`)
+    // - Diagonal brace (`h ~ 0.82`) & recessed vertical slats (`h ~ 0.72`) step subtly darker (`0.93 -> 0.84`)
+    // - Deep interior wicker & dark crate cavity (`h < 0.55`) sit naturally shadowed (`0.34..0.64`)
+    // - Purple plum-juice glass bottles deepen into rich royal-eggplant blown glass so bright glossy
+    //   specular highlights & Fresnel clearcoat pop dramatically out of the moody crate interior!
+    let cavity_ao = mix(0.32, 1.00, smoothstep(0.06, 0.94, h_hit));
+    let deep_glass = pow(max(raw_albedo, vec3<f32>(0.005)), vec3<f32>(1.50)) * vec3<f32>(0.68, 0.50, 0.76);
+    let albedo = mix(raw_albedo, deep_glass, glass_mask);
+
+    // Unpack DirectX tangent-space normal (`R = POS_X`, `G = NEG_Y` -> `+t_uv`, `+b_uv`).
+    let nm_xy = (t1_pom.rg * 2.0 - vec2<f32>(1.0)) * (normal_strength * normal_fade * select(0.0, 1.0, basis_ok));
+    let nm_z = sqrt(max(1.0 - dot(nm_xy, nm_xy), 0.12));
+    var n = normalize(t_uv * nm_xy.x + b_uv * nm_xy.y + n_geo * nm_z);
+    if (dot(n, view) < 0.05) {
+        n = normalize(mix(n_geo, n, 0.45));
+    }
+
+    // Toksvig specular AA (computed in uniform control flow across the displacement draw).
+    let dn_x = dpdx(n);
+    let dn_y = dpdy(n);
+    let n_var = clamp(dot(dn_x, dn_x) + dot(dn_y, dn_y), 0.0, 1.0);
+    let eff_rough = clamp(sqrt(raw_rough * raw_rough + n_var * 0.24), 0.10, 0.96);
+    let spec_aa = 1.0 / (1.0 + n_var * 4.5);
+    let gloss = 1.0 - eff_rough;
+
+    // Full lighting integration matching static opaque surfaces (dynamic point lights,
+    // transient blasts, RT-GI lighting replacement, character/world sun shadows, fog).
+    let has_lights = light_grid.look.x > 0.0 && light_grid.dims.x > 0u;
+    var dl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    var tdl = DynamicLight(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, 0.0);
+    let light_gloss = clamp(0.10 + glass_mask * 0.82 + nail_mask * 0.34, 0.08, 0.94);
+    if (has_lights) {
+        dl = dynamic_light(in.world, n, view, light_gloss, in.clip.xy);
+    }
+    tdl = transient_dynamic_light(in.world, n, view, max(light_gloss, 0.22));
+    dl.specular += tdl.specular;
+
+    let baked = in.color.rgb;
+    let baked_luma_in = dot(baked, vec3<f32>(0.299, 0.587, 0.114));
+    let baked_peak_in = max(baked.r, max(baked.g, baked.b));
+    let pitch_black_gate = smoothstep(0.004, 0.055, baked_peak_in);
+    let rt_gi_replace = modern && !in_reflection_pass && point_shadows.slots[0].z > 0.5;
+    let rt_dist_w = 1.0 - smoothstep(75.0, 125.0, dist_eye);
+    let room = 1.0 - 0.65 * clamp(baked_luma_in, 0.0, 1.0);
+    let baked_sh = 1.0 - 0.54 * dl.shadow_occl;
+    let std_base = select(
+        baked,
+        max(baked * (light_grid.look.y * baked_sh) + dl.diffuse * (mix(room, 1.0, 0.35 * (1.0 - dl.shadow_occl)) * pitch_black_gate), vec3<f32>(0.0)),
+        has_lights,
+    ) + tdl.diffuse * pitch_black_gate;
+
+    var vertex_lit = std_base;
+    if (rt_gi_replace && rt_dist_w > 0.005) {
+        let art_tint = mix(vec3<f32>(1.0), baked / max(baked_peak_in, 0.08), 0.76);
+        let sun_l = select(key_dir, normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && length(shadow.sun.xyz) > 0.1);
+        let sky_luma = dot(camera.background.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let outdoor_sun = smoothstep(0.08, 0.30, sky_luma);
+        let ndl_sun = max(dot(n, sun_l), 0.0);
+        let baked_sun_mask = smoothstep(0.28, 0.88, baked_peak_in);
+        let dl_scale = mix(0.88, 0.60, outdoor_sun);
+        let dl_rt = select(vec3<f32>(0.0), dl.diffuse * dl_scale, has_lights);
+        let unsh_peak_rt = select(0.0, dl.unshadowed_peak * dl_scale, has_lights);
+        let direct_sun = vec3<f32>(0.98, 0.92, 0.80) * (ndl_sun * outdoor_sun * baked_sun_mask * 0.54 * (1.0 - clamp(unsh_peak_rt * 0.45, 0.0, 0.40)));
+        let hotspot = baked * (smoothstep(0.68, 1.25, baked_peak_in) * mix(0.42, 0.20, outdoor_sun) * (1.0 - clamp(unsh_peak_rt * 0.90, 0.0, 0.82)) * (1.0 - 0.65 * dl.shadow_occl));
+        let ambient_floor = mix(
+            mix(0.18, 0.40, smoothstep(0.08, 0.72, baked_peak_in)),
+            mix(0.18, 0.28, smoothstep(0.08, 0.72, baked_peak_in)),
+            outdoor_sun,
+        ) * (1.0 - 0.48 * dl.shadow_occl) * pitch_black_gate;
+        let rt_raw = art_tint * (ambient_floor + direct_sun * pitch_black_gate) + hotspot + dl_rt * pitch_black_gate + tdl.diffuse * (0.95 * pitch_black_gate);
+        let rt_base = rt_raw / (vec3<f32>(1.0) + max(rt_raw - vec3<f32>(0.88), vec3<f32>(0.0)) * 0.75);
+        vertex_lit = mix(std_base, rt_base, rt_dist_w);
+    }
+
+    let dl_luma = dot(dl.diffuse, vec3<f32>(0.299, 0.587, 0.114));
+    let char_sh = shadow_light(in.world, n_geo, dl_luma);
+    let world_sh = world_shadow_light(in.world, n_geo, baked_luma_in, dl_luma, false);
+    let shadow_vis = min(char_sh, world_sh);
+
+    // Tactile directional relief from baked tangent normals (sculpts beveled frame edges,
+    // wood grain grooves, woven wicker strands, and curved bottle shoulders cleanly!).
+    let sun_key = select(key_dir, normalize(-shadow.sun.xyz), shadow.sun.w > 0.01 && length(shadow.sun.xyz) > 0.1);
+    let cam_r_raw = vec3<f32>(camera.view_proj[0].x, camera.view_proj[1].x, camera.view_proj[2].x);
+    let cam_u_raw = vec3<f32>(camera.view_proj[0].y, camera.view_proj[1].y, camera.view_proj[2].y);
+    let cam_r = cam_r_raw * inverseSqrt(max(dot(cam_r_raw, cam_r_raw), 1e-12));
+    let cam_u = cam_u_raw * inverseSqrt(max(dot(cam_u_raw, cam_u_raw), 1e-12));
+    let fill_dir = normalize(view + cam_u * 0.52 + cam_r * 0.34);
+    let relief_key = dot(n - n_geo, sun_key) * 0.38 + dot(n - n_geo, fill_dir) * 0.24;
+    let relief_scale = clamp(1.0 + relief_key, 0.66, 1.36);
+
+    // Crisp wood-vs-glass PBR specular & Fresnel separation:
+    // - Matte timber / cork / wicker (`roughness 0.72..0.88`) stays authentically matte rough wood
+    // - Glossy purple plum-juice glass jugs (`roughness 0.12..0.22`) flash with crisp specular highlights,
+    //   Fresnel clearcoat reflections, and rich internal violet-plum sheen!
+    let ndv = clamp(dot(n, view), 0.0, 1.0);
+    let om = 1.0 - ndv;
+    let fres5 = om * om * om * om * om;
+    let h_key = normalize(sun_key + view);
+    let h_fill = normalize(fill_dir + view);
+    let spec_exp = mix(20.0, 150.0, gloss * gloss);
+    let lit_scale = clamp(dot(vertex_lit, vec3<f32>(0.299, 0.587, 0.114)) + 0.15, 0.15, 1.35) * pitch_black_gate;
+
+    let glass_spec_key = pow(max(dot(n, h_key), 0.0), spec_exp) * (1.45 * glass_mask * shadow_vis);
+    let glass_spec_fill = pow(max(dot(n, h_fill), 0.0), spec_exp * 0.65) * (0.78 * glass_mask);
+    let nail_spec = (pow(max(dot(n, h_key), 0.0), 34.0) * 0.30 * shadow_vis + pow(max(dot(n, h_fill), 0.0), 24.0) * 0.16) * nail_mask;
+    let wood_micro_spec = pow(max(dot(n, h_key), 0.0), 14.0) * 0.030 * (1.0 - glass_mask) * shadow_vis;
+
+    // Glass Fresnel environment reflection (modulated by room lighting & parallax shadow!)
+    let sky_tint = max(mix(camera.background.rgb, camera.fog_color.rgb, camera.fog_color.a * 0.5), vec3<f32>(0.22, 0.28, 0.40));
+    let refl_dir = reflect(-view, n);
+    let env_glass = pbr_studio_env(refl_dir, sky_tint);
+    let glass_fresnel = (0.048 + 0.952 * fres5) * glass_mask;
+    let glass_ibl = env_glass * glass_fresnel * clamp(vertex_lit * 1.15 + vec3<f32>(0.08), vec3<f32>(0.06), vec3<f32>(1.25)) * (0.64 * pom_shadow);
+    // Subtle internal plum-juice violet caustic/rim glow inside thick curved bottle shoulders
+    let plum_rim = vec3<f32>(0.58, 0.20, 0.88) * albedo * (pow(om, 2.0) * 0.48 * glass_mask * lit_scale * pom_shadow);
+
+    let spec_tint = mix(vec3<f32>(1.0, 0.96, 0.92), vec3<f32>(0.94, 0.82, 1.0), glass_mask);
+    let direct_spec = (spec_tint * (glass_spec_key + glass_spec_fill) + vec3<f32>(nail_spec + wood_micro_spec))
+        * (spec_aa * lit_scale * pom_shadow)
+        + dl.specular * (shadow_vis * spec_aa * pom_shadow * pitch_black_gate * mix(0.18, 1.55, glass_mask));
+
+    let depth_ao = mix(cavity_ao, 0.55 + 0.45 * cavity_ao, glass_mask);
+    var lit_rgb = albedo * vertex_lit * (shadow_vis * pom_shadow * depth_ao * relief_scale) + plum_rim + glass_ibl + direct_spec;
+    let fog = fog_amount(in.world, dist_eye);
+    let fog_rgb = fog_tint(dist_eye);
+    lit_rgb = mix(lit_rgb, fog_rgb, fog);
+
+    let gbuf_refl = clamp(glass_mask * (0.50 + 0.34 * gloss) * pom_shadow, 0.0, 0.86);
+    let gbuf_mat = vec4<f32>(gbuf_refl, nail_mask * 0.30, eff_rough, 1.0);
+    return FragOut(vec4<f32>(lit_rgb, in.color.a), gbuf_mat);
+}
+
 fn shade_fragment(in: VertexOut) -> FragOut {
     let matte_mat = vec4<f32>(0.0, 0.0, 0.92, 1.0);
     // derivatives need every pixel of a quad: before anything is discarded
@@ -4036,6 +4374,14 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     let du1y_raw = dpdy(uv1_eff);
     let duvx = duvx_raw * grad_scale;
     let duvy = duvy_raw * grad_scale;
+    let n_edge = length(fwidth(in.normal));
+
+    // Uniform fast-path dispatch for physical heightfield Steep POM displacement materials:
+    // avoids wasting an un-raymarched `t0_raw` anisotropic texture fetch before `uv_pom` is known.
+    if (tex_detail && !is_additive && !is_crystal_refl && material.water2.x > 11.5) {
+        return shade_physical_displacement(in, n_geo, view, dist_eye, dx, dy, duvx_raw, duvy_raw, duvx, duvy, n_edge, modern, in_reflection_pass);
+    }
+
     let t0_raw = textureSampleBias(tex0, samp0, uv0_eff, mip_bias);
     // Gate layer-1 texture fetch under uniform `material.params.x > 1u` (skips tex1 on ~85% of draws
     // and eliminates the duplicate moss-detection sample later in `shade_fragment`).
@@ -4046,7 +4392,6 @@ fn shade_fragment(in: VertexOut) -> FragOut {
     let h0 = dot(t0_raw.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let dhx = dpdx(h0);
     let dhy = dpdy(h0);
-    let n_edge = length(fwidth(in.normal));
 
     // Translucent `Blend::Crystal` soap bubbles and clear diamond glass rendered inside the
     // planar reflection pass (`params.z == 3`): preserve transparent rainbow iridescence

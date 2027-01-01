@@ -27,7 +27,25 @@
 use std::collections::VecDeque;
 
 use glam::Vec3;
-use r3_data::level::memory::Ptr;
+use r3_data::level::memory::{FileId, Ptr};
+
+/// `fix.lvl` visual material for spawned Red Lums (`sfx/lumvie03_ad.gf`,
+/// launched via `LaunchAGO(2, pos, vec(2, 0, 0), VisualMaterial(0x101fa0), 0.001f)`
+/// by grimaced `ODA_mDarkLum`, `NIN_m_DarkLums_Lept15`, and hurt `YLT_RaymanModel`).
+pub const RED_LUM_SPRITE_MAT: Ptr = Ptr::new(FileId::Fix, 0x101fa0);
+
+/// `fix.lvl` visual material for Red Lum orbiting heal sparkles
+/// (`charact/lumfont_electronred_ad.gf`, launched via
+/// `LaunchAGO(30, pos, pos, VisualMaterial(0x109518), 1f)`).
+pub const RED_LUM_SPARKLE_MAT: Ptr = Ptr::new(FileId::Fix, 0x109518);
+
+/// Synthetic [`BeamEffect::kind`] tracking an active spawned Red Lum's live 3D
+/// position (`start`), smoothed flight heading (`end - start`), state scale
+/// (`width`: `~1.0` mid-flight, `~1.22` orbiting Rayman's head, `< 0` hurt scatter),
+/// and continuous elapsed lifetime (`age`) so Modern mode renders a true 3D glowing
+/// winged Red Lum while Classic 2003 (`F1`) keeps the original `sfx/lumvie03_ad.gf`
+/// sprite cleanly untouched.
+pub const SPAWNED_RED_LUM_BEAM_KIND: i32 = 10996;
 
 /// The size of a point by its age: index `(255 − life) / 5.1`. The engine's
 /// table at 0x5aa298.
@@ -1409,6 +1427,180 @@ impl Effects {
             return true;
         }
 
+        // Spawned Red Lum (`LaunchAGO(2, pos, vec(2, 0, 0), VisualMaterial(0x101fa0), 0.001f)`):
+        // emitted every tick by grimaced `ODA_mDarkLum` (`rule[3/4/5]`) & `NIN_m_DarkLums_Lept15`,
+        // and one-shot on hurt `YLT_RaymanModel.rule[9]`.
+        // - Classic 2003 (`F1`) deduplicates per-lum `ParticleEffect` cleanly in place so
+        //   it draws one crisp animated `sfx/lumvie03_ad.gf` sprite instead of 15 smeared cards.
+        // - Modern mode upgrades it via a tracked `SPAWNED_RED_LUM_BEAM_KIND` (`10996`) entry
+        //   into a full 3D glowing ruby-crimson volumetric orb with fluttering translucent fairy
+        //   wings, orbiting energy wisp, wake ribbon, and twinkling 3D ruby-gold sparkles!
+        if kind == 2 && material == Some(RED_LUM_SPRITE_MAT) {
+            // Update or spawn the tracked 3D Red Lum entry (`kind = 10996`).
+            let updated_beam_handle = if let Some(existing) = self
+                .beams
+                .iter_mut()
+                .filter(|b| b.kind == SPAWNED_RED_LUM_BEAM_KIND)
+                .min_by(|a, b| {
+                    a.start
+                        .distance_squared(position)
+                        .total_cmp(&b.start.distance_squared(position))
+                })
+                .filter(|b| b.start.distance_squared(position) < 2.25 * 2.25)
+            {
+                let prev_vel = existing.end - existing.start;
+                let step_delta = position - existing.start;
+                let next_vel = if step_delta.length_squared() > 1e-6 {
+                    let inst_vel = (step_delta * 60.0).clamp_length_max(18.0);
+                    if prev_vel.length_squared() > 1e-4 {
+                        prev_vel.lerp(inst_vel, 0.35)
+                    } else {
+                        inst_vel
+                    }
+                } else if prev_vel.length_squared() > 1e-4 {
+                    prev_vel
+                } else {
+                    Vec3::new(0.0, 1.0, 0.3)
+                };
+                existing.start = position;
+                existing.end = position + next_vel;
+                existing.ttl = 0.085;
+                // Keep orbiting boost only while `LaunchAGO(30, 0x109518)` refreshes it.
+                if existing.width > 1.0 {
+                    existing.width = (existing.width - 0.02).max(1.0);
+                } else if existing.width < 0.0 {
+                    existing.width = 1.0;
+                }
+                self.last_handle = existing.handle;
+                Some(existing.handle)
+            } else {
+                None
+            };
+
+            if updated_beam_handle.is_none() {
+                let bh = self.alloc_handle();
+                if self.beams.len() >= 96 {
+                    self.beams.remove(0);
+                }
+                self.beams.push(BeamEffect {
+                    handle: bh,
+                    kind: SPAWNED_RED_LUM_BEAM_KIND,
+                    start: position,
+                    end: position + Vec3::new(0.0, 0.6, 1.2),
+                    material,
+                    // First launch uses a slightly longer TTL so one-shot hurt scatter
+                    // Red Lums flutter upward visibly; per-frame DarkLum updates tighten
+                    // `ttl` to `0.085s` so collected Red Lums vanish instantaneously.
+                    width: 1.0,
+                    ttl: 0.45,
+                    age: 0.0,
+                });
+            }
+
+            // Classic 2003 sprite: update existing Red Lum billboard in place (or spawn one).
+            if let Some(existing) = self
+                .particles
+                .iter_mut()
+                .filter(|p| p.kind == 2 && p.material == Some(RED_LUM_SPRITE_MAT))
+                .min_by(|a, b| {
+                    a.position
+                        .distance_squared(position)
+                        .total_cmp(&b.position.distance_squared(position))
+                })
+                .filter(|p| p.position.distance_squared(position) < 2.25 * 2.25)
+            {
+                existing.position = position;
+                existing.velocity = Vec3::ZERO;
+                existing.age = 0.0;
+                existing.lifetime = 0.085;
+                existing.size = 0.44;
+                existing.color = [1.0, 0.96, 0.94, 0.96];
+            } else {
+                let ph = self.alloc_handle();
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                self.particles.push(ParticleEffect {
+                    handle: ph,
+                    kind: 2,
+                    position,
+                    velocity: Vec3::new(0.0, 0.0, 0.85),
+                    material,
+                    size: 0.44,
+                    color: [1.0, 0.96, 0.94, 0.96],
+                    age: 0.0,
+                    total_age: 0.0,
+                    lifetime: 0.45,
+                    persistent: false,
+                });
+            }
+            return true;
+        }
+
+        // Orbiting Red Lum heal sparkles (`LaunchAGO(30, pos, pos, VisualMaterial(0x109518), 1f)`
+        // from `ODA_mDarkLum.rule[5]` and `LAU_mLums.rule[4]`): tag any nearby active 3D Red Lum
+        // as orbiting-heal (`width = 1.24`) and emit delicate swirling ruby-gold sparkle motes
+        // instead of stacking large opaque blobs at a single point.
+        if kind == 30 && material == Some(RED_LUM_SPARKLE_MAT) {
+            for b in &mut self.beams {
+                if b.kind == SPAWNED_RED_LUM_BEAM_KIND && b.start.distance_squared(position) < 1.6 * 1.6 {
+                    b.width = 1.24;
+                }
+            }
+            let too_soon = self.particles.iter().any(|p| {
+                p.kind == 30
+                    && p.material == Some(RED_LUM_SPARKLE_MAT)
+                    && p.age < 0.042
+                    && p.position.distance_squared(position) < 1.5
+            });
+            if too_soon {
+                self.alloc_handle();
+                return true;
+            }
+            let first_handle = self.alloc_handle();
+            let seed = (first_handle as u32)
+                .wrapping_mul(2_654_435_761)
+                ^ position.x.to_bits().wrapping_mul(2_246_822_519)
+                ^ position.y.to_bits().wrapping_mul(3_266_489_917);
+            for i in 0..2u32 {
+                if self.particles.len() >= 256 {
+                    self.particles.remove(0);
+                }
+                let h = if i == 0 { first_handle } else { self.alloc_handle() };
+                let s = seed.wrapping_add(i.wrapping_mul(0x9e37_79b9));
+                let f0 = ((s & 0xffff) as f32) / 65535.0;
+                let f1 = (((s >> 16) & 0xffff) as f32) / 65535.0;
+                let ang = f0 * std::f32::consts::TAU;
+                let rad = 0.08 + f1 * 0.18;
+                let offset = Vec3::new(ang.cos() * rad, ang.sin() * rad, (f1 - 0.35) * 0.16);
+                let vel = Vec3::new(
+                    ang.cos() * (0.45 + f0 * 0.55),
+                    ang.sin() * (0.45 + f0 * 0.55),
+                    0.55 + f1 * 0.75,
+                );
+                let col = if i == 0 {
+                    [1.0, 0.42, 0.32, 0.92]
+                } else {
+                    [1.0, 0.84, 0.48, 0.88]
+                };
+                self.particles.push(ParticleEffect {
+                    handle: h,
+                    kind: 30,
+                    position: position + offset,
+                    velocity: vel,
+                    material,
+                    size: 0.13 + f0 * 0.10,
+                    color: col,
+                    age: 0.0,
+                    total_age: 0.0,
+                    lifetime: 0.38 + f1 * 0.18,
+                    persistent: false,
+                });
+            }
+            self.last_handle = first_handle;
+            return true;
+        }
+
         // 3D billboard particles: arrival swirls (55, 68, 105), sparkles/auras
         // (0, 2, 7, 30, 50, 60, 69, 10021, 10025), explosions/sparks/dust/fire jets.
         if let Some((size, lifetime, color)) = particle_spec(kind, value) {
@@ -2280,6 +2472,12 @@ impl Effects {
         for b in &mut self.beams {
             b.ttl -= dt;
             b.age += dt;
+            // One-shot scatter Red Lums (`ttl > 0.085` when unrefreshed) gently flutter upward.
+            if b.kind == SPAWNED_RED_LUM_BEAM_KIND && b.ttl > 0.085 {
+                let drift = Vec3::new(0.0, 0.0, 0.85 * dt);
+                b.start += drift;
+                b.end += drift;
+            }
         }
         self.beams.retain(|b| b.ttl > 0.0);
         for burst in &mut self.magic_bursts {
@@ -2404,6 +2602,11 @@ impl Effects {
         // `LaunchAGO(2025)` storm lightning, `LaunchAGO(2026)` freed Teensie magic beam,
         // `LaunchAGO(10020)` LockJaw tether).
         for b in &self.beams {
+            if b.kind == SPAWNED_RED_LUM_BEAM_KIND {
+                // Rendered exclusively as a true 3D glowing winged Red Lum in Modern mode
+                // (`effects::teensie_magic`); Classic 2003 (`F1`) uses the `kind == 2` sprite.
+                continue;
+            }
             if modern_sorcerer_3d && matches!(b.kind, 2021 | 2025 | 2026 | 10031 | 10032 | 10035 | 10036 | 10998) {
                 continue;
             }
@@ -2620,6 +2823,26 @@ impl Effects {
             }
         }
         for p in &self.particles {
+            if modern_sorcerer_3d && p.kind == 2 && p.material == Some(RED_LUM_SPRITE_MAT) {
+                // Replaced in Modern mode by the true 3D glowing winged Red Lum
+                // (`SPAWNED_RED_LUM_BEAM_KIND` in `effects::teensie_magic`); Classic 2003
+                // (`F1`) keeps the original `sfx/lumvie03_ad.gf` sprite untouched!
+                continue;
+            }
+            if modern_sorcerer_3d
+                && p.kind == 30
+                && p.material == Some(RED_LUM_SPARKLE_MAT)
+                && self
+                    .beams
+                    .iter()
+                    .any(|b| b.kind == SPAWNED_RED_LUM_BEAM_KIND && b.start.distance_squared(p.position) < 2.5 * 2.5)
+            {
+                // Replaced in Modern mode by true-3D twinkling ruby-gold star motes
+                // around the orbiting spawned Red Lum (`effects::teensie_magic`),
+                // preventing flat 2D sprite cards from clipping the 3D wings/core;
+                // Classic 2003 (`F1`) and standing `LAU_mLums` keep them untouched.
+                continue;
+            }
             if modern_sorcerer_3d
                 && p.kind == 10026
                 && self.shockwaves.iter().any(|sw| sw.is_bomb && sw.position.distance_squared(p.position) < 30.25)
@@ -2728,9 +2951,9 @@ impl Effects {
                 continue;
             }
             let t = if p.persistent { 0.0 } else { (p.age / p.lifetime.max(1e-3)).clamp(0.0, 1.0) };
-            let alpha = if p.kind == 157 {
-                // Flat ground decals refreshed per tick stay steady while active,
-                // then fade smoothly over the remaining short TTL once despawned.
+            let alpha = if p.kind == 157 || (p.kind == 2 && p.material == Some(RED_LUM_SPRITE_MAT)) {
+                // Flat ground decals and per-frame Classic Red Lum sprites stay crisp
+                // while refreshed, then fade smoothly once despawned.
                 let fade = ((p.age - 0.03).max(0.0) / (p.lifetime - 0.03).max(0.02)).clamp(0.0, 1.0);
                 p.color[3] * (1.0 - fade)
             } else if p.kind == 7005 {
@@ -3309,5 +3532,62 @@ mod tests {
                 sp.color
             );
         }
+    }
+
+    #[test]
+    fn spawned_red_lum_deduplicates_classic_and_tracks_3d_modern_flight() {
+        let mut e = Effects::default();
+        // Simulate grimaced `ODA_mDarkLum.rule[3]` flying along +X for 12 ticks.
+        for i in 0..12 {
+            let pos = Vec3::new(i as f32 * 0.2, 1.0, 2.0);
+            assert!(e.launch(2, pos, Vec3::new(2.0, 0.0, 0.0), Some(RED_LUM_SPRITE_MAT), 0.001));
+            e.update(1.0 / 60.0);
+        }
+        // Classic mode keeps ONE deduplicated `sfx/lumvie03_ad.gf` sprite (no stacking smear!).
+        assert_eq!(
+            e.particles.iter().filter(|p| p.kind == 2 && p.material == Some(RED_LUM_SPRITE_MAT)).count(),
+            1
+        );
+        let classic = e.sprites_with_options(false);
+        assert_eq!(classic.len(), 1, "Classic 2003 must draw 1 crisp Red Lum sprite");
+        assert_eq!(classic[0].material, Some(RED_LUM_SPRITE_MAT));
+
+        // Modern mode suppresses the flat 2D card and tracks one 3D `SPAWNED_RED_LUM_BEAM_KIND`
+        // entry with smoothed +X flight velocity.
+        let modern = e.sprites_with_options(true);
+        assert!(modern.is_empty(), "Modern mode must suppress flat 2D Red Lum sprite");
+        let beams: Vec<_> = e.beams.iter().filter(|b| b.kind == SPAWNED_RED_LUM_BEAM_KIND).collect();
+        assert_eq!(beams.len(), 1);
+        let vel = beams[0].end - beams[0].start;
+        assert!(vel.x > 6.0, "3D Red Lum must track +X flight heading (got {vel:?})");
+        assert!(beams[0].width <= 1.05, "mid-flight Red Lum must not have orbit-heal boost");
+
+        // Orbiting Rayman's head (`rule[5]`) emits `LaunchAGO(30, pos, pos, RED_LUM_SPARKLE_MAT, 1f)`:
+        // tags the 3D Red Lum as orbiting-heal (`width > 1.1`), keeps 2D sparkles in Classic,
+        // and suppresses overlapping 2D sparkle cards in Modern.
+        let head = Vec3::new(2.3, 1.0, 2.0);
+        assert!(e.launch(2, head, Vec3::new(2.0, 0.0, 0.0), Some(RED_LUM_SPRITE_MAT), 0.001));
+        assert!(e.launch(30, head, head, Some(RED_LUM_SPARKLE_MAT), 1.0));
+        let b = e.beams.iter().find(|b| b.kind == SPAWNED_RED_LUM_BEAM_KIND).unwrap();
+        assert!(b.width > 1.1, "orbiting sparkles must tag 3D Red Lum as orbiting-heal (width={})", b.width);
+        let classic_orbit = e.sprites_with_options(false);
+        assert!(
+            classic_orbit.iter().any(|s| s.material == Some(RED_LUM_SPARKLE_MAT)),
+            "Classic mode must keep orbiting Red Lum sparkles"
+        );
+        let modern_orbit = e.sprites_with_options(true);
+        assert!(
+            modern_orbit.is_empty(),
+            "Modern mode must suppress overlapping 2D sparkle cards near 3D Red Lum"
+        );
+
+        // Once the Dark Lum despawns (stops calling LaunchAGO), both classic & modern expire cleanly.
+        for _ in 0..8 {
+            e.update(1.0 / 60.0);
+        }
+        assert!(
+            e.beams.iter().all(|b| b.kind != SPAWNED_RED_LUM_BEAM_KIND),
+            "3D Red Lum must despawn quickly once LaunchAGO(2) stops"
+        );
     }
 }

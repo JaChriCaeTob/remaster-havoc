@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use egui_wgpu::wgpu;
 use egui_wgpu::wgpu::util::DeviceExt;
@@ -33,7 +34,7 @@ use super::particles::ParticlePreset;
 use super::shells::ShellDraw;
 use super::tessellate::TessInputTri;
 use crate::modern::{
-    BubbleLook, ClothLook, CobwebLook, CrystalLook, FoliageLook, FurLook, GlassLook, GoldLook, HeatHazeLook, LiquidGlassLook, MetalLook, ModernLook, ModernMaterials,
+    BubbleLook, ClothLook, CobwebLook, CrystalLook, DisplacementLook, FoliageLook, FurLook, GlassLook, GoldLook, HeatHazeLook, LiquidGlassLook, MetalLook, ModernLook, ModernMaterials,
     PbrCharacterLook, PbrInsectWingLook, RuneShieldLook, ShellLook, ShockwaveLook, SurfaceLook, VortexTornadoLook, WaterLook,
 };
 use super::texture::{AlphaUse, TextureData};
@@ -43,6 +44,72 @@ use super::{Blend, Renderer};
 
 /// Front faces wind counter-clockwise in the engine's right-handed space.
 pub const FRONT_FACE: wgpu::FrontFace = wgpu::FrontFace::Ccw;
+
+const DISP_ATLAS_SIZE: u32 = 1024;
+const FAC_CRATE_BOX_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/fac_crate_box_albedo.png");
+const FAC_CRATE_BOX_DISP_PNG: &[u8] = include_bytes!("../../assets/fac_crate_box_disp.png");
+const FAC_CRATE_BASE_ALBEDO_PNG: &[u8] = include_bytes!("../../assets/fac_crate_base_albedo.png");
+const FAC_CRATE_BASE_DISP_PNG: &[u8] = include_bytes!("../../assets/fac_crate_base_disp.png");
+
+struct BakedDisplacementPair {
+    albedo_path: &'static str,
+    disp_path: &'static str,
+    albedo_mips: Vec<Vec<u8>>,
+    disp_mips: Vec<Vec<u8>>,
+}
+
+fn decode_disp_png_1k(bytes: &[u8]) -> Image {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().expect("displacement png header");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("displacement png buf size")];
+    let info = reader.next_frame(&mut buf).expect("displacement png decode");
+    let raw = &buf[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => raw.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        other => panic!("unexpected displacement PNG color type {other:?}"),
+    };
+    assert_eq!(info.width, DISP_ATLAS_SIZE);
+    assert_eq!(info.height, DISP_ATLAS_SIZE);
+    Image { width: info.width, height: info.height, rgba }
+}
+
+fn baked_displacement_pair(preset: u8) -> Option<&'static BakedDisplacementPair> {
+    match preset {
+        0 => {
+            static BOX_CACHE: OnceLock<BakedDisplacementPair> = OnceLock::new();
+            Some(BOX_CACHE.get_or_init(|| {
+                let alb = TextureData::from_images(vec![decode_disp_png_1k(FAC_CRATE_BOX_ALBEDO_PNG)])
+                    .expect("fac_crate_box_albedo");
+                let disp = TextureData::from_images(vec![decode_disp_png_1k(FAC_CRATE_BOX_DISP_PNG)])
+                    .expect("fac_crate_box_disp");
+                BakedDisplacementPair {
+                    albedo_path: "procedural/fac_crate_box_albedo.gf",
+                    disp_path: "procedural/fac_crate_box_disp.gf",
+                    albedo_mips: alb.mips,
+                    disp_mips: disp.mips,
+                }
+            }))
+        }
+        1 => {
+            static BASE_CACHE: OnceLock<BakedDisplacementPair> = OnceLock::new();
+            Some(BASE_CACHE.get_or_init(|| {
+                let alb = TextureData::from_images(vec![decode_disp_png_1k(FAC_CRATE_BASE_ALBEDO_PNG)])
+                    .expect("fac_crate_base_albedo");
+                let disp = TextureData::from_images(vec![decode_disp_png_1k(FAC_CRATE_BASE_DISP_PNG)])
+                    .expect("fac_crate_base_disp");
+                BakedDisplacementPair {
+                    albedo_path: "procedural/fac_crate_base_albedo.gf",
+                    disp_path: "procedural/fac_crate_base_disp.gf",
+                    albedo_mips: alb.mips,
+                    disp_mips: disp.mips,
+                }
+            }))
+        }
+        _ => None,
+    }
+}
 
 /// Process-wide monotonic ID for dynamically allocated GPU character/tessellation
 /// buffers. Prevents `Renderer::tessellator`'s bind-group cache from colliding
@@ -967,6 +1034,13 @@ impl MaterialData {
         }
     }
 
+    pub fn displacement(&self) -> Option<DisplacementLook> {
+        match self.modern {
+            Some(ModernLook::Displacement(d)) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn liquid_glass(&self) -> Option<LiquidGlassLook> {
         match self.modern {
             Some(ModernLook::LiquidGlass(l)) => Some(l),
@@ -1160,6 +1234,9 @@ pub struct LevelSceneData {
     pub camera_collision: CollisionWorld,
     /// Texture slots by archive path.
     texture_slots: HashMap<String, usize>,
+    /// Baked physical Steep-POM displacement texture pairs `(albedo_slot, disp_slot)`
+    /// keyed by `DisplacementLook::preset`, registered lazily only on levels that use them.
+    pub displacement_slots: HashMap<u8, (usize, usize)>,
     /// Characters, posed each frame.
     pub characters: CharacterSceneData,
     /// The point lights of the sectors (see `lights.rs`).
@@ -1307,6 +1384,7 @@ impl LevelSceneData {
             environment: Environment::default(),
             camera_collision: CollisionWorld::default(),
             texture_slots: HashMap::new(),
+            displacement_slots: HashMap::new(),
             characters: CharacterSceneData::default(),
             lights: LevelLights::default(),
             world: None,
@@ -3148,7 +3226,55 @@ impl LevelSceneData {
         super::world_props_wave5::upgrade_world_props_wave5(&mut out);
         super::action_setpieces_wave5::upgrade_action_setpieces_wave5(&mut out);
         out.pin_deform_boundaries();
+        out.register_displacement_textures();
         out
+    }
+
+    /// Registers baked 1024×1024 physical Steep-POM displacement `(albedo, disp)` texture
+    /// pairs lazily for every `ModernLook::Displacement` preset present in this level.
+    fn register_displacement_textures(&mut self) {
+        let presets: HashSet<u8> = self
+            .materials
+            .iter()
+            .filter_map(|m| m.displacement().map(|d| d.preset))
+            .collect();
+        for preset in presets {
+            if self.displacement_slots.contains_key(&preset) {
+                continue;
+            }
+            let Some(pair) = baked_displacement_pair(preset) else { continue };
+            let alb_slot = self.textures.len();
+            self.textures.push(TextureSlot {
+                path: pair.albedo_path.into(),
+                source: None,
+                data: TextureData {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    width: DISP_ATLAS_SIZE,
+                    height: DISP_ATLAS_SIZE,
+                    mips: pair.albedo_mips.clone(),
+                    alpha: AlphaUse::None,
+                    max_alpha: 255,
+                },
+                transparent: false,
+                light: false,
+            });
+            let disp_slot = self.textures.len();
+            self.textures.push(TextureSlot {
+                path: pair.disp_path.into(),
+                source: None,
+                data: TextureData {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    width: DISP_ATLAS_SIZE,
+                    height: DISP_ATLAS_SIZE,
+                    mips: pair.disp_mips.clone(),
+                    alpha: AlphaUse::None,
+                    max_alpha: 255,
+                },
+                transparent: false,
+                light: false,
+            });
+            self.displacement_slots.insert(preset, (alb_slot, disp_slot));
+        }
     }
 
     /// Computes a watertight per-vertex snow deformation mask in `v.wind[3]`
@@ -3259,6 +3385,7 @@ impl LevelSceneData {
             environment: Environment::default(),
             camera_collision: CollisionWorld::default(),
             texture_slots: HashMap::new(),
+            displacement_slots: HashMap::new(),
             characters: CharacterSceneData::default(),
             lights: LevelLights::default(),
             world: None,
@@ -8090,7 +8217,13 @@ impl LevelScene {
                             ([w.opacity, w.vein_opacity, w.iridescence, has_pbr_tex1], [10.0, 0.0, w.normal_strength, 0.0], None)
                         }
                         _ => {
-                            if let Some(mt) = m.metal().filter(|_| feat.updated_textures) {
+                            if let Some(disp) = m.displacement().filter(|_| feat.updated_textures) {
+                                if self.data.displacement_slots.contains_key(&disp.preset) {
+                                    ([disp.depth, disp.normal_strength, disp.self_shadow, 0.0], [12.0, 0.0, 0.0, 0.0], None)
+                                } else {
+                                    ([0.0; 4], [0.0; 4], None)
+                                }
+                            } else if let Some(mt) = m.metal().filter(|_| feat.updated_textures) {
                                 ([mt.color[0], mt.color[1], mt.color[2], mt.specular], [11.0, mt.polish, mt.patina, 0.0], None)
                             } else {
                                 ([0.0; 4], [0.0; 4], None)
@@ -8208,7 +8341,13 @@ impl LevelScene {
                         ],
                     })
                 };
-                let (bind_groups, frame_ends) = if m.animation.is_empty() {
+                let disp_pair = m
+                    .displacement()
+                    .filter(|_| feat.updated_textures)
+                    .and_then(|d| self.data.displacement_slots.get(&d.preset).copied());
+                let (bind_groups, frame_ends) = if let Some((disp_alb, disp_map)) = disp_pair {
+                    (vec![group(disp_alb, disp_map)], vec![0.0])
+                } else if m.animation.is_empty() {
                     (vec![group(m.layers[0].texture, layer1.texture)], vec![0.0])
                 } else {
                     let ends = m.animation.iter().scan(0.0, |end, a| {
@@ -17653,6 +17792,247 @@ mod tests {
             assert!(d_rt_vs_classic > 3.0, "Swamp_50 orig+RT must visibly differ from Classic 2003 (got {d_rt_vs_classic:.2})");
             assert!(d_full_vs_rt_only > 3.0, "Swamp_50 Full Remastered+RT must visibly differ from orig+RT (got {d_full_vs_rt_only:.2})");
         }
+    }
+
+    #[test]
+    fn factory_crate_displacement_materials_bind_zero_extra_geo() {
+        // 1. Validate baked 1024x1024 displacement PNG packs (physical height, DirectX normals, wood-vs-glass roughness).
+        for (preset, expect_glass) in [(0u8, true), (1u8, false)] {
+            let pair = baked_displacement_pair(preset).expect("baked crate displacement pair");
+            assert_eq!(pair.albedo_mips[0].len(), (DISP_ATLAS_SIZE * DISP_ATLAS_SIZE * 4) as usize);
+            assert_eq!(pair.disp_mips[0].len(), (DISP_ATLAS_SIZE * DISP_ATLAS_SIZE * 4) as usize);
+            // Albedo must stay 100% opaque (A == 255) for Blend::Opaque Early-Z.
+            assert!(pair.albedo_mips[0].chunks_exact(4).all(|px| px[3] == 255), "preset {preset} albedo must be opaque");
+            let mut glass_px = 0usize;
+            let mut wood_px = 0usize;
+            let mut tilted_nrm_px = 0usize;
+            let mut min_h = 255u8;
+            let mut max_h = 0u8;
+            let mut border_h_sum = 0u64;
+            let mut border_n = 0u64;
+            let n = DISP_ATLAS_SIZE as usize;
+            for (idx, px) in pair.disp_mips[0].chunks_exact(4).enumerate() {
+                let x = idx % n;
+                let y = idx / n;
+                let nx = px[0] as f32 / 255.0 * 2.0 - 1.0;
+                let ny = px[1] as f32 / 255.0 * 2.0 - 1.0;
+                let h = px[2];
+                let r = px[3];
+                min_h = min_h.min(h);
+                max_h = max_h.max(h);
+                if (nx * nx + ny * ny).sqrt() > 0.12 {
+                    tilted_nrm_px += 1;
+                }
+                if r < 76 {
+                    glass_px += 1;
+                }
+                if r > 175 {
+                    wood_px += 1;
+                }
+                if x < 48 || x >= n - 48 || y < 48 || y >= n - 48 {
+                    border_h_sum += h as u64;
+                    border_n += 1;
+                }
+            }
+            let border_mean_h = border_h_sum as f32 / (border_n as f32 * 255.0);
+            assert!(border_mean_h > 0.88, "preset {preset} outer frame must stay top-plane pinned (got {border_mean_h:.3})");
+            assert!(max_h >= 245, "preset {preset} must reach top plane height ~1.0 (max={max_h})");
+            assert!(min_h <= 90, "preset {preset} must have deep physical recess (min={min_h})");
+            assert!(wood_px > 500_000, "preset {preset} must have matte rough timber pixels (got {wood_px})");
+            assert!(tilted_nrm_px > 120_000, "preset {preset} must have sculpted tangent-normal relief (got {tilted_nrm_px})");
+            if expect_glass {
+                assert!(glass_px > 40_000, "factory/box.gf must have glossy purple glass jug pixels (got {glass_px})");
+                assert!(min_h <= 25, "factory/box.gf cavity must recede deeply behind jugs (min={min_h})");
+            }
+        }
+
+        // 2. Validate level loading & zero-extra-geo wiring in Fact_40 and ship_map when game data is installed.
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let dummy = || TextureLookup {
+            images: Some(vec![r3_data::gf::Image { width: 1, height: 1, rgba: vec![255, 255, 255, 255] }]),
+            source: None,
+        };
+        for (lvl_name, expect_presets) in [("Fact_40", &[0u8][..]), ("ship_map", &[0u8, 1u8][..])] {
+            let level = r3_data::level::Level::load(&dir, lvl_name).unwrap();
+            let geo = StaticGeometry::read(&level).unwrap();
+            let data = LevelSceneData::build(&level, &geo, &modern, &mut |_| dummy());
+            for &p in expect_presets {
+                assert!(data.displacement_slots.contains_key(&p), "{lvl_name} must register displacement preset {p}");
+            }
+            let mut matched = 0usize;
+            for m in &data.materials {
+                let p0 = data.textures[m.layers[0].texture].path.as_str();
+                if p0 == "factory/box.gf" || p0 == "factory/fac_boxbase.gf" {
+                    matched += 1;
+                    assert!(m.displacement().is_some(), "{lvl_name} {p0} must use ModernLook::Displacement");
+                    assert!(m.surface().is_none(), "{lvl_name} {p0} must NOT trigger static_geo SurfaceLook vertex displacement");
+                    assert_eq!(blend_of_features(m, &data.textures, crate::settings::RenderFeatures::ALL), Blend::Opaque);
+                    assert_eq!(blend_of_features(m, &data.textures, crate::settings::RenderFeatures::CLASSIC), Blend::Opaque);
+                }
+            }
+            assert!(matched > 0, "{lvl_name} must contain factory crate displacement materials");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_preview_fact40_factory_crates_pom() {
+        let Some(dir) = std::env::var_os("R3_DATA")
+            .map(std::path::PathBuf::from)
+            .or_else(r3_data::install::guess)
+            .and_then(|d| r3_data::install::data_dir(&d))
+        else {
+            return;
+        };
+        let out_dir = std::env::var_os("CRATE_POM_PREVIEW_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    "/home/stabilergott/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/c27249c8-18dc-448a-bb08-5f0ca6479492/scratch/fact40_crates_preview",
+                )
+            });
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let modern = crate::modern::ModernMaterials::load(std::path::Path::new("/nonexistent"));
+        let archives: Vec<_> = ["tex32_1.cnt", "tex32_2.cnt"]
+            .into_iter()
+            .filter_map(|f| r3_data::cnt::CntArchive::open(dir.join(f)).ok())
+            .collect();
+        let mut lookup = |path: &str| -> TextureLookup {
+            for a in &archives {
+                if let Some(entry) = a.entries().iter().find(|e| e.path.eq_ignore_ascii_case(path)) {
+                    if let Ok(bytes) = a.read(entry) {
+                        if let Ok(t) = r3_data::gf::decode(&bytes) {
+                            return TextureLookup { source: None, images: Some(t.mips) };
+                        }
+                    }
+                }
+            }
+            TextureLookup { source: None, images: None }
+        };
+
+        let instance = crate::gpu::create_instance();
+        let adapter = crate::gpu::request_adapter(&instance, None).expect("adapter");
+        let optional_hdr = crate::gpu::select_hdr_feature(&adapter);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("fact40_crate_pom_preview"),
+            required_features: optional_hdr,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("device");
+
+        let (w, h) = (1280u32, 720u32);
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fact40_crate_pom_color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = crate::render::Renderer::new(&device, fmt);
+        renderer.set_dlss_mode(crate::settings::DlssMode::Off);
+        renderer.set_quality(crate::settings::GraphicsQuality::High);
+        renderer.set_ray_tracing(crate::settings::RayTracingConfig::OFF);
+
+        let level = r3_data::level::Level::load(&dir, "Fact_40").expect("Fact_40");
+        let geo = StaticGeometry::read(&level).expect("Fact_40 geo");
+        let mut data = LevelSceneData::build(&level, &geo, &modern, &mut lookup);
+        let sectors = r3_data::level::sector::Sector::read_all(&level.memory, &level.scene).unwrap();
+        let chars = r3_data::level::character::Characters::read(&level).unwrap();
+        let ai = std::sync::Arc::new(r3_data::level::ai::Ai::read(&level).unwrap());
+        let world = r3_sim::World::new(&level, ai, &chars);
+        data.environment = Environment::new(&sectors);
+        data.lights = LevelLights::new_with_flames_and_lamps(&sectors, &data.flames, &data.hanging_lamps);
+        data.characters = crate::render::characters::CharacterSceneData::build(&level, chars, &mut data, &modern, &mut lookup);
+        data.world = Some(world);
+        let mut scene = LevelScene::upload(&device, &queue, &mut renderer, data);
+        scene.set_character_ai(false);
+
+        let empty_wi = crate::render::water::WaterInput::default();
+        let render_shot = |renderer: &mut crate::render::Renderer,
+                           scene: &mut LevelScene,
+                           cam: &crate::render::FlyCamera,
+                           features: crate::settings::RenderFeatures,
+                           frames: usize,
+                           save_name: Option<&str>|
+         -> f64 {
+            scene.set_features(&device, &queue, renderer, features);
+            scene.set_shadows(true);
+            scene.set_lights(&queue, true, if features != crate::settings::RenderFeatures::CLASSIC { 6 } else { 0 });
+            renderer.cancel_era_transition();
+            let mut sum_ms = 0.0f64;
+            let measure_start = frames.saturating_sub(12);
+            let mut measured = 0usize;
+            for f in 0..frames {
+                let t = 2.0 + f as f32 / 60.0;
+                scene.update_characters(&device, &queue, 0.0, cam, false);
+                let mut u = crate::render::CameraUniform {
+                    view_proj: cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+                    eye: [cam.position.x, cam.position.y, cam.position.z, 1.0],
+                    time: [t, 0.0, 0.0, 0.0],
+                    fog_color: [0.0; 4],
+                    fog: [0.0; 4],
+                    background: [0.0, 0.0, 0.0, 1.0],
+                    clip: [0.0, 0.0, 0.0, -1.0],
+                    wind: crate::render::wind::WindUniform::CALM,
+                    water_boxes: [[0.0; 4]; 4],
+                    water_zs: [-1.0e9; 4],
+                    water_mask_rect: [0.0; 4],
+                };
+                u.set_fog(scene.fog_at(cam.position));
+                let t0 = std::time::Instant::now();
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("crate_pom_shot") });
+                let pre = renderer.draw(&device, &queue, &mut enc, &color_view, (w, h), scene, &u, &empty_wi, crate::render::post::PostOverrides::default());
+                queue.submit(pre.into_iter().chain(std::iter::once(enc.finish())));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if f >= measure_start {
+                    sum_ms += dt_ms;
+                    measured += 1;
+                }
+            }
+            if let Some(name) = save_name {
+                crate::capture::save_png(&device, &queue, &color_tex, &out_dir.join(name)).expect("save crate pom png");
+            }
+            sum_ms / measured.max(1) as f64
+        };
+
+        // Exact user Camera 1 (towering plum-juice crate stacks)
+        let cam1 = crate::render::FlyCamera::new(Vec3::new(79.1, -132.8, 19.1), 73.0f32.to_radians(), 12.0f32.to_radians());
+        // Oblique grazing-angle closeup inspecting deep parallax of jugs behind slats + sticker clearance
+        let cam1_grazing = crate::render::FlyCamera::new(Vec3::new(82.8, -128.2, 21.6), 54.0f32.to_radians(), 4.0f32.to_radians());
+        // Exact user Camera 2 (secret room walls made of crate planks)
+        let cam2 = crate::render::FlyCamera::new(Vec3::new(-35.2, -57.0, -8.3), 101.0f32.to_radians(), 12.0f32.to_radians());
+
+        let mut feat_notex = crate::settings::RenderFeatures::ALL;
+        feat_notex.updated_textures = false;
+
+        let ms_notex = render_shot(&mut renderer, &mut scene, &cam1, feat_notex, 18, Some("fact40_cam1_modern_notex.png"));
+        let ms_pom = render_shot(&mut renderer, &mut scene, &cam1, crate::settings::RenderFeatures::ALL, 18, Some("fact40_cam1_modern_pom.png"));
+        render_shot(&mut renderer, &mut scene, &cam1, crate::settings::RenderFeatures::CLASSIC, 4, Some("fact40_cam1_classic2003.png"));
+        render_shot(&mut renderer, &mut scene, &cam1_grazing, crate::settings::RenderFeatures::ALL, 4, Some("fact40_cam1_grazing_closeup.png"));
+        render_shot(&mut renderer, &mut scene, &cam2, crate::settings::RenderFeatures::ALL, 4, Some("fact40_cam2_secret_modern_pom.png"));
+        render_shot(&mut renderer, &mut scene, &cam2, crate::settings::RenderFeatures::CLASSIC, 4, Some("fact40_cam2_secret_classic2003.png"));
+
+        eprintln!(
+            "[PERF] Fact_40 Cam1 1280x720 High: updated_textures=OFF {:.3}ms | POM displacement=ON {:.3}ms | delta={:+.3}ms",
+            ms_notex,
+            ms_pom,
+            ms_pom - ms_notex
+        );
     }
 }
 
